@@ -52,6 +52,15 @@ existing base-terrain staging machinery, but not the current schema-2 layer
 reader or a qualified polygon boundary sampler. Recover the schema-2 staging
 revision before treating the end-to-end modification path as integrated.
 
+Further branch-history recovery identified Commander commit
+`7b6be04ec25ec51457ef87ea60cb2b96a93f0220` on
+`feat/fim-effective-terrain-modifications`. Its `_effective_terrain.py` stages
+source masks and stored stitch descriptors, invokes `_terrain_mods.read_layers`,
+and submits schema 2 with `modification_layers` and their count. The branch also
+contains `tests/test_fim_terrain_mods.py`. This resolves the historical staging
+revision search, not its current-release integration or missing-form qualification.
+Inspect and test that reader against the current Rust fields before reusing it.
+
 Qualification needs original and repeated native exports with release/options,
 input hashes and complete layer inventories, including all 229 D layers and all
 six E layers. Reduced-layer exports are diagnostic only. Synthetic references
@@ -65,5 +74,5 @@ directories found other terrain probes and hydraulic mapping references, but
 did not identify the A–E/B1–B4 corpus key or original polygon-boundary reference
 artifacts. This is a bounded search result, not evidence that the corpus is
 absent. No native export was executed and no mask/bit qualification resulted.
-No refusal or capability flag was changed. Fixture recovery and identifying
-the actual Commander staging revision remain blocking dependencies.
+No refusal or capability flag was changed. Fixture recovery remains a blocking
+dependency; the recovered Commander staging revision needs compatibility testing.
