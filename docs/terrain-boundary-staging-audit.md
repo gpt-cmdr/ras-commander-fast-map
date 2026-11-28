@@ -44,6 +44,14 @@ enabled. The inspected Commander checkout did not expose the effective-terrain
 wire staging fields in its Python sources; the exact staging checkout/revision
 remains a dependency rather than an assumed available integration.
 
+A subsequent inspection of a separate historical Commander baseline found
+`ras_commander/fim/_effective_terrain.py::stage`: it writes source masks and
+stored stitch points/triangles in the expected shapes. That module selects
+schema/method `/1` and explicitly refuses modified terrains. This establishes
+existing base-terrain staging machinery, but not the current schema-2 layer
+reader or a qualified polygon boundary sampler. Recover the schema-2 staging
+revision before treating the end-to-end modification path as integrated.
+
 Qualification needs original and repeated native exports with release/options,
 input hashes and complete layer inventories, including all 229 D layers and all
 six E layers. Reduced-layer exports are diagnostic only. Synthetic references
