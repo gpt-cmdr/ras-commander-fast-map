@@ -290,6 +290,15 @@ impl Request {
     }
 }
 
+fn checked_bytes(width: usize, height: usize, element: usize) -> Result<u64, MapError> {
+    width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(element))
+        .filter(|n| *n <= isize::MAX as usize)
+        .map(|n| n as u64)
+        .ok_or_else(|| MapError::Budget("allocation size overflows address space".into()))
+}
+
 fn invalid(msg: impl Into<String>) -> MapError {
     MapError::Invalid(msg.into())
 }
@@ -327,6 +336,9 @@ impl Request {
             return Err(invalid("threads and max_working_bytes must be positive"));
         }
         Basis::parse(self.basis.as_deref())?;
+        if let Some(grid) = &self.grid {
+            checked_bytes(grid.width, grid.height, 4)?;
+        }
         for s in &self.sources {
             if s.mask.dtype != "|u1" || s.mask.shape.len() != 2 || s.mask.shape[1] != TILE * TILE {
                 return Err(invalid("source masks must be |u1 [tiles, 65536]"));
@@ -802,7 +814,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             )));
         }
         let mask_path = model::resolve(base, &s.mask.path);
-        if std::fs::metadata(&mask_path)?.len() != (s.mask.shape[0] * TILE * TILE) as u64 {
+        if std::fs::metadata(&mask_path)?.len() != checked_bytes(s.mask.shape[0], TILE * TILE, 1)? {
             return Err(invalid("source mask length mismatch"));
         }
         let lattice = SourceLattice::new(&terrain.gt, terrain.width, terrain.height);
@@ -856,11 +868,8 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     // (max_working_bytes / 4 across sources), `batch` export-TIN tile results
     // held between parallel batches, and one export-TIN share per worker for
     // its segments, mask rows, value windows and TIN (checked per tile
-    // before each read). Source row bands of the sampler come on top.
-    let out_bytes = (grid.width as u64)
-        .checked_mul(grid.height as u64)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or_else(|| MapError::Budget("output size overflows".into()))?;
+    // before each read). Source row bands and decode scratch are reserved below.
+    let out_bytes = checked_bytes(grid.width, grid.height, 4)?;
     if out_bytes > req.max_working_bytes {
         return Err(MapError::Budget(format!(
             "output grid {}x{} needs {out_bytes} bytes over max_working_bytes {}",
@@ -908,9 +917,43 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         return stored_map(req, &sources, grid, values, &pool, started);
     }
     let threads = req.threads as u64;
+    // Reserve actual cache ceilings (including the per-source floor), source
+    // bands and decode scratch before any mask scan or raster payload read.
+    let mut sampler = 0u64;
+    for source in &sources {
+        let t = &source.terrain;
+        let rows = ((64.0 * grid.cell_size / (source.lattice.pitch / TILE as f64)).ceil() as usize)
+            .saturating_add(8)
+            .min(t.height);
+        let band = checked_bytes(t.width, rows, 5)?;
+        let retained = checked_bytes(source.tiles_x, t.height.div_ceil(TILE), 1)?;
+        sampler = sampler
+            .checked_add(retained)
+            .ok_or_else(|| MapError::Budget("source edge flags overflow".into()))?;
+        let mask = checked_bytes(source.tiles_x, TILE * TILE, 1)?;
+        let scratch = band
+            .checked_add(mask)
+            .and_then(|n| n.checked_add(t.decoder_transient_bytes_per_load()))
+            .and_then(|n| n.checked_mul(threads))
+            .ok_or_else(|| MapError::Budget("source scratch size overflows".into()))?;
+        sampler = sampler
+            .checked_add(scratch)
+            .and_then(|n| n.checked_add(cache))
+            .ok_or_else(|| MapError::Budget("source cache/scratch size overflows".into()))?;
+    }
+    let counts = checked_bytes(grid.height.div_ceil(64), sources.len(), 8)?;
+    sampler = sampler
+        .checked_add(counts)
+        .ok_or_else(|| MapError::Budget("strip counts overflow".into()))?;
     let remaining = req
         .max_working_bytes
-        .saturating_sub(out_bytes + req.max_working_bytes / 4);
+        .checked_sub(out_bytes)
+        .and_then(|n| n.checked_sub(sampler))
+        .ok_or_else(|| {
+            MapError::Budget(
+                "output, source caches and sampler scratch exceed max_working_bytes".into(),
+            )
+        })?;
     // Each tile in flight holds its result (TILE_RESULT_BYTES) until the
     // batch is merged, and each running worker needs a share large enough
     // for a tile result plus its segments and TIN. Shrink the batch (and so
@@ -918,7 +961,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     // any read.
     let tr = export_tin::TILE_RESULT_BYTES;
     let min_share = 2 * tr;
-    let mut batch = (4 * threads).min(remaining / (2 * tr));
+    let mut batch = threads.saturating_mul(4).min(remaining / (2 * tr));
     let tin_share = loop {
         if batch == 0 {
             return Err(MapError::Budget(format!(
