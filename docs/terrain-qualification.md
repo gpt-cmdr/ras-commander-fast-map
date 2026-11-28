@@ -27,6 +27,9 @@ each dataset (including external masks and auxiliary metadata) and harness sourc
 Nonlocal dataset dependencies are refused. Inputs must remain immutable during
 hashing and comparison. Record per-export run identities and options in provenance;
 these attestations do not prove independent native execution.
+Nonfinite JSON constants and overflowing numbers are rejected, including nested
+options. Receipts are completely serialized before their destination is opened;
+serialization failures produce an error receipt with `accepted=false`.
 
 The comparator requires identical shape, transform, CRS, extent and nodata
 metadata, single-band Float32 and an identified CRS. GDAL raster masks determine
@@ -43,6 +46,7 @@ identical content hashes are permitted for independently produced exact exports.
 
 Comparison uses fixed windows of at most 256 x 256 pixels and at most nine
 resident dataset arrays, with at most 32 coordinate/bit diagnostic samples.
+Samples include unobserved engine states at native-variable pixels.
 NumPy temporary allocation is bounded independently of TIFF block dimensions;
 GDAL decoder blocks and caches are additional overhead, not a hard RSS guarantee.
 Residual cause attribution and diagnostic neighborhood exports still

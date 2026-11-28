@@ -15,6 +15,9 @@ WINDOW_SIZE = 256
 
 
 def validate_provenance(value):
+    # Also catches overflowed JSON numbers (e.g. 1e999), which parse_constant
+    # does not see, and nested nonfinite values in otherwise valid options.
+    json.dumps(value, allow_nan=False)
     if not isinstance(value, dict):
         raise ValueError('provenance must be an object')
     for key in ('fixture', 'engine_revision', 'native_release'):
@@ -111,7 +114,7 @@ def compare(ours, references):
                 counts[key] += int(value.sum())
             # Coordinates are bounded by the fixed window, and never collected
             # once the diagnostic limit has been reached.
-            coordinates = (np.argwhere(mask_diff | bit_diff)[:32-len(samples)]
+            coordinates = (np.argwhere(mask_diff | bit_diff | (~stable & ~matches))[:32-len(samples)]
                            if len(samples) < 32 else ())
             for r, c in coordinates:
                 row, col = int(r + window.row_off), int(c + window.col_off)
@@ -133,18 +136,25 @@ def main(argv=None):
     args = p.parse_args(argv)
     receipt = dict(schema='fast-map-terrain-qualification/1', status='error', accepted=False)
     try:
-        provenance = json.loads(args.provenance.read_text())
+        def reject_constant(value):
+            raise ValueError('nonfinite JSON constant: ' + value)
+
+        provenance = json.loads(args.provenance.read_text(), parse_constant=reject_constant)
         validate_provenance(provenance)
         receipt['provenance'] = provenance
         receipt['artifacts'] = [dict(role='engine' if i == 0 else 'reference', files=artifact(path))
                                 for i, path in enumerate([args.ours, *args.references])]
         receipt['harness_sha256'] = digest(__file__)
         receipt.update(compare(args.ours, args.references))
+        payload = json.dumps(receipt, indent=2, allow_nan=False) + '\n'
     except Exception as e:
-        receipt['error'] = type(e).__name__ + ': ' + str(e)
+        # Do not carry a successful comparison or unserializable metadata into
+        # the error receipt. Serialize fully before creating the destination.
+        receipt = dict(schema='fast-map-terrain-qualification/1', status='error',
+                       accepted=False, error=type(e).__name__ + ': ' + str(e))
+        payload = json.dumps(receipt, indent=2, allow_nan=False) + '\n'
     with args.receipt.open('x', encoding='utf-8') as f:
-        json.dump(receipt, f, indent=2, allow_nan=False)
-        f.write('\n')
+        f.write(payload)
     return 0 if receipt['accepted'] else 1
 
 

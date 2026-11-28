@@ -1,5 +1,6 @@
 import tempfile
 import shutil
+import json
 import unittest
 from pathlib import Path
 import numpy as np
@@ -112,6 +113,36 @@ class TerrainComparison(unittest.TestCase):
         receipt = self.root / 'receipt.json'
         self.assertEqual(main(['missing', 'missing', '--provenance', 'missing', '--receipt', str(receipt)]), 1)
         self.assertIn('"accepted": false', receipt.read_text())
+
+    def test_nonfinite_provenance_produces_valid_error_receipt(self):
+        a = self.raster('a', [1])
+        b = self.raster('b', [1])
+        refs = self.refs(b)
+        provenance = dict(fixture='fixture', engine_revision='revision', native_release='7.0.1',
+                          options={'nested': [0]}, source_order=[], layer_inventory=[],
+                          input_hashes={'input': 'a'*64})
+        for index, token in enumerate(('NaN', 'Infinity', '-Infinity', '1e999')):
+            with self.subTest(token=token):
+                source = self.root / f'provenance{index}.json'
+                source.write_text(json.dumps(provenance).replace('[0]', '[' + token + ']'))
+                destination = self.root / f'receipt{index}.json'
+                code = main([str(a), *map(str, refs), '--provenance', str(source),
+                             '--receipt', str(destination)])
+                result = json.loads(destination.read_text())
+                self.assertEqual(code, 1)
+                self.assertEqual(result['status'], 'error')
+                self.assertFalse(result['accepted'])
+                self.assertIn('error', result)
+
+    def test_variable_only_failure_has_sample(self):
+        a = self.raster('a', [3])
+        b = self.raster('b', [1])
+        c = self.raster('c', [2])
+        result = compare(a, [b, c])
+        self.assertFalse(result['accepted'])
+        self.assertEqual(result['counts']['variable_matches_none'], 1)
+        self.assertEqual(len(result['samples']), 1)
+        self.assertEqual(result['samples'][0]['col'], 0)
 
 
 if __name__ == '__main__':
