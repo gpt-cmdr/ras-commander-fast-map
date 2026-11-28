@@ -413,8 +413,29 @@ pub fn validate(layers: &[Layer]) -> Result<(), MapError> {
                     }
                 }
             }
-            Layer::Polygon { features, name, .. } => {
+            Layer::Polygon {
+                features,
+                name,
+                control_points,
+                ..
+            } => {
+                // Match ground-line control validation: NaN elevation means
+                // ignored, but invalid coordinates and infinite elevations
+                // must never reach perimeter projection or TIN insertion.
+                if control_points
+                    .iter()
+                    .any(|c| !(finite(c.x) && finite(c.y)) || c.elevation.is_infinite())
+                {
+                    return Err(invalid(format!(
+                        "polygon layer {name:?}: non-finite control point"
+                    )));
+                }
                 for f in features {
+                    if f.profile.iter().flatten().any(|v| !finite(*v)) {
+                        return Err(invalid(format!(
+                            "polygon layer {name:?}: non-finite perimeter profile"
+                        )));
+                    }
                     if !finite(f.elevation)
                         || f.rings.is_empty()
                         || f.rings
@@ -2914,6 +2935,47 @@ mod tests {
 
     fn cp(x: f64, y: f64, elevation: f64) -> ControlPoint {
         ControlPoint { x, y, elevation }
+    }
+
+    #[test]
+    fn invalid_polygon_inputs_are_rejected_before_writes() {
+        let polygon = poly(
+            vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]],
+            ElevationType::SetValue,
+            10.0,
+        );
+        let valid = poly_layer(vec![polygon.clone()], Vec::new());
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut cases = vec![
+                poly_layer(vec![polygon.clone()], vec![cp(bad, 50.0, 1.0)]),
+                poly_layer(vec![polygon.clone()], vec![cp(50.0, bad, 1.0)]),
+            ];
+            if !bad.is_nan() {
+                cases.push(poly_layer(vec![polygon.clone()], vec![cp(50.0, 50.0, bad)]));
+            }
+            for component in 0..2 {
+                let mut p = polygon.clone();
+                p.generate_boundary = true;
+                p.profile = vec![[0.0, 1.0], [240.0, 1.0]];
+                p.profile[0][component] = bad;
+                cases.push(poly_layer(vec![p], Vec::new()));
+            }
+            for layer in cases {
+                let mut values = vec![3.0; 100 * 100];
+                assert!(apply(&[valid.clone(), layer], &grid(), &mut values).is_err());
+                assert!(values.iter().all(|v| *v == 3.0));
+            }
+        }
+        let mut expected = vec![3.0; 100 * 100];
+        apply(&[valid], &grid(), &mut expected).unwrap();
+        let mut actual = vec![3.0; 100 * 100];
+        apply(
+            &[poly_layer(vec![polygon], vec![cp(50.0, 50.0, f64::NAN)])],
+            &grid(),
+            &mut actual,
+        )
+        .unwrap();
+        assert_eq!(actual, expected, "NaN control elevation remains ignored");
     }
 
     #[test]
