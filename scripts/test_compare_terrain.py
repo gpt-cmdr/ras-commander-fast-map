@@ -3,6 +3,7 @@ import shutil
 import json
 import unittest
 from pathlib import Path
+from xml.sax.saxutils import escape
 import numpy as np
 import rasterio
 from rasterio.transform import from_origin
@@ -61,6 +62,23 @@ class TerrainComparison(unittest.TestCase):
         b = self.raster('b', [float('nan')], nodata=float('nan'), crs='EPSG:4326')
         with self.assertRaises(ValueError):
             compare(a, self.refs(b))
+
+    def test_equivalent_crs_encodings_and_different_units(self):
+        epsg = rasterio.crs.CRS.from_epsg(2275)
+        # Native Mapper exports the projected definition without an authority.
+        unlabelled = epsg.to_wkt(version='WKT1_GDAL').rsplit(',AUTHORITY', 1)[0] + ']'
+        ours = self.raster('authority', [1], crs=epsg)
+        native = self.raster('definition', [1], crs=None)
+        # GDAL versions can infer the missing authority when writing GeoKeys.
+        # A PAM definition preserves the distinct WKT for this regression.
+        native.with_suffix('.tif.aux.xml').write_text(
+            f'<PAMDataset><SRS>{escape(unlabelled)}</SRS></PAMDataset>', encoding='utf-8')
+        with rasterio.open(ours) as a, rasterio.open(native) as b:
+            self.assertNotEqual(a.crs.to_wkt(), b.crs.to_wkt())
+        self.assertTrue(compare(ours, self.refs(native))['accepted'])
+        meters = self.raster('meters', [1], crs='EPSG:32137')
+        with self.assertRaisesRegex(ValueError, 'CRS'):
+            compare(meters, self.refs(native))
 
     def test_explicit_nan_masks_and_payloads(self):
         a = self.raster('a', [float('nan')], [255])

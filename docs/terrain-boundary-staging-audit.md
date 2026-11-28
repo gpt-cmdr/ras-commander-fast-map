@@ -76,3 +76,50 @@ artifacts. This is a bounded search result, not evidence that the corpus is
 absent. No native export was executed and no mask/bit qualification resulted.
 No refusal or capability flag was changed. Fixture recovery remains a blocking
 dependency; the recovered Commander staging revision needs compatibility testing.
+
+## Replacement fixture results, 2026-11-28
+
+Current Commander main at `4baa6268dbde47d4ca560ce1b434b5baf5f84446`
+stages supported schema-2 layers and refuses the missing sampled-boundary
+form. The focused Commander suite passed 149 tests with two skips. The
+[qualification matrix](terrain-qualification.md#replacement-synthetic-corpus-2026-11-28)
+records its end-to-end results through the installed Windows wheel.
+
+On two single-source, 4-ft fixtures, profiles captured before rasterization
+expose 1,250 raw rows and 925 unique Float32 station/elevation pairs each.
+A prototype reproduced all 925 pairs on each fixture. Stations come from
+perimeter vertices, crossings of pixel-center grid lines, and crossings of
+both diagonal families of the four-triangle interpolation blocks. Accumulate
+station in binary64 before converting to binary32.
+
+An intermediate capture from HEC-RAS 6.6 on the ramp fixture split source
+profiles at tile runs on the pixel-center lattice. Applying the native
+0.01-ft filter per tile and ring edge reproduced all 39 intermediate rows.
+The next native stage sorts by station and filters again, yielding all 31
+unique perimeter stations. The engine's existing stored-profile filter
+retained only 29 of those 31 in the same experiment. This needs a separate
+sampling filter that agrees with the measured stages.
+
+On the mixed-source fixture, a same-path edit raised only the stored stitch
+point elevations by 128 ft. Native base exports were bit-identical before
+and after the edit on both releases. The modified exports differed in 1,300
+valid cells with identical masks. Twelve raw profile rows rose by 128 ft
+at stitch triangles, including stations shared with unshifted source samples.
+The fine source supplied all sampled rows in the core overlap. The coarse
+nodata hole contained no raw sample stations.
+
+The mixed-source prototype reproduced all 1,515 raw rows as a multiset, both
+before and after the stitch elevation edit. It used binary64 interpolation
+fractions, retained source-block endpoint repeats, and consolidated internal
+stitch edges with identical station/elevation pairs. The raised-stitch case
+distinguished equal-station rows that a stable Float32 station sort would
+order differently from Native Mapper. The multiset result excludes this
+order difference.
+
+In the mixed-source captures, the direct polygon profile retained the first
+row per Float32 station after filtering, with four repeated ring junctions in
+6.6. The raised stitch case included six unequal duplicate-station pairs in
+the filtered public profile. Preserve duplicate rows through the filter until
+the native ordering is established. HDF point order, triangle order, source
+priority, masks, and both releases' profile behavior still matter to an engine
+implementation.

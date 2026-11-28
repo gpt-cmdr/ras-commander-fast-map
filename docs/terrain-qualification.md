@@ -31,8 +31,10 @@ Nonfinite JSON constants and overflowing numbers are rejected, including nested
 options. Receipts are completely serialized before their destination is opened;
 serialization failures produce an error receipt with `accepted=false`.
 
-The comparator requires identical shape, transform, CRS, extent and nodata
-metadata, single-band Float32 and an identified CRS. GDAL raster masks determine
+The comparator requires identical shape, transform, extent and nodata metadata,
+single-band Float32, and equivalent identified CRSs as determined by Rasterio.
+Equivalent GeoTIFF encodings may differ in authority labels and WKT text.
+GDAL raster masks determine
 validity, including explicit masks that mark NaNs valid. Valid samples compare
 uint32 patterns (including signed zero, infinities and NaN payloads),
 never subtraction. Invalid payload bits are irrelevant. References establish
@@ -55,3 +57,37 @@ External TIFF mask sidecars must be retained with the fixtures. Real-corpus, rel
 Windows/Linux installed-wheel qualification remain pending.
 
 Synthetic checks: `python -m unittest discover -s scripts -p test_compare_terrain.py`.
+
+## Replacement synthetic corpus, 2026-11-28
+
+The replacement fixtures use NAD83 / Texas North (EPSG:2275) and synthetic
+English-unit elevations. Full-extent, factor-1 exports were run twice per
+case under HEC-RAS 6.6 and 7.0.1. Each of the 18 case/release pairs agreed
+on its entire valid/nodata mask and all valid Float32 bits. The generated
+fixtures, native export receipts, intermediate profiles and input hashes
+are retained externally.
+
+Commander `4baa6268dbde47d4ca560ce1b434b5baf5f84446` and the Windows x64
+Fast-Map 0.22.0 wheel built from `ec3ed31e8c474c4884d9b712a85cb8c2947ed6d8`
+ran the supported requests at one and four workers. The table records
+stable valid-cell bit differences for each worker count. All successful
+requests matched the native masks.
+
+| Fixture and modification | 6.6 | 7.0.1 |
+| --- | ---: | ---: |
+| Single source ramp, base and constant boundary with interior control | 0 | 0 |
+| Single source ramp, stored boundary profile | Refused | 0 |
+| Single source nonseparable surface, base | 0 | 0 |
+| Mixed 4/8-ft sources with stored stitch TIN and a nodata gap, base | 22 | 0 |
+| Mixed sources, constant boundary with interior control | 6 | 4 |
+| Any fixture, terrain-sampled boundary | Refused | Refused |
+
+The native 6.6 ramp export ignores the supplied stored boundary profile and
+matches the terrain-sampled boundary case. Native 7.0.1 uses the stored profile
+when present. Supplying the captured 6.6 terrain-sampled profile to the 7.0.1
+stored-profile path yielded a native raster identical to both 6.6 references.
+Fast-Map matched that injected-profile case at one and four workers. This
+isolates the missing sampler from polygon rasterization for that fixture.
+
+The original A–E and B1–B4 corpus remains unavailable. These synthetic
+results do not qualify all terrain modification forms or the Linux wheel.

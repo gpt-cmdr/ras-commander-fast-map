@@ -87,7 +87,9 @@ def compare(ours, references):
         metas = [metadata(d) for d in ds]
         if any(d.count != 1 or d.dtypes != ('float32',) or d.crs is None for d in ds):
             raise ValueError('single-band Float32 with CRS required')
-        if any(m != metas[0] for m in metas[1:]):
+        fields = metas[0].keys() - {'crs'}
+        if any(ds[i].crs != ds[0].crs or any(m[key] != metas[0][key] for key in fields)
+               for i, m in enumerate(metas[1:], start=1)):
             raise ValueError('shape/transform/CRS/extent/nodata metadata mismatch')
         windows = (Window(col, row, min(WINDOW_SIZE, ds[0].width-col),
                           min(WINDOW_SIZE, ds[0].height-row))
