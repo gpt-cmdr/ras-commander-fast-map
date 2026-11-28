@@ -909,7 +909,7 @@ fn centre_line(line: &[Pm], prof: &[(f32, f32)], total: f64) -> Vec<Pm> {
         let rel = if k < prof.len() - 1 {
             (prof[k].0 as f64 - cum) as f32
         } else {
-            f32::MAX
+            f32::INFINITY
         };
         let l = dist(line[seg], line[seg + 1]);
         let vertex = |cum: f64| {
@@ -2404,6 +2404,7 @@ fn polygon_tin(
     units: LengthUnits,
     name: &str,
     samples_boundaries: bool,
+    sampler: &mut Option<&mut BoundarySampler<'_>>,
 ) -> Result<Option<CleanTin>, MapError> {
     if f.rings.len() != 1 {
         return Err(MapError::Unsupported(format!(
@@ -2430,6 +2431,7 @@ fn polygon_tin(
     let total = length(&ring);
     let cum = cumulative(&ring);
     let mut pf: Profile = Vec::new();
+    let mut point_limit = None;
     let mut stations: Vec<f64> = Vec::new();
     let mut mass: Vec<[f64; 3]> = Vec::new();
     let mut on_perimeter = 0;
@@ -2461,21 +2463,52 @@ fn polygon_tin(
             }
         }
     } else if f.generate_boundary && on_perimeter == 0 {
-        if samples_boundaries {
-            return Err(MapError::Unsupported(format!(
-                "polygon layer {name:?}: HEC-RAS 6.6 samples boundary elevations from the terrain (not qualified)"
-            )));
-        }
-        if f.profile.is_empty() {
-            return Err(MapError::Unsupported(format!(
-                "polygon layer {name:?}: boundary elevations sampled from the terrain (no stored profile, no perimeter control point) are not qualified"
-            )));
-        }
-        for p in &f.profile {
-            let x = p[0] as f32;
-            if !stations.contains(&(x as f64)) {
-                pf.push((x, p[1] as f32));
-                stations.push(x as f64);
+        if samples_boundaries || f.profile.is_empty() {
+            let Some(sample) = sampler.as_deref_mut() else {
+                let reason = if samples_boundaries {
+                    "HEC-RAS 6.6 samples boundary elevations from the terrain (not qualified)"
+                } else {
+                    "boundary elevations sampled from the terrain (no stored profile, no perimeter control point) are not qualified"
+                };
+                return Err(MapError::Unsupported(format!(
+                    "polygon layer {name:?}: {reason}"
+                )));
+            };
+            if !total.is_finite() || total > f32::MAX as f64 {
+                return Err(MapError::Unsupported(format!(
+                    "polygon layer {name:?}: perimeter exceeds Float32 station range"
+                )));
+            }
+            let (profile, budget) = sample(&f.rings[0], units)?;
+            pf = profile;
+            if pf.is_empty() {
+                return Err(MapError::Unsupported(format!(
+                    "polygon layer {name:?}: terrain sampling returned no perimeter elevations"
+                )));
+            }
+            // Charge the expanded ring, station lookup, factory point and
+            // triangle arrays, cavity worklists, and the compact output.
+            // Constraint splits also check the admitted point count.
+            const BYTES_PER_TIN_POINT: u64 = 1024;
+            let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
+            let limit = (budget.saturating_sub(profile_bytes) / BYTES_PER_TIN_POINT)
+                .min(i32::MAX as u64 / 4) as usize;
+            let planned = ring
+                .len()
+                .saturating_add(pf.len())
+                .saturating_add(mass.len())
+                .saturating_add(8);
+            if planned > limit {
+                return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
+            }
+            point_limit = Some(limit);
+        } else {
+            for p in &f.profile {
+                let x = p[0] as f32;
+                if !stations.contains(&(x as f64)) {
+                    pf.push((x, p[1] as f32));
+                    stations.push(x as f64);
+                }
             }
         }
     }
@@ -2486,7 +2519,11 @@ fn polygon_tin(
     }
     sort_stations(&mut pf);
     let ftol = if si { 0.01_f32 * 0.3048 } else { 0.01_f32 };
-    let pf = profile_filter(&pf, ftol);
+    let pf = if point_limit.is_some() {
+        pf
+    } else {
+        profile_filter(&pf, ftol)
+    };
     let Some(pts) = perimeter_points(&ring, &pf) else {
         return Err(MapError::Unsupported(format!(
             "polygon layer {name:?}: a perimeter profile longer than the perimeter is not qualified"
@@ -2494,7 +2531,17 @@ fn polygon_tin(
     };
     let perim: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
     let ttol = if si { 0.1_f32 * 0.3048 } else { 0.1_f32 } as f64;
-    Ok(export_tin::perimeter_tin(&perim, &mass, ttol).ok())
+    match export_tin::perimeter_tin(&perim, &mass, ttol, point_limit) {
+        Ok(tin) => Ok(Some(tin)),
+        Err(error) if error.0 == export_tin::PERIMETER_POINT_BUDGET => {
+            Err(MapError::Budget(error.0.into()))
+        }
+        Err(error) if point_limit.is_some() => Err(MapError::Unsupported(format!(
+            "polygon layer {name:?}: sampled perimeter TIN: {}",
+            error.0
+        ))),
+        Err(_) => Ok(None),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2674,6 +2721,19 @@ pub fn apply_version(
     values: &mut [f32],
     version: RasVersion,
 ) -> Result<Value, MapError> {
+    apply_version_with_boundary(layers, grid, values, version, None)
+}
+
+pub(crate) type BoundarySampler<'a> =
+    dyn FnMut(&[[f64; 2]], LengthUnits) -> Result<(Profile, u64), MapError> + 'a;
+
+pub(crate) fn apply_version_with_boundary(
+    layers: &[Layer],
+    grid: &Grid,
+    values: &mut [f32],
+    version: RasVersion,
+    mut sampler: Option<&mut BoundarySampler<'_>>,
+) -> Result<Value, MapError> {
     validate(layers)?;
     let v6_lines = version.v6_ground_lines();
     if v6_lines {
@@ -2774,6 +2834,7 @@ pub fn apply_version(
                             *length_units,
                             name,
                             version.samples_boundaries(),
+                            &mut sampler,
                         )?
                         else {
                             skipped += 1;

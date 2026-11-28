@@ -92,13 +92,14 @@ perimeter vertices, crossings of pixel-center grid lines, and crossings of
 both diagonal families of the four-triangle interpolation blocks. Accumulate
 station in binary64 before converting to binary32.
 
-An intermediate capture from HEC-RAS 6.6 on the ramp fixture split source
-profiles at tile runs on the pixel-center lattice. Applying the native
-0.01-ft filter per tile and ring edge reproduced all 39 intermediate rows.
-The next native stage sorts by station and filters again, yielding all 31
-unique perimeter stations. The engine's existing stored-profile filter
-retained only 29 of those 31 in the same experiment. This needs a separate
-sampling filter that agrees with the measured stages.
+Intermediate captures from HEC-RAS 6.6 split source profiles at tile runs
+on the pixel-center lattice. Filtering at 0.01 ft per tile and ring edge
+reproduced all 39 ramp and 866 nonseparable intermediate rows. Sorting by
+station and filtering again yielded all 31 and 860 unique perimeter
+stations, respectively. The mixed-resolution fixture distinguished binary64
+cross-product distance from binary32 in the first filter. The engine's
+existing stored-profile filter uses different arithmetic and must be
+skipped after native terrain sampling.
 
 On the mixed-source fixture, a same-path edit raised only the stored stitch
 point elevations by 128 ft. Native base exports were bit-identical before
@@ -121,5 +122,16 @@ row per Float32 station after filtering, with four repeated ring junctions in
 6.6. The raised stitch case included six unequal duplicate-station pairs in
 the filtered public profile. Preserve duplicate rows through the filter until
 the native ordering is established. HDF point order, triangle order, source
-priority, masks, and both releases' profile behavior still matter to an engine
-implementation.
+priority, masks, and both releases' profile behavior matter to the sampler.
+
+The experimental Rust implementation visits source render blocks in source
+priority order, stages filtered tile/edge profiles, appends stored stitch
+samples, sorts with the legacy CLR station ordering, and filters before
+deduplicating stations. It samples pristine source inputs, including when a
+different modification has already been applied.
+
+Fractional cell sizes and a perimeter lying on a block axis remain open
+qualification cases. The current perimeter prototype projects onto the source's
+uniform cell lattice. The base terrain path recomputes the tile lattice and can
+choose another block on a near tie. Native probes need to establish the perimeter
+rule for those coordinates before any production capability is advertised.

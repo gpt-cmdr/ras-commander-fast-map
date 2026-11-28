@@ -410,6 +410,8 @@ fn collect_source(
 /// Why a tile's TIN could not be built (the tile keeps its sampled values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TinError(pub &'static str);
+pub(crate) const PERIMETER_POINT_BUDGET: &str =
+    "sampled perimeter TIN exceeds its admitted point count";
 
 const DEL: u8 = 64;
 const NONE: i32 = -1;
@@ -778,11 +780,17 @@ impl Factory {
 
     /// Make segment A->B a constraint edge, splitting crossed edges.
     fn enforce(&mut self, seg: &Seg, off: (f64, f64)) -> Result<(), TinError> {
-        self.enforce_edge(seg, off, false)
+        self.enforce_edge(seg, off, false, usize::MAX)
     }
 
     /// `enforce` with the edges marked as perimeter (`perim`) or breakline.
-    fn enforce_edge(&mut self, seg: &Seg, off: (f64, f64), perim: bool) -> Result<(), TinError> {
+    fn enforce_edge(
+        &mut self,
+        seg: &Seg,
+        off: (f64, f64),
+        perim: bool,
+        limit: usize,
+    ) -> Result<(), TinError> {
         let (mut ax, mut ay) = (seg.a[0] + off.0, seg.a[1] + off.1);
         let (bx, by) = (seg.b[0] + off.0, seg.b[1] + off.1);
         let (t, p) = self.find_nearest(bx, by);
@@ -849,6 +857,9 @@ impl Factory {
                 self.update_zm(q, pz, pm);
                 (ax, ay) = self.xy(q);
                 continue;
+            }
+            if self.x.len() >= limit {
+                return Err(TinError(PERIMETER_POINT_BUDGET));
             }
             let cnt = self.add_point(px, py, pz, pm);
             let n6t = tr.n[e];
@@ -1177,6 +1188,7 @@ pub(crate) fn perimeter_tin(
     perim: &[[f64; 3]],
     mass: &[[f64; 3]],
     tol: f64,
+    point_limit: Option<usize>,
 ) -> Result<CleanTin, TinError> {
     let ext = |pts: &mut dyn Iterator<Item = &[f64; 3]>| {
         let mut e = (
@@ -1223,7 +1235,10 @@ pub(crate) fn perimeter_tin(
             a: [w[0][0], w[0][1], w[0][2], f64::NAN],
             b: [w[1][0], w[1][1], w[1][2], f64::NAN],
         };
-        if f.enforce_edge(&seg, off, true).is_err() {
+        if let Err(error) = f.enforce_edge(&seg, off, true, point_limit.unwrap_or(usize::MAX)) {
+            if point_limit.is_some() {
+                return Err(error);
+            }
             break;
         }
     }

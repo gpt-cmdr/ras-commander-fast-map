@@ -37,9 +37,8 @@
 //!    side and triangles wider or taller than 2.0001 cells, and rasterizes
 //!    the rest over the tile, overwriting sampled values (`export_tin`).
 //!    One-cell gaps between valid blocks and source seams are bridged. The
-//!    terrain HDF's stored `Stitch TIN` is not used: RAS Mapper's export
-//!    does not use it either. The request's `stitch_tin` is still accepted
-//!    and validated for schema compatibility, and ignored.
+//!    terrain HDF's stored `Stitch TIN` does not participate in the base
+//!    export. It is available to the experimental polygon perimeter sampler.
 //!
 //! Values are held in binary32 through the export TIN and the terrain
 //! modifications, and rounded to the nearest 1/32 (ties to even) once at the
@@ -81,7 +80,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
     time::Instant,
 };
@@ -123,7 +122,7 @@ pub struct Source {
 
 /// `Terrain/Stitch TIN Points` (`<f8` `[n, 4]`: x, y, z, cell size) and
 /// `Terrain/Stitch TIN Triangles` (`<i4` `[m, 3]`). Accepted for request
-/// compatibility; the rule does not use it (see the module docs, item 5).
+/// compatibility and for experimental terrain-sampled polygon boundaries.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StitchTin {
@@ -184,6 +183,10 @@ pub struct Request {
     /// Schema 2: every modification layer of the terrain (see `terrain_mods`).
     #[serde(default)]
     pub modification_layers: Vec<crate::terrain_mods::Layer>,
+    /// Opt in to experimental terrain-sampled polygon boundaries on the
+    /// export basis. Applies only where release rules require terrain sampling.
+    #[serde(default)]
+    pub sample_terrain_boundaries: bool,
     /// HEC-RAS release whose modification rules to follow (omitted: the
     /// 7.0.1 rule). One of the labels in
     /// [`crate::terrain_mods::HECRAS_VERSIONS`]; any other label is refused
@@ -246,7 +249,11 @@ pub fn method_record() -> Value {
         "source_test": "render block (quad between four source cell centres, 256-block tiles half a cell inside the source extent) located with recomputed tile geometry; the block answers when bit 0 of its level-0 mask byte is set",
         "interpolation": "four triangles on both block diagonals; binary32 fractions and corners, binary64 arithmetic, block-centre term held in binary32",
         "export_tin": "per 256-pixel output tile: edges of valid render blocks with off neighbours (mask bits 1-4) from every source the tile visits (two-block halo), each source's segments stable-sorted by hash of A.X (type id 7) with equal-hash order modelled as 8 range partitions per block tile; constrained Delaunay TIN (merge tolerance min(0.01, 0.1 x smallest cell)); triangles touching the super polygon, wider or taller than 2.0001 x largest cell, or on the data side of a segment are deleted; the rest rasterized over the tile (inclusive edge functions, binary64 stepping, later triangles win), then rounded like every value. One-cell gaps and source seams are bridged",
-        "stitch_tin": "the terrain HDF's stored stitch TIN is accepted in the request for compatibility and not used (RAS Mapper's export does not use it)",
+        "stitch_tin": "the stored stitch TIN participates in experimental polygon boundary sampling when requested",
+        "terrain_sampled_boundaries": {
+            "request_field": "sample_terrain_boundaries",
+            "schema": SCHEMA, "basis": BASIS_EXPORT, "qualified": false
+        },
         "rounding": "binary32, then nearest 1/32 with ties to even",
         "nodata": NODATA,
         "qualified": {
@@ -335,7 +342,12 @@ impl Request {
         if self.threads == 0 || self.max_working_bytes == 0 {
             return Err(invalid("threads and max_working_bytes must be positive"));
         }
-        Basis::parse(self.basis.as_deref())?;
+        let basis = Basis::parse(self.basis.as_deref())?;
+        if self.sample_terrain_boundaries && (self.schema != SCHEMA || basis != Basis::Export) {
+            return Err(invalid(
+                "sample_terrain_boundaries needs request schema 2 and the export basis",
+            ));
+        }
         if let Some(grid) = &self.grid {
             checked_bytes(grid.width, grid.height, 4)?;
         }
@@ -756,11 +768,15 @@ fn interpolate(band: &Band, row: usize, col: usize, fx: f32, fy: f32) -> Option<
     if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
         return None;
     }
+    Some(render_block([a, b, c, d], fx as f64, fy as f64))
+}
+
+#[inline]
+pub(crate) fn render_block([a, b, c, d]: [f32; 4], fx: f64, fy: f64) -> f64 {
     let (a, b, c, d) = (a as f64, b as f64, c as f64, d as f64);
     let e2 = ((((a + b) + c) + d) * 0.5) as f32 as f64;
-    let (fx, fy) = (fx as f64, fy as f64);
     let ny = 1.0 - fy;
-    Some(if fx > fy {
+    if fx > fy {
         if fx < ny {
             a + (b - a) * fx + (e2 - (a + b)) * fy
         } else {
@@ -770,7 +786,207 @@ fn interpolate(band: &Band, row: usize, col: usize, fx: f32, fy: f32) -> Option<
         d + (c - d) * fx + (e2 - (c + d)) * ny
     } else {
         a + (e2 - (d + a)) * fx + (d - a) * fy
-    })
+    }
+}
+
+#[derive(Default)]
+struct BoundaryStitch {
+    points: Vec<[f64; 4]>,
+    triangles: Vec<[usize; 3]>,
+}
+
+fn boundary_budget() -> MapError {
+    MapError::Budget("terrain boundary profiles exceed max_working_bytes".into())
+}
+
+impl BoundaryStitch {
+    fn memory(desc: &StitchTin) -> Result<u64, MapError> {
+        let points = checked_bytes(desc.points.shape[0], 4, 8)?;
+        let triangles = checked_bytes(desc.triangles.shape[0], 3, size_of::<usize>())?;
+        points.checked_add(triangles).ok_or_else(boundary_budget)
+    }
+
+    fn read(desc: Option<&StitchTin>, base: &Path) -> Result<Self, MapError> {
+        let Some(desc) = desc else {
+            return Ok(Self::default());
+        };
+        let open = |array: &ArrayFile, bytes| -> Result<BufReader<File>, MapError> {
+            let f = File::open(model::resolve(base, &array.path))?;
+            if f.metadata()?.len() != checked_bytes(array.shape[0], array.shape[1], bytes)? {
+                return Err(invalid("stitch TIN array length mismatch"));
+            }
+            Ok(BufReader::new(f))
+        };
+        let mut points = Vec::new();
+        points
+            .try_reserve_exact(desc.points.shape[0])
+            .map_err(|_| boundary_budget())?;
+        {
+            let mut file = open(&desc.points, 8)?;
+            let mut buf = [0_u8; 32];
+            for _ in 0..desc.points.shape[0] {
+                file.read_exact(&mut buf)?;
+                let chunks = buf.as_chunks::<8>().0;
+                let point: [f64; 4] = std::array::from_fn(|i| f64::from_le_bytes(chunks[i]));
+                if !point[..3].iter().all(|v| v.is_finite()) {
+                    return Err(invalid("nonfinite stored stitch point"));
+                }
+                points.push(point);
+            }
+        }
+        let mut triangles = Vec::new();
+        triangles
+            .try_reserve_exact(desc.triangles.shape[0])
+            .map_err(|_| boundary_budget())?;
+        let mut file = open(&desc.triangles, 4)?;
+        let mut buf = [0_u8; 12];
+        for _ in 0..desc.triangles.shape[0] {
+            file.read_exact(&mut buf)?;
+            let chunks = buf.as_chunks::<4>().0;
+            let tri: [usize; 3] = std::array::from_fn(|i| i32::from_le_bytes(chunks[i]) as usize);
+            if tri.iter().any(|&index| index >= points.len()) {
+                return Err(invalid("stored stitch triangle index out of range"));
+            }
+            triangles.push(tri);
+        }
+        Ok(Self { points, triangles })
+    }
+}
+
+struct BoundaryTile {
+    index: usize,
+    mask: Vec<u8>,
+    values: Vec<f32>,
+}
+
+const PROFILE_TILE_BYTES: u64 = (TILE * TILE + (TILE + 1) * (TILE + 1) * 4) as u64;
+
+impl SourceData {
+    fn profile_lattice(&self) -> crate::raster_profile::Lattice {
+        crate::raster_profile::Lattice {
+            origin: [self.lattice.min_x, self.lattice.max_y],
+            cell: self.lattice.cell,
+            rows: self.terrain.height,
+            cols: self.terrain.width,
+        }
+    }
+
+    fn profile_block(
+        &self,
+        tile: &mut Option<BoundaryTile>,
+        row: usize,
+        col: usize,
+    ) -> Result<Option<[f32; 4]>, MapError> {
+        let index = row / TILE * self.tiles_x + col / TILE;
+        let cache = match tile {
+            Some(cache) if cache.index == index => cache,
+            _ => {
+                // Release the previous tile before allocating its replacement.
+                *tile = None;
+                let mask = self.mask_rows(index, 0, TILE)?;
+                let values =
+                    self.values(row / TILE * TILE, TILE + 1, col / TILE * TILE, TILE + 1)?;
+                tile.insert(BoundaryTile {
+                    index,
+                    mask,
+                    values,
+                })
+            }
+        };
+        let r = row % TILE;
+        let c = col % TILE;
+        if cache.mask[r * TILE + c] & export_tin::BLOCK_VALID == 0 {
+            return Ok(None);
+        }
+        let i = r * (TILE + 1) + c;
+        let v = &cache.values;
+        let corners = [v[i], v[i + 1], v[i + TILE + 2], v[i + TILE + 1]];
+        Ok(corners
+            .iter()
+            .all(|&value| self.terrain.classify(value).is_some_and(f64::is_finite))
+            .then_some(corners))
+    }
+}
+
+fn sample_boundary(
+    sources: &[SourceData],
+    stitch: &BoundaryStitch,
+    ring: &[[f64; 2]],
+    tolerance: f64,
+    budget: u64,
+    stitch_used: &mut bool,
+) -> Result<crate::sampled_profile::Profile, MapError> {
+    let ring = if ring.first() == ring.last() {
+        std::borrow::Cow::Borrowed(ring)
+    } else {
+        let mut closed = Vec::new();
+        let len = ring.len().checked_add(1).ok_or_else(boundary_budget)?;
+        if checked_bytes(len, 2, 8)? > budget {
+            return Err(boundary_budget());
+        }
+        closed
+            .try_reserve_exact(len)
+            .map_err(|_| boundary_budget())?;
+        closed.extend_from_slice(ring);
+        closed.push(ring[0]);
+        std::borrow::Cow::Owned(closed)
+    };
+    let stitch_rows = crate::stitch_profile::sample_bound(&stitch.points, &stitch.triangles, &ring)
+        .ok_or_else(boundary_budget)?;
+    let mut total = stitch_rows;
+    let mut largest = 0;
+    for source in sources {
+        let count = crate::raster_profile::plan(&source.profile_lattice(), &ring)?;
+        total = total.checked_add(count).ok_or_else(boundary_budget)?;
+        largest = largest.max(count);
+    }
+    let required = checked_bytes(total, 1, 40)?
+        .checked_add(checked_bytes(
+            largest,
+            1,
+            crate::raster_profile::BYTES_PER_SAMPLE,
+        )?)
+        .and_then(|v| v.checked_add(PROFILE_TILE_BYTES))
+        .and_then(|v| v.checked_add((ring.len() as u64).checked_mul(16)?))
+        .ok_or_else(boundary_budget)?;
+    if required > budget {
+        return Err(boundary_budget());
+    }
+    let mut samples = Vec::new();
+    samples
+        .try_reserve_exact(total)
+        .map_err(|_| boundary_budget())?;
+    for source in sources {
+        let lattice = source.profile_lattice();
+        let count = crate::raster_profile::plan(&lattice, &ring)?;
+        let mut tile = None;
+        crate::raster_profile::append_source_samples(
+            &lattice,
+            &ring,
+            tolerance,
+            count,
+            |row, col| source.profile_block(&mut tile, row, col),
+            &mut samples,
+        )?;
+    }
+    let before_stitch = samples.len();
+    crate::stitch_profile::append_stitch_samples(
+        &stitch.points,
+        &stitch.triangles,
+        &ring,
+        &mut samples,
+    );
+    if samples[before_stitch..]
+        .iter()
+        .any(|p| !p.0.is_finite() || !p.1.is_finite())
+    {
+        return Err(invalid("nonfinite stored stitch sample"));
+    }
+    *stitch_used |= samples.len() != before_stitch;
+    crate::sampled_profile::sort_stations(&mut samples);
+    let mut profile = crate::sampled_profile::filter(&samples, tolerance);
+    profile.dedup_by(|right, left| right.0 == left.0);
+    Ok(profile)
 }
 
 /// The computed effective terrain and its provenance.
@@ -954,6 +1170,33 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                 "output, source caches and sampler scratch exceed max_working_bytes".into(),
             )
         })?;
+    let mut boundary_budget_bytes = remaining;
+    if req.sample_terrain_boundaries {
+        let mut geometry = 0;
+        for layer in &req.modification_layers {
+            if let crate::terrain_mods::Layer::Polygon {
+                features,
+                control_points,
+                ..
+            } = layer
+            {
+                for feature in features.iter().filter(|f| f.generate_boundary) {
+                    // The polygon path holds a widened ring, cumulative
+                    // stations and the layer's interior control points while
+                    // it calls the terrain sampler.
+                    let count = feature.rings[0]
+                        .len()
+                        .checked_add(control_points.len())
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or_else(boundary_budget)?;
+                    geometry = geometry.max(checked_bytes(count, 1, 64)?);
+                }
+            }
+        }
+        boundary_budget_bytes = remaining
+            .checked_sub(geometry)
+            .ok_or_else(boundary_budget)?;
+    }
     // Each tile in flight holds its result (TILE_RESULT_BYTES) until the
     // batch is merged, and each running worker needs a share large enough
     // for a tile result plus its segments and TIN. Shrink the batch (and so
@@ -1113,8 +1356,50 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
 
     let mods_started = Instant::now();
     let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
-    let mods =
-        crate::terrain_mods::apply_version(&req.modification_layers, &grid, &mut values, version)?;
+    let mut boundary_stitch = None;
+    let mut stitch_used = false;
+    let mut boundary = |ring: &[[f64; 2]], units| {
+        let retained = req
+            .stitch_tin
+            .as_ref()
+            .map(BoundaryStitch::memory)
+            .transpose()?
+            .unwrap_or(0);
+        let scratch = boundary_budget_bytes
+            .checked_sub(retained)
+            .and_then(|bytes| bytes.checked_sub(8 * 1024 + (TILE * TILE * 4) as u64))
+            .ok_or_else(boundary_budget)?;
+        if boundary_stitch.is_none() {
+            boundary_stitch = Some(BoundaryStitch::read(req.stitch_tin.as_ref(), base)?);
+        }
+        let tolerance = if units == crate::terrain_mods::LengthUnits::Meters {
+            0.01 * 0.3048
+        } else {
+            0.01
+        };
+        let profile = sample_boundary(
+            &sources,
+            boundary_stitch.as_ref().expect("stitch loaded"),
+            ring,
+            tolerance,
+            scratch,
+            &mut stitch_used,
+        )?;
+        Ok((profile, scratch))
+    };
+    let sampler: Option<&mut crate::terrain_mods::BoundarySampler<'_>> =
+        if req.sample_terrain_boundaries {
+            Some(&mut boundary)
+        } else {
+            None
+        };
+    let mods = crate::terrain_mods::apply_version_with_boundary(
+        &req.modification_layers,
+        &grid,
+        &mut values,
+        version,
+        sampler,
+    )?;
     // The TIFF writer's rounding, once, after the modifications.
     for v in values.iter_mut() {
         if *v != NODATA {
@@ -1126,7 +1411,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     // Both request schemas run the /2 rule, so every receipt names it; a
     // schema 1 request is the /2 rule with no modification layers.
     let method_id = METHOD_ID;
-    let report = json!({
+    let mut report = json!({
         "method_id": method_id,
         "basis": BASIS_EXPORT,
         "grid": {"origin_x": grid.origin_x, "origin_y": grid.origin_y, "cell_size": grid.cell_size,
@@ -1138,12 +1423,15 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         })).collect::<Vec<_>>(),
         "sample_seconds": sample_seconds,
         "export_tin": tin,
-        "stitch_tin": {"supplied": req.stitch_tin.is_some(), "used": false},
+        "stitch_tin": {"supplied": req.stitch_tin.is_some(), "used": stitch_used},
         "modifications": {"layers": mods, "seconds": mods_seconds,
                           "hecras_version": req.hecras_version, "hecras_rule": version.rule()},
         "valid_pixels": valid,
         "seconds": started.elapsed().as_secs_f64(),
     });
+    if req.sample_terrain_boundaries {
+        report["terrain_sampled_boundaries"] = json!({"enabled": true, "qualified": false});
+    }
     Ok(Effective {
         grid,
         values,

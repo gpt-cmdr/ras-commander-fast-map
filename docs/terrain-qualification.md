@@ -91,3 +91,26 @@ isolates the missing sampler from polygon rasterization for that fixture.
 
 The original A–E and B1–B4 corpus remains unavailable. These synthetic
 results do not qualify all terrain modification forms or the Linux wheel.
+
+### Experimental Rust boundary sampling
+
+The qualification branch accepts `"sample_terrain_boundaries": true` on a
+schema-2 export request. Existing requests keep their original refusals.
+The installed baseline Commander reader also retains those refusals.
+The experimental engine tests use direct schema-2 requests with the
+Commander-staged source masks, stitch arrays and modification geometry.
+
+On the two single-source fixtures, the optimized Windows x64 build matched
+both full native repeats for HEC-RAS 6.6 and 7.0.1 at one and four workers.
+It also matched the release precedence case with a supplied stored profile.
+The mixed-source fixture, with original and raised stitch elevations, had
+identical masks and six value differences against HEC-RAS 6.6 and four
+against 7.0.1. All those cells lie outside the polygon in one base export-TIN
+seam column. The sampled path preserves the 161 cells filled by the native
+polygon in and around the nodata gap.
+
+The sampled and constant polygons were tested in both layer orders under
+HEC-RAS 7.0.1. Both orders matched the native repeats bit for bit at one
+and four workers. Swapping priority affects exactly 298 overlapping cells.
+The sampled polygon uses base terrain even where the earlier constant
+polygon crosses its boundary.
