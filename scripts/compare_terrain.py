@@ -3,10 +3,53 @@ import argparse
 from contextlib import ExitStack
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import numpy as np
 import rasterio
+from rasterio.windows import Window
+
+MAX_REFERENCES = 8
+WINDOW_SIZE = 256
+
+
+def validate_provenance(value):
+    if not isinstance(value, dict):
+        raise ValueError('provenance must be an object')
+    for key in ('fixture', 'engine_revision', 'native_release'):
+        if not isinstance(value.get(key), str) or not value[key].strip():
+            raise ValueError('nonempty provenance string required: ' + key)
+    if not isinstance(value.get('options'), dict):
+        raise ValueError('options must be an object')
+    for key in ('source_order', 'layer_inventory'):
+        if not isinstance(value.get(key), list):
+            raise ValueError(key + ' must be an ordered list')
+        if any(not isinstance(v, str) or not v.strip() for v in value[key]):
+            raise ValueError(key + ' entries must be nonempty portable identity strings')
+    hashes = value.get('input_hashes')
+    if not isinstance(hashes, dict) or not hashes:
+        raise ValueError('input_hashes must be a nonempty identity-to-SHA256 object')
+    for key, sha in hashes.items():
+        if not isinstance(key, str) or not key.strip() or not isinstance(sha, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', sha):
+            raise ValueError('invalid input SHA256 entry')
+
+
+def artifact(path):
+    # GDAL reports the files participating in this dataset, including .msk and
+    # .aux.xml. Reject nonlocal dependencies instead of incompletely binding them.
+    root = Path(path).resolve().parent
+    with rasterio.open(path) as dataset:
+        files = dataset.files
+        if not files:
+            raise ValueError('dataset has no local participating files')
+        result = []
+        for name in files:
+            file = Path(name).resolve()
+            if not file.is_file() or file.parent != root:
+                raise ValueError('dataset dependency must be a local sibling file')
+            result.append(dict(identity=file.name, sha256=digest(file)))
+        return sorted(result, key=lambda item: item['identity'])
 
 
 def digest(path):
@@ -25,8 +68,14 @@ def metadata(d):
 
 
 def compare(ours, references):
-    if not references:
-        raise ValueError('at least one reference required')
+    if not 2 <= len(references) <= MAX_REFERENCES:
+        raise ValueError('qualification requires 2 through 8 reference exports')
+    identities = [Path(p).resolve() for p in [ours, *references]]
+    if len(set(identities)) != len(identities):
+        raise ValueError('engine and reference paths must be distinct')
+    for i, path in enumerate(identities):
+        if any(path.samefile(other) for other in identities[:i]):
+            raise ValueError('engine and reference files must be distinct')
     counts = dict(stable_pixels=0, variable_pixels=0, stable_mask_diff=0,
                   stable_bit_diff=0, variable_matches_any=0, variable_matches_none=0)
     samples = []
@@ -37,10 +86,13 @@ def compare(ours, references):
             raise ValueError('single-band Float32 with CRS required')
         if any(m != metas[0] for m in metas[1:]):
             raise ValueError('shape/transform/CRS/extent/nodata metadata mismatch')
-        for _, window in ds[0].block_windows(1):
+        windows = (Window(col, row, min(WINDOW_SIZE, ds[0].width-col),
+                          min(WINDOW_SIZE, ds[0].height-row))
+                   for row in range(0, ds[0].height, WINDOW_SIZE)
+                   for col in range(0, ds[0].width, WINDOW_SIZE))
+        for window in windows:
             arrays = [d.read(1, window=window) for d in ds]
-            masks = [(d.read_masks(1, window=window) != 0) & ~np.isnan(a)
-                     for d, a in zip(ds, arrays)]
+            masks = [d.read_masks(1, window=window) != 0 for d in ds]
             bits = [a.view(np.uint32) for a in arrays]
             def equal(i, j):
                 return (masks[i] == masks[j]) & (~masks[i] | (bits[i] == bits[j]))
@@ -57,7 +109,11 @@ def compare(ours, references):
                                ('variable_matches_any', ~stable & matches),
                                ('variable_matches_none', ~stable & ~matches)]:
                 counts[key] += int(value.sum())
-            for r, c in np.argwhere(mask_diff | bit_diff)[:max(0, 32-len(samples))]:
+            # Coordinates are bounded by the fixed window, and never collected
+            # once the diagnostic limit has been reached.
+            coordinates = (np.argwhere(mask_diff | bit_diff)[:32-len(samples)]
+                           if len(samples) < 32 else ())
+            for r, c in coordinates:
                 row, col = int(r + window.row_off), int(c + window.col_off)
                 x, y = ds[0].xy(row, col)
                 samples.append(dict(row=row, col=col, x=x, y=y,
@@ -78,11 +134,9 @@ def main(argv=None):
     receipt = dict(schema='fast-map-terrain-qualification/1', status='error', accepted=False)
     try:
         provenance = json.loads(args.provenance.read_text())
-        for key in ('fixture', 'engine_revision', 'native_release', 'options', 'source_order', 'layer_inventory', 'input_hashes'):
-            if key not in provenance:
-                raise ValueError('missing provenance: ' + key)
+        validate_provenance(provenance)
         receipt['provenance'] = provenance
-        receipt['artifacts'] = [dict(role='engine' if i == 0 else 'reference', sha256=digest(path))
+        receipt['artifacts'] = [dict(role='engine' if i == 0 else 'reference', files=artifact(path))
                                 for i, path in enumerate([args.ours, *args.references])]
         receipt['harness_sha256'] = digest(__file__)
         receipt.update(compare(args.ours, args.references))

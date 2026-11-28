@@ -1,13 +1,23 @@
 import tempfile
+import shutil
 import unittest
 from pathlib import Path
 import numpy as np
 import rasterio
 from rasterio.transform import from_origin
-from compare_terrain import compare, main
+from compare_terrain import compare, main, artifact, validate_provenance
 
 
 class TerrainComparison(unittest.TestCase):
+    def refs(self, path):
+        other = path.with_name(path.stem + '_repeat.tif')
+        shutil.copyfile(path, other)
+        for suffix in ('.msk', '.aux.xml'):
+            sidecar = Path(str(path) + suffix)
+            if sidecar.exists():
+                shutil.copyfile(sidecar, str(other) + suffix)
+        return [path, other]
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -27,7 +37,7 @@ class TerrainComparison(unittest.TestCase):
     def test_bits_and_masks(self):
         a = self.raster('a', [0, 1, 2])
         b = self.raster('b', [-0., np.nextafter(np.float32(1), np.float32(2)), 2], [255,255,0])
-        r = compare(a, [b])
+        r = compare(a, self.refs(b))
         self.assertEqual(r['counts']['stable_bit_diff'], 2)
         self.assertEqual(r['counts']['stable_mask_diff'], 1)
         self.assertFalse(r['accepted'])
@@ -40,14 +50,63 @@ class TerrainComparison(unittest.TestCase):
         self.assertEqual(r['counts']['variable_pixels'], 1)
         self.assertEqual(r['counts']['stable_bit_diff'], 1)
         self.assertFalse(r['accepted'])
-        self.assertTrue(compare(b, [b,c])['accepted'])
+        d = self.raster('d', [1, 2])
+        self.assertTrue(compare(d, [b,c])['accepted'])
 
     def test_nan_and_metadata(self):
         a = self.raster('a', [float('nan')], nodata=float('nan'))
-        self.assertTrue(compare(a, [a])['accepted'])
+        ref = self.raster('ref', [float('nan')], nodata=float('nan'))
+        self.assertTrue(compare(a, self.refs(ref))['accepted'])
         b = self.raster('b', [float('nan')], nodata=float('nan'), crs='EPSG:4326')
         with self.assertRaises(ValueError):
-            compare(a, [b])
+            compare(a, self.refs(b))
+
+    def test_explicit_nan_masks_and_payloads(self):
+        a = self.raster('a', [float('nan')], [255])
+        b = self.raster('b', [float('nan')], [0])
+        r = compare(a, self.refs(b))
+        self.assertEqual(r['counts']['stable_mask_diff'], 1)
+        self.assertFalse(r['accepted'])
+        payload = np.array([0x7fc00001], dtype='uint32').view('float32')[0]
+        c = self.raster('c', [payload], [255])
+        self.assertEqual(compare(a, self.refs(c))['counts']['stable_bit_diff'], 1)
+
+    def test_reference_count_and_identity(self):
+        a = self.raster('a', [1])
+        b = self.raster('b', [1])
+        for refs in ([b], [b,b], [a,b], [b]*9):
+            with self.assertRaises(ValueError):
+                compare(a, refs)
+
+    def test_provenance_and_sidecars(self):
+        valid = dict(fixture='fixture', engine_revision='revision', native_release='7.0.1',
+                     options={}, source_order=[], layer_inventory=[], input_hashes={'input': 'a'*64})
+        validate_provenance(valid)
+        for key in valid:
+            with self.assertRaises(ValueError):
+                validate_provenance(dict(valid, **{key: None}))
+        # Force external masks independently of the installed GDAL default.
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=False):
+            a = self.raster('a', [1], [255])
+        before = artifact(a)
+        self.assertTrue(any(v['identity'].endswith('.msk') for v in before))
+        with rasterio.Env(GDAL_TIFF_INTERNAL_MASK=False):
+            with rasterio.open(a, 'r+') as dataset:
+                dataset.write_mask(np.array([[0]], dtype='uint8'))
+        self.assertNotEqual(before, artifact(a))
+
+    def test_valid_infinity_bits(self):
+        a = self.raster('a', [float('inf')], [255])
+        b = self.raster('b', [float('inf')], [255])
+        self.assertTrue(compare(a, self.refs(b))['accepted'])
+
+    def test_fixed_windows_and_sample_limit(self):
+        a = self.raster('a', [1]*600)
+        b = self.raster('b', [2]*600)
+        result = compare(a, self.refs(b))
+        self.assertEqual(result['counts']['stable_bit_diff'], 600)
+        self.assertEqual(len(result['samples']), 32)
+        self.assertEqual(result['samples'][-1]['col'], 31)
 
     def test_error_receipt_exit(self):
         receipt = self.root / 'receipt.json'
