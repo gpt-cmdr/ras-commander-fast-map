@@ -113,6 +113,48 @@ fn grid(x: f64, y: f64, cell: f64, w: usize, h: usize) -> Grid {
     }
 }
 
+#[test]
+fn terrain_sampled_polygon_is_explicit_and_uses_the_source_elevation() {
+    let dir = scratch();
+    let g = grid(0.0, 8.0, 1.0, 8, 8);
+    write_source(&dir, "source.tif", g, vec![100.0; 64]);
+    write_mask(&dir, "source.mask", 8, 8, |r, c| r < 7 && c < 7);
+    let sources = json!([{"path":"source.tif", "mask":mask("source.mask", 8, 8)}]);
+    let extra = json!({
+        "schema": effective_terrain::SCHEMA,
+        "modifications": 1,
+        "modification_layers": [{
+            "kind":"polygon", "name":"sampled", "priority":0,
+            "features":[{
+                "rings":[[[1.25,6.75],[6.75,6.75],[6.75,1.25],[1.25,1.25]]],
+                "generate_boundary":true, "elevation_type":"SetValue", "elevation":0.0
+            }],
+            "control_points":[{"x":3.5,"y":4.5,"elevation":50.0}]
+        }]
+    });
+    let mut req = request(sources, extra);
+    assert!(matches!(
+        effective_terrain::compute(&req, &dir),
+        Err(ras_commander_fast_map::MapError::Unsupported(_))
+    ));
+    req.sample_terrain_boundaries = true;
+    let computed = effective_terrain::compute(&req, &dir).unwrap();
+    assert_eq!(computed.values[3 * 8 + 3], 50.0);
+    assert_eq!(computed.values[0], 100.0);
+    req.basis = Some("stored_map".into());
+    assert!(req.validate().is_err());
+    req.basis = None;
+    let ras_commander_fast_map::terrain_mods::Layer::Polygon { features, .. } =
+        &mut req.modification_layers[0]
+    else {
+        unreachable!()
+    };
+    features[0].rings[0][2][0] = 1.0e40;
+    let error = effective_terrain::compute(&req, &dir).err().unwrap();
+    assert!(error.to_string().contains("Float32 station range"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Plane z = 100 + 0.5 x + 0.25 y sampled at pixel centres, already on the 1/32 grid.
 fn plane(g: &Grid) -> Vec<f32> {
     let mut v = Vec::with_capacity(g.width * g.height);
@@ -619,6 +661,18 @@ fn stored_map_basis_is_the_source_cells() {
     let srcs = json!([{"path": "a.tif", "mask": mask("a.u1", 20, 12)}]);
     let export = effective_terrain::compute(&request(srcs.clone(), json!({})), &dir).unwrap();
     assert_eq!(export.report["basis"], "export");
+    assert_eq!(
+        export.report["export_tin"]["tie_rule"],
+        "center-two-step-cocircular-diagonals/1"
+    );
+    let opt_out = request(srcs.clone(), json!({"center_export_tin_ties": false}));
+    let previous = effective_terrain::compute(&opt_out, &dir).unwrap();
+    assert!(previous.report["export_tin"]["tie_rule"].is_null());
+    let invalid = request(
+        srcs.clone(),
+        json!({"basis": "stored_map", "center_export_tin_ties": true}),
+    );
+    assert!(invalid.validate().is_err());
     let out =
         effective_terrain::compute(&request(srcs, json!({"basis": "stored_map"})), &dir).unwrap();
     assert_eq!(out.grid, g);

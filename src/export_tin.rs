@@ -410,6 +410,8 @@ fn collect_source(
 /// Why a tile's TIN could not be built (the tile keeps its sampled values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TinError(pub &'static str);
+pub(crate) const PERIMETER_POINT_BUDGET: &str =
+    "sampled perimeter TIN exceeds its admitted point count";
 
 const DEL: u8 = 64;
 const NONE: i32 = -1;
@@ -778,11 +780,17 @@ impl Factory {
 
     /// Make segment A->B a constraint edge, splitting crossed edges.
     fn enforce(&mut self, seg: &Seg, off: (f64, f64)) -> Result<(), TinError> {
-        self.enforce_edge(seg, off, false)
+        self.enforce_edge(seg, off, false, usize::MAX)
     }
 
     /// `enforce` with the edges marked as perimeter (`perim`) or breakline.
-    fn enforce_edge(&mut self, seg: &Seg, off: (f64, f64), perim: bool) -> Result<(), TinError> {
+    fn enforce_edge(
+        &mut self,
+        seg: &Seg,
+        off: (f64, f64),
+        perim: bool,
+        limit: usize,
+    ) -> Result<(), TinError> {
         let (mut ax, mut ay) = (seg.a[0] + off.0, seg.a[1] + off.1);
         let (bx, by) = (seg.b[0] + off.0, seg.b[1] + off.1);
         let (t, p) = self.find_nearest(bx, by);
@@ -849,6 +857,9 @@ impl Factory {
                 self.update_zm(q, pz, pm);
                 (ax, ay) = self.xy(q);
                 continue;
+            }
+            if self.x.len() >= limit {
+                return Err(TinError(PERIMETER_POINT_BUDGET));
             }
             let cnt = self.add_point(px, py, pz, pm);
             let n6t = tr.n[e];
@@ -1092,7 +1103,10 @@ fn octagon(tol: f64, mx_x: f64, mn_x: f64, mx_y: f64, mn_y: f64) -> (Factory, (f
 }
 
 /// Triangulate `segs` (non-empty), enforce them, delete and clean.
-pub(crate) fn build_tin(segs: &[Seg]) -> Result<CleanTin, TinError> {
+fn build_tin(
+    segs: &[Seg],
+    on_ready: impl FnOnce(&Factory, &CleanTin, f64),
+) -> Result<CleanTin, TinError> {
     let min_m = segs.iter().map(|s| s.a[3]).fold(f64::INFINITY, f64::min);
     let tol = 0.01_f64.min(min_m * 0.1);
     let sb = bbox(segs);
@@ -1160,11 +1174,13 @@ pub(crate) fn build_tin(segs: &[Seg]) -> Result<CleanTin, TinError> {
         .map(|i| [f.x[i] + mn_x, f.y[i] + mn_y, f.z[i] + 0.0])
         .collect();
     let triangles = f.t.iter().filter(|t| t.f & DEL == 0).map(|t| t.v).collect();
-    Ok(CleanTin {
+    let tin = CleanTin {
         points,
         triangles,
         crossings: f.crossings,
-    })
+    };
+    on_ready(&f, &tin, lim);
+    Ok(tin)
 }
 
 /// RAS Mapper's perimeter-constrained TIN (polygon modifications): extent of
@@ -1177,6 +1193,7 @@ pub(crate) fn perimeter_tin(
     perim: &[[f64; 3]],
     mass: &[[f64; 3]],
     tol: f64,
+    point_limit: Option<usize>,
 ) -> Result<CleanTin, TinError> {
     let ext = |pts: &mut dyn Iterator<Item = &[f64; 3]>| {
         let mut e = (
@@ -1223,7 +1240,10 @@ pub(crate) fn perimeter_tin(
             a: [w[0][0], w[0][1], w[0][2], f64::NAN],
             b: [w[1][0], w[1][1], w[1][2], f64::NAN],
         };
-        if f.enforce_edge(&seg, off, true).is_err() {
+        if let Err(error) = f.enforce_edge(&seg, off, true, point_limit.unwrap_or(usize::MAX)) {
+            if point_limit.is_some() {
+                return Err(error);
+            }
             break;
         }
     }
@@ -1260,11 +1280,24 @@ pub(crate) fn perimeter_tin(
 /// Rasterize `tin` over tile `ras` into `buf` (256 x 256, NaN = not
 /// written); returns the number of writes.
 pub(crate) fn rasterize(tin: &CleanTin, ras: &TileGrid, buf: &mut [f32]) -> u64 {
+    rasterize_triangles(
+        tin.triangles
+            .iter()
+            .map(|t| t.map(|i| tin.points[i as usize])),
+        ras,
+        |i, z| buf[i] = z,
+    )
+}
+
+fn rasterize_triangles(
+    triangles: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    ras: &TileGrid,
+    mut put: impl FnMut(usize, f32),
+) -> u64 {
     let (rows, cols) = (TILE as i64, TILE as i64);
     let cs = ras.cs;
     let mut writes = 0;
-    for tri in &tin.triangles {
-        let [p0, p1, p2] = tri.map(|i| tin.points[i as usize]);
+    for [p0, p1, p2] in triangles {
         let ([x0, y0, z0], [x1, y1, z1], [x2, y2, z2]) = (p0, p1, p2);
         if (y0 == y1 && y1 == y2) || (x0 == x1 && x1 == x2) {
             continue;
@@ -1311,7 +1344,7 @@ pub(crate) fn rasterize(tin: &CleanTin, ras: &TileGrid, buf: &mut [f32]) -> u64 
                     // Writes are clipped to the tile (and, by the caller,
                     // to the export grid).
                     if (0..rows).contains(&i) && (0..cols).contains(&j) && !z.is_nan() {
-                        buf[(i * cols + j) as usize] = z as f32;
+                        put((i * cols + j) as usize, z as f32);
                         writes += 1;
                     }
                 }
@@ -1328,6 +1361,104 @@ pub(crate) fn rasterize(tin: &CleanTin, ras: &TileGrid, buf: &mut [f32]) -> u64 
     writes
 }
 
+/// If an unconstrained live edge has a legal, exactly cocircular flip,
+/// return the two alternate triangles. Both diagonals must lie inside the
+/// quadrilateral, and the alternate triangles must pass the export gap cap.
+fn alternate_triangles(
+    f: &Factory,
+    tin: &CleanTin,
+    slot: usize,
+    edge: usize,
+    limit: f64,
+) -> Option<[[[f64; 3]; 3]; 2]> {
+    let first = f.t[slot];
+    let neighbor = first.n[edge];
+    if neighbor <= slot as i32 || first.f & ((1 | 8) << edge) != 0 {
+        return None;
+    }
+    let second = f.tri(neighbor);
+    let opposite_edge = second.n.iter().position(|&i| i == slot as i32)?;
+    if second.f & (DEL | ((1 | 8) << opposite_edge)) != 0 {
+        return None;
+    }
+    let a_id = first.v[edge];
+    let b_id = first.v[(edge + 1) % 3];
+    if second.v[opposite_edge] != b_id || second.v[(opposite_edge + 1) % 3] != a_id {
+        return None;
+    }
+    let [a, b, c, d] = [
+        a_id,
+        b_id,
+        first.v[(edge + 2) % 3],
+        second.v[(opposite_edge + 2) % 3],
+    ]
+    .map(|i| tin.points[i as usize]);
+    let orient = |p: [f64; 3], q: [f64; 3], r: [f64; 3]| cross(p[0], p[1], q[0], q[1], r[0], r[1]);
+    let separates = |p, q, r, s| {
+        let a = orient(p, q, r);
+        let b = orient(p, q, s);
+        (a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0)
+    };
+    if (c[0] - d[0]).abs() > limit
+        || (c[1] - d[1]).abs() > limit
+        || !separates(a, b, c, d)
+        || !separates(c, d, a, b)
+        || ![a, b, c, d].iter().flatten().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let [u, v, w] = [a, b, c].map(|p| [p[0] - d[0], p[1] - d[1]]);
+    let det = |p: [f64; 2], q: [f64; 2]| p[0] * q[1] - p[1] * q[0];
+    let norm = |p: [f64; 2]| p[0] * p[0] + p[1] * p[1];
+    if det(u, v) * norm(w) + det(v, w) * norm(u) + det(w, u) * norm(v) != 0.0 {
+        return None;
+    }
+    Some([[c, d, a], [d, c, b]].map(|[p, q, r]| {
+        if orient(p, q, r) > 0.0 {
+            [p, q, r]
+        } else {
+            [q, p, r]
+        }
+    }))
+}
+
+fn center_two_step_ties(
+    f: &Factory,
+    tin: &CleanTin,
+    limit: f64,
+    ras: &TileGrid,
+    buf: &mut [f32],
+) -> u64 {
+    let mut bounds: Vec<_> = buf.iter().map(|&z| [z, z]).collect();
+    for (slot, tri) in f.t.iter().enumerate().filter(|(_, tr)| tr.f & DEL == 0) {
+        for edge in 0..tri.v.len() {
+            if let Some(alternate) = alternate_triangles(f, tin, slot, edge, limit) {
+                rasterize_triangles(alternate, ras, |i, z| {
+                    if buf[i].is_finite() && z.is_finite() {
+                        bounds[i][0] = bounds[i][0].min(z);
+                        bounds[i][1] = bounds[i][1].max(z);
+                    }
+                });
+            }
+        }
+    }
+    let mut changed = 0;
+    for (z, [lo, hi]) in buf.iter_mut().zip(bounds) {
+        use crate::effective_terrain::{NODATA, quantize};
+        let lo = quantize(lo.into());
+        let hi = quantize(hi.into());
+        if f64::from(hi) - f64::from(lo) == 2.0 / 32.0 {
+            let middle = ((f64::from(hi) + f64::from(lo)) / 2.0) as f32;
+            let current = quantize((*z).into());
+            if lo != NODATA && hi != NODATA && middle != NODATA && current != middle {
+                *z = middle;
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
 /// One output tile's export TIN.
 #[derive(Default)]
 pub(crate) struct TileOutcome {
@@ -1337,6 +1468,7 @@ pub(crate) struct TileOutcome {
     pub triangles: u64,
     pub writes: u64,
     pub crossings: u64,
+    pub centered_ties: u64,
     pub error: Option<TinError>,
 }
 
@@ -1345,7 +1477,11 @@ pub(crate) fn tile(
     sources: &[&dyn BlockSource],
     ras: &TileGrid,
     plan: &mut Plan,
+    center_ties: bool,
 ) -> Result<TileOutcome, MapError> {
+    if center_ties {
+        plan.add(2 * TILE_RESULT_BYTES)?;
+    }
     let mut segs = Vec::new();
     for s in sources {
         segs.extend(collect_source(*s, ras, plan)?);
@@ -1358,13 +1494,22 @@ pub(crate) fn tile(
         ..Default::default()
     };
     plan.add(TILE_RESULT_BYTES)?;
-    match build_tin(&segs) {
-        Ok(tin) => {
+    match build_tin(&segs, |factory, tin, limit| {
+        if center_ties {
             let mut buf = vec![f32::NAN; TILE * TILE];
-            out.writes = rasterize(&tin, ras, &mut buf);
+            out.writes = rasterize(tin, ras, &mut buf);
+            out.centered_ties = center_two_step_ties(factory, tin, limit, ras, &mut buf);
+            out.values = Some(buf);
+        }
+    }) {
+        Ok(tin) => {
+            if !center_ties {
+                let mut buf = vec![f32::NAN; TILE * TILE];
+                out.writes = rasterize(&tin, ras, &mut buf);
+                out.values = Some(buf);
+            }
             out.triangles = tin.triangles.len() as u64;
             out.crossings = tin.crossings;
-            out.values = Some(buf);
         }
         Err(e) => out.error = Some(e),
     }
@@ -1378,6 +1523,40 @@ mod tests {
     /// Unit tile over [0, 256] x [0, 256], pixel size 1.
     fn unit_tile() -> TileGrid {
         TileGrid::new(0.0, 256.0, 0.0, 256.0)
+    }
+
+    #[test]
+    fn centers_two_step_cocircular_ties_without_unmasking_or_flipping_constraints() {
+        let mut f = Factory::new(0.01);
+        f.add_tri([0, 1, 2], [NONE, NONE, 1]);
+        f.add_tri([0, 2, 3], [0, NONE, NONE]);
+        let tin = CleanTin {
+            points: vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 2.0, 0.25],
+                [0.0, 2.0, 0.0],
+            ],
+            triangles: vec![[0, 1, 2], [0, 2, 3]],
+            crossings: 0,
+        };
+        let tile = unit_tile();
+        let mut base = vec![f32::NAN; TILE * TILE];
+        rasterize(&tin, &tile, &mut base);
+        let mut centered = base.clone();
+        let cell = (TILE - 1) * TILE;
+        assert_eq!(base[cell], 2.0 / 32.0);
+        assert!(center_two_step_ties(&f, &tin, 3.0, &tile, &mut centered) > 0);
+        assert_eq!(centered[cell], 1.0 / 32.0);
+        assert!(
+            base.iter()
+                .zip(&centered)
+                .all(|(a, b)| a.is_nan() == b.is_nan())
+        );
+
+        f.t[0].f = 1 << 2;
+        assert_eq!(center_two_step_ties(&f, &tin, 3.0, &tile, &mut base), 0);
+        assert_eq!(base[cell], 2.0 / 32.0);
     }
 
     fn p(x: f64, y: f64, z: f64, m: f64) -> [f64; 4] {
@@ -1414,7 +1593,7 @@ mod tests {
     }
 
     fn render(segs: &[Seg]) -> Vec<f32> {
-        let tin = build_tin(segs).unwrap();
+        let tin = build_tin(segs, |_, _, _| {}).unwrap();
         let mut buf = vec![f32::NAN; TILE * TILE];
         rasterize(&tin, &unit_tile(), &mut buf);
         buf
@@ -1504,7 +1683,7 @@ mod tests {
             a: pt(22.0, 21.0),
             b: pt(22.0, 22.0),
         });
-        let tin = build_tin(&segs).unwrap();
+        let tin = build_tin(&segs, |_, _, _| {}).unwrap();
         let mut buf = vec![f32::NAN; TILE * TILE];
         rasterize(&tin, &unit_tile(), &mut buf);
         assert_eq!(at(&buf, 21.5, 21.5), 21.5);
