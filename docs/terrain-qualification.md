@@ -114,3 +114,22 @@ HEC-RAS 7.0.1. Both orders matched the native repeats bit for bit at one
 and four workers. Swapping priority affects exactly 298 overlapping cells.
 The sampled polygon uses base terrain even where the earlier constant
 polygon crosses its boundary.
+
+### One-step export TIN seam tolerance
+
+Set `"center_export_tin_ties": true` on an experimental export request to
+use `center-two-step-cocircular-diagonals/1`. It evaluates both diagonals
+of convex, exactly cocircular pairs of live gap-fill triangles where the
+shared edge is unconstrained and the alternate diagonal fits the existing
+gap limit. A valid cell gets the midpoint if the rounded candidate
+elevations span exactly two 1/32-ft steps. Other spreads and nodata cells
+keep their original values. This is an elevation tolerance rule with a
+measured scope. The default export keeps its existing operation order.
+
+On the mixed-source 4/8-ft EPSG:2275 fixture, the opt-in reduced maximum
+absolute error from 0.0625 ft to 0.03125 ft with identical complete masks.
+The result held for HEC-RAS 6.6 and 7.0.1, full extent at factor 1, on base,
+polygon-modified and raised-stitch variants. One and four workers produced
+identical TIFFs. The rule acts on base terrain before modifications.
+This fixture does not establish a tolerance for arbitrary modification
+combinations, geometries or real terrains.

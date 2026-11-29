@@ -187,6 +187,10 @@ pub struct Request {
     /// export basis. Applies only where release rules require terrain sampling.
     #[serde(default)]
     pub sample_terrain_boundaries: bool,
+    /// Center two-step elevation differences between legal cocircular
+    /// diagonals of the export gap-fill TIN. Applies before modifications.
+    #[serde(default)]
+    pub center_export_tin_ties: bool,
     /// HEC-RAS release whose modification rules to follow (omitted: the
     /// 7.0.1 rule). One of the labels in
     /// [`crate::terrain_mods::HECRAS_VERSIONS`]; any other label is refused
@@ -253,6 +257,11 @@ pub fn method_record() -> Value {
         "terrain_sampled_boundaries": {
             "request_field": "sample_terrain_boundaries",
             "schema": SCHEMA, "basis": BASIS_EXPORT, "qualified": false
+        },
+        "export_tin_ties": {
+            "request_field": "center_export_tin_ties", "basis": BASIS_EXPORT,
+            "rule": "center-two-step-cocircular-diagonals/1",
+            "qualification": "experimental; a two-step span has a midpoint within one 1/32 step in raster elevation units"
         },
         "rounding": "binary32, then nearest 1/32 with ties to even",
         "nodata": NODATA,
@@ -343,6 +352,9 @@ impl Request {
             return Err(invalid("threads and max_working_bytes must be positive"));
         }
         let basis = Basis::parse(self.basis.as_deref())?;
+        if self.center_export_tin_ties && basis != Basis::Export {
+            return Err(invalid("center_export_tin_ties needs the export basis"));
+        }
         if self.sample_terrain_boundaries && (self.schema != SCHEMA || basis != Basis::Export) {
             return Err(invalid(
                 "sample_terrain_boundaries needs request schema 2 and the export basis",
@@ -1203,7 +1215,11 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     // the number of concurrent workers) until that holds, or refuse before
     // any read.
     let tr = export_tin::TILE_RESULT_BYTES;
-    let min_share = 2 * tr;
+    let min_share = if req.center_export_tin_ties {
+        4 * tr
+    } else {
+        2 * tr
+    };
     let mut batch = threads.saturating_mul(4).min(remaining / (2 * tr));
     let tin_share = loop {
         if batch == 0 {
@@ -1307,6 +1323,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     let (mut n_tiles, mut n_segs, mut n_tris, mut n_px, mut n_cross) =
         (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
     let mut failures = Vec::new();
+    let mut centered_ties = 0;
     for chunk in tiles.chunks(batch as usize) {
         let results: Vec<Result<export_tin::TileOutcome, MapError>> = pool.install(|| {
             chunk
@@ -1316,7 +1333,12 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                         share: tin_share,
                         used: 0,
                     };
-                    export_tin::tile(&srcs, &lattice.tile_grid(l, m), &mut plan)
+                    export_tin::tile(
+                        &srcs,
+                        &lattice.tile_grid(l, m),
+                        &mut plan,
+                        req.center_export_tin_ties,
+                    )
                 })
                 .collect()
         });
@@ -1329,6 +1351,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             n_segs += o.segments;
             n_tris += o.triangles;
             n_cross += o.crossings;
+            centered_ties += o.centered_ties;
             if let Some(e) = o.error {
                 failures.push(json!({"tile": [l, m], "error": e.0}));
             }
@@ -1347,12 +1370,16 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     }
     let failed_tiles = failures.len();
     failures.truncate(20);
-    let tin = json!({
+    let mut tin = json!({
         "tiles": n_tiles, "segments": n_segs, "triangles": n_tris, "pixels": n_px,
         "constraint_crossings": n_cross, "failed_tiles": failed_tiles, "failures": failures,
         "hash_type_id": export_tin::HASH_TYPE_ID, "collect_workers": export_tin::COLLECT_WORKERS,
         "seconds": tin_started.elapsed().as_secs_f64(),
     });
+    if req.center_export_tin_ties {
+        tin["tie_rule"] = json!("center-two-step-cocircular-diagonals/1");
+        tin["centered_tile_samples"] = json!(centered_ties);
+    }
 
     let mods_started = Instant::now();
     let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
