@@ -85,12 +85,13 @@
 //!     with the five-ribbon TIN and rasterizer above.
 //! * **Polygons** (one ring) with a constant elevation and no control point
 //!   inside: pixel centres inside (even-odd). Otherwise (boundary elevations,
-//!   a control point inside) RAS Mapper's perimeter TIN:
+//!   shape Z or a control point inside) RAS Mapper's perimeter TIN:
 //!   - *Perimeter profile.* With boundary elevations on, control points
 //!     within the Elev Pt Tolerance of the perimeter give the profile (at
 //!     their nearest perimeter station); without such points the stored
 //!     perimeter profile is used. With boundary elevations off the profile
-//!     is the constant Elevation Value. The profile is filtered (Douglas-
+//!     comes from the vertex elevations for a shape-Z ring or the constant
+//!     Elevation Value otherwise. The profile is filtered (Douglas-
 //!     Peucker, 0.01 ft or 0.01 x 0.3048 m, binary32).
 //!   - *Perimeter points.* The ring with the profile's stations injected and
 //!     z from the profile; vertices before the first or after the last
@@ -320,12 +321,13 @@ pub fn method_record() -> Value {
             "polygon": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower", "Add"],
                         "constant": "no boundary elevations and no control point inside: constant fill",
                         "tin": "boundary elevations from perimeter control points or a stored perimeter profile, interior control points as mass points",
+                        "shape_z": "one finite Float32-representable vertex_z per vertex of a single ring with generate_boundary=false; a closed ring repeats the first elevation",
                         "requires": "one ring (no interior ring, one part)"},
             "ellipse": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"], "rotation": "degrees, any; positive turns the RadiusX axis clockwise in map view"}
         },
         "ground_line_rule": "profile: binary32 stations shifted to start at 0, clamped to the length, first value per station, 100 ft (100/3.281 m) densification from a running start that only advances over segments longer than the spacing, length appended when the last station is > 0.01 short; binary32 linear query clamped at both ends. Offset lines: toes at Max Reach/2, ridges at Top Width/2, M = centerline station; joints meet at the offset-segment intersection (M averaged) or get the previous end, an arc split while chord-mid/r < 0.95, and the next start; square ends; self-intersections trimmed (farthest crossing later segment, M averaged); profile stations injected by M fraction. Centre and ridges z = profile(station); toes z = profile -/+ (Max Reach/2 - Top Width/2)/slope (binary32 half-widths, binary64 product), slope 0 read as 0.001; Max Reach <= Top Width folds the toes inside the ridges (those strips draw nothing). Ribbon TIN (left toe, left ridge, centre, right ridge, right toe; 0.01 dedupe; shorter diagonal, ties advance the right ribbon; fan at the end), rasterized per 256-pixel output tile with the export TIN rasterizer (inclusive, last triangle wins, clockwise triangles draw nothing). Top Width <= 0 or Max Reach <= 0: no change",
         "system_rule": "named features joined in feature-ID order (same name, elevation type and Elev Pt Tolerance; end-to-start within 60 ft; nearest first), centerline = members' vertices concatenated; profile = member profiles offset by the running last station, each member's first point a control cross section (Max Reach <= 0 read as 2 x Top Width) that enters the centre profile first (the next feature's start elevation wins at a junction); a closing cross section at the system end; per section, cross-section lines perpendicular to the chord half a reach up and down the centerline carry the trapezoid (Top Width = Max Reach narrowed by 0.01), a changing template with positive Transition Percent ends its section Top Width x Transition Percent early (NaN adds nothing); toe and ridge stream lines grown in 4-16 lateral steps (resample, smooth blend, Douglas-Peucker, crossing trims), M-fraction injection, template values interpolated by station; same ribbon TIN and rasterizer; drawn at the highest member feature ID",
-        "polygon_rule": "constant: pixel centre inside (even-odd). TIN: perimeter profile from control points within Elev Pt Tolerance of the perimeter (boundary elevations on), else the stored profile (on), else the constant Elevation Value; Douglas-Peucker filtered at 0.01 ft (binary32); perimeter points with z from the profile (wrapping across the ring start); Delaunay factory of the export TIN at 0.1 ft (binary32 widened), extent of perimeter and mass points (10 x tolerance, 1:8) widened to 3 x the perimeter's, perimeter then interior control points inserted, perimeter enforced, triangles touching the super polygon deleted and the deletion flooded across non-perimeter edges; rasterized per output tile over the cells holding the polygon's extent",
+        "polygon_rule": "constant: pixel centre inside (even-odd). TIN: perimeter profile from control points within Elev Pt Tolerance of the perimeter (boundary elevations on), else the stored profile (on), vertex elevations at perimeter stations for shape Z (boundary elevations off), or the constant Elevation Value; Douglas-Peucker filtered at 0.01 ft (binary32); perimeter points with z from the profile (wrapping across the ring start); Delaunay factory of the export TIN at 0.1 ft (binary32 widened), extent of perimeter and mass points (10 x tolerance, 1:8) widened to 3 x the perimeter's, perimeter then interior control points inserted, perimeter enforced, triangles touching the super polygon deleted and the deletion flooded across non-perimeter edges; rasterized per output tile over the cells holding the polygon's extent",
         "ellipse_rule": "per output-tile pixel centre: circle (equal radii) distance <= radius; otherwise (c dx + s dy)^2/rx^2 + (s dx - c dy)^2/ry^2 <= 1 with c, s = cos, sin(-rotation degrees), so a positive rotation turns the RadiusX axis clockwise in map view (y up), as in HEC-RAS 6.6 and 7.0.1 exports",
         "combine": "binary32 on the unrounded terrain (the mosaic and export TIN hold binary32 values; 1/32 rounding once after all modifications): a nodata terrain pixel takes the modification value; SetValue replaces; Add adds; SetIfHigher/SetIfLower replace when strictly higher/lower; layers stable-sorted by ascending Priority and applied in reverse (Priority 0 last, so it wins), features in stored order",
         "rounding": "binary32 throughout, then nearest 1/32 (ties to even) once at the end",
@@ -341,7 +343,7 @@ pub fn method_record() -> Value {
             "ellipse rotation and multi-part polygons (Bald Eagle Creek copy, 20 ft, 300 x 300 px extent exports, HEC-RAS 6.6 and 7.0.1, two repeats agree)": "ellipses 420 x 110 ft at rotations 0, 30, 90, -30, 45, 150, 120, -63.5: 0 mask and 0 value differences in both versions (a counter-clockwise reading would differ by 444-487 px at every rotation but 0 and 90). Multi-part constant polygons (holes in all four windings, disjoint parts, overlapping parts, hole ring first, hole with an island): even-odd fill differed by 70-467 px per case; the exports fill holes and islands, join overlaps and draw triangulation artefacts for disjoint parts and a leading hole ring, identically in 6.6 and 7.0.1; refused"
         },
         "known_differences": "RasMapperLib's binary64 powers (.NET Framework Math.Pow, e.g. distances as Pow(x, 0.5)) are not correctly rounded; this engine uses correctly rounded square roots and products. On terrain C's 3-feature system this moves 4 stream-line points by up to 6e-5 ft; no pixel changed in the measured cases",
-        "refused": "boundary elevations sampled from the terrain (no stored profile and no perimeter control point: RAS Mapper samples each source raster and the stored stitch TIN), shape-Z polygons (vertex z storage not measured), multi-part polygons (an interior ring or several parts: RAS Mapper joins the parts into one perimeter-TIN ring, filling holes, with triangulation artefacts that depend on part order and placement), named ground lines with a NaN template or in a layer with control points, a NaN Top Width with a finite Max Reach, multi-part features, any other modification type (the caller also refuses duplicate priorities)"
+        "refused": "boundary elevations sampled from the terrain unless the export request explicitly enables sampling, multi-part polygons (an interior ring or several parts: RAS Mapper joins the parts into one perimeter-TIN ring, filling holes, with triangulation artefacts that depend on part order and placement), named ground lines with a NaN template or in a layer with control points, a NaN Top Width with a finite Max Reach, multi-part features, any other modification type (the caller also refuses duplicate priorities)"
     })
 }
 
@@ -454,13 +456,34 @@ pub fn validate(layers: &[Layer]) -> Result<(), MapError> {
                             "polygon layer {name:?}: multi-part polygons (an interior ring or several parts) are not qualified; RAS Mapper fills holes"
                         )));
                     }
-                    if f.use_shape_z && !f.generate_boundary {
-                        // Elevations from the polygon's own vertex Z: how RAS
-                        // Mapper stores and reads vertex Z has not been
-                        // measured. Refused here, before any write.
-                        return Err(MapError::Unsupported(format!(
-                            "polygon layer {name:?}: shape-Z polygons (elevations from vertex Z) are not qualified"
-                        )));
+                    if f.use_shape_z {
+                        let ring = &f.rings[0];
+                        if f.vertex_z.len() != ring.len()
+                            || f.vertex_z.iter().any(|&z| !(z as f32).is_finite())
+                        {
+                            return Err(invalid(format!(
+                                "polygon layer {name:?}: shape Z needs one finite Float32 vertex_z per vertex"
+                            )));
+                        }
+                        if !f.generate_boundary {
+                            if ring.first() == ring.last()
+                                && f.vertex_z.first() != f.vertex_z.last()
+                            {
+                                return Err(invalid(format!(
+                                    "polygon layer {name:?}: a closed shape-Z ring must repeat its first elevation"
+                                )));
+                            }
+                            let perimeter: f64 = ring
+                                .iter()
+                                .zip(ring.iter().cycle().skip(1))
+                                .map(|(&[x, y], &[u, v])| dist(Pm::xy(x, y), Pm::xy(u, v)))
+                                .sum();
+                            if !perimeter.is_finite() || perimeter > f32::MAX as f64 {
+                                return Err(invalid(format!(
+                                    "polygon layer {name:?}: shape-Z perimeter exceeds Float32 station range"
+                                )));
+                            }
+                        }
                     }
                 }
             }
@@ -2413,11 +2436,6 @@ fn polygon_tin(
     }
     let mut ring: Vec<Pm> = f.rings[0].iter().map(|p| Pm::xy(p[0], p[1])).collect();
     if f.use_shape_z {
-        if f.vertex_z.len() != ring.len() {
-            return Err(MapError::Unsupported(format!(
-                "polygon layer {name:?}: shape Z needs one vertex_z per ring vertex"
-            )));
-        }
         for (p, z) in ring.iter_mut().zip(&f.vertex_z) {
             p.z = *z;
         }
@@ -3040,10 +3058,40 @@ mod tests {
     }
 
     #[test]
-    fn shape_z_polygon_without_boundary_elevations_is_refused() {
-        let ring = vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]];
+    fn shape_z_polygon_uses_vertex_elevations_with_boundary_generation_off() {
+        let ring = vec![
+            [20.0, 20.0],
+            [80.0, 20.0],
+            [80.0, 80.0],
+            [20.0, 80.0],
+            [20.0, 20.0],
+        ];
+        let mut f = poly(ring, ElevationType::SetValue, 1.0);
+        f.use_shape_z = true;
+        // Plane z = 0.5 x + 0.25 y. The stored profile is immaterial here.
+        f.vertex_z = vec![15.0, 45.0, 60.0, 30.0, 15.0];
+        f.profile = vec![[0.0, 13.0], [240.0, 13.0]];
+        for version in [RasVersion::V6_6, RasVersion::V7_0_1] {
+            let mut v = vec![3.0_f32; 100 * 100];
+            let layer = poly_layer(vec![f.clone()], Vec::new());
+            apply_version(&[layer], &grid(), &mut v, version).unwrap();
+            // Pixel center at x=40.5, y=49.5.
+            assert_eq!(v[50 * 100 + 40], 32.625);
+            assert_eq!(v[0], 3.0);
+        }
+    }
+
+    #[test]
+    fn malformed_shape_z_polygon_is_rejected_before_writes() {
+        let ring = vec![
+            [20.0, 20.0],
+            [80.0, 20.0],
+            [80.0, 80.0],
+            [20.0, 80.0],
+            [20.0, 20.0],
+        ];
         // A valid constant polygon comes first in the same layer: nothing may
-        // be written before the shape-Z feature is refused.
+        // be written before malformed vertex elevations are refused.
         let ok = poly(
             vec![[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0]],
             ElevationType::SetValue,
@@ -3051,14 +3099,19 @@ mod tests {
         );
         let mut f = poly(ring, ElevationType::SetValue, 10.0);
         f.use_shape_z = true;
-        f.vertex_z = vec![1.0, 2.0, 3.0, 4.0];
-        let mut v = vec![0.0_f32; 100 * 100];
-        let err = apply(&[poly_layer(vec![ok, f], Vec::new())], &grid(), &mut v).unwrap_err();
-        assert!(matches!(err, MapError::Unsupported(_)), "{err:?}");
-        assert!(
-            v.iter().all(|z| *z == 0.0),
-            "nothing written before refusing"
-        );
+        for z in [
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![1.0, f64::NAN, 3.0, 4.0, 1.0],
+            vec![1.0, f32::MAX as f64 * 2.0, 3.0, 4.0, 1.0],
+            vec![1.0, 2.0, 3.0, 4.0, 8.0],
+        ] {
+            f.vertex_z = z;
+            let mut v = vec![0.0_f32; 100 * 100];
+            let layer = poly_layer(vec![ok.clone(), f.clone()], Vec::new());
+            let err = apply(&[layer], &grid(), &mut v).unwrap_err();
+            assert!(matches!(err, MapError::Invalid(_)), "{err:?}");
+            assert!(v.iter().all(|z| *z == 0.0), "validation before writes");
+        }
     }
 
     #[test]

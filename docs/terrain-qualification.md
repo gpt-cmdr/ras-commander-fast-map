@@ -134,3 +134,33 @@ polygon-modified and raised-stitch variants. One and four workers produced
 identical TIFFs. The rule acts on base terrain before modifications.
 This fixture does not establish a tolerance for arbitrary modification
 combinations, geometries or real terrains.
+
+### Follow-up coverage
+
+The Commander adapter can stage sampled boundaries explicitly when the
+engine advertises that field. Two HEC-RAS 7.0.1 comparisons used real
+source terrains in EPSG:2278, at factor 1:
+
+- A 1,217 × 1,840 crop with all six original modification layers matched
+  both native repeats for the full mask and all 2,239,280 valid Float32 values.
+- A 372 × 298 crop of a test copy retained the real polygon and 34 controls
+  after removing three perimeter controls to exercise terrain sampling.
+  Both native repeats matched the full mask and all 110,856 valid values.
+
+On a full 11,261 × 11,430 single-layer export, supplying the reference
+grid reproduced all 112,736,063 valid values and the full mask. A separate
+default-grid comparison used a north origin one binary64 step higher and
+showed 13,586 mask differences. Those comparisons require the same grid.
+
+Writer-authored single-ring shape-Z polygons with boundary generation
+disabled matched all 56 comparisons on an EPSG:2275 synthetic fixture.
+The matrix covered HEC-RAS 6.6 and 7.0.1, one and four workers, two native
+exports, all four elevation modes, an interior mass point, and missing
+or conflicting stored profiles.
+
+Coarse exports can use different registered overview levels for different
+sources. Native perturbation tests at factors 2, 4 and 8 showed that the
+base export follows the selected overview while the sampled polygon follows
+the original terrain. A separate 4× seam case exceeded 1/32 ft. The coarse
+export path still needs independent base and boundary source staging and
+its own acceptance matrix.
