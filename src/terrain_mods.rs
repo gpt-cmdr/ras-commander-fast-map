@@ -3082,6 +3082,35 @@ mod tests {
     }
 
     #[test]
+    fn shape_z_endpoint_rounding_retains_the_native_perimeter_length_refusal() {
+        // Both HEC-RAS 6.6 and 7.0.1 reject this generated profile: the
+        // 400000.02 ft perimeter rounds to 400000.03125 in the Float32 profile.
+        let mut polygon = poly(
+            vec![
+                [0.0, 0.0],
+                [100000.01, 0.0],
+                [100000.01, 100000.0],
+                [0.0, 100000.0],
+                [0.0, 0.0],
+            ],
+            ElevationType::SetValue,
+            10.0,
+        );
+        polygon.use_shape_z = true;
+        polygon.vertex_z = vec![10.0, 11.0, 12.0, 11.0, 10.0];
+        let layer = poly_layer(vec![polygon], Vec::new());
+        for version in [RasVersion::V6_6, RasVersion::V7_0_1] {
+            let mut output = vec![3.0_f32; 100 * 100];
+            let error = apply_version(std::slice::from_ref(&layer), &grid(), &mut output, version)
+                .unwrap_err();
+            assert!(
+                matches!(error, MapError::Unsupported(message) if message.contains("profile longer"))
+            );
+            assert!(output.iter().all(|&z| z == 3.0));
+        }
+    }
+
+    #[test]
     fn malformed_shape_z_polygon_is_rejected_before_writes() {
         let ring = vec![
             [20.0, 20.0],

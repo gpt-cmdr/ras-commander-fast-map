@@ -1,8 +1,187 @@
 //! Sample the stored stitch triangles along the perimeter of a modification.
 
-use std::collections::HashSet;
+use crate::MapError;
+use rstar::{AABB, Envelope};
+use std::{collections::HashSet, mem::size_of};
 
 type Xy = [f64; 2];
+type Bounds = AABB<Xy>;
+
+struct IndexEntry {
+    bounds: Bounds,
+    triangle: usize,
+}
+
+struct IndexNode {
+    bounds: Bounds,
+    /// First node after this subtree in the preorder vector.
+    end: usize,
+    triangle: Option<usize>,
+}
+
+/// Balanced bounding boxes in preorder, built once for a stored stitch TIN.
+/// Flat storage permits exact capacity admission and stack-free queries.
+#[derive(Default)]
+pub(crate) struct TriangleIndex {
+    nodes: Vec<IndexNode>,
+}
+
+impl TriangleIndex {
+    pub(crate) fn memory(triangles: usize) -> Option<u64> {
+        let nodes = node_count(triangles)?.checked_mul(size_of::<IndexNode>())?;
+        // Input entries are dropped after building. Queries can then reuse
+        // their memory for up to one candidate index per triangle.
+        let scratch = triangles.checked_mul(size_of::<IndexEntry>().max(size_of::<usize>()))?;
+        u64::try_from(nodes.checked_add(scratch)?).ok()
+    }
+
+    pub(crate) fn new(points: &[[f64; 4]], triangles: &[[usize; 3]]) -> Result<Self, MapError> {
+        let count = node_count(triangles.len()).ok_or_else(index_budget)?;
+        let mut nodes = Vec::new();
+        nodes.try_reserve_exact(count).map_err(|_| index_budget())?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(triangles.len())
+            .map_err(|_| index_budget())?;
+        for (triangle, &[a, b, c]) in triangles.iter().enumerate() {
+            let [a, b, c] = [points[a], points[b], points[c]];
+            let lower = std::array::from_fn(|axis| a[axis].min(b[axis]).min(c[axis]));
+            let upper = std::array::from_fn(|axis| a[axis].max(b[axis]).max(c[axis]));
+            entries.push(IndexEntry {
+                bounds: Bounds::from_corners(lower, upper),
+                triangle,
+            });
+        }
+        if !entries.is_empty() {
+            build_index(&mut entries, &mut nodes);
+        }
+        Ok(Self { nodes })
+    }
+
+    fn candidates(&self, p: Xy, q: Xy) -> impl Iterator<Item = usize> + '_ {
+        let bounds = Bounds::from_corners(p, q);
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            while let Some(node) = self.nodes.get(next) {
+                if !node.bounds.intersects(&bounds) {
+                    next = node.end;
+                    continue;
+                }
+                next += 1;
+                if node.triangle.is_some() {
+                    return node.triangle;
+                }
+            }
+            None
+        })
+    }
+
+    /// Each intersecting triangle box can contribute two endpoint samples.
+    pub(crate) fn sample_bound(&self, ring: &[Xy], max_rows: usize) -> Option<usize> {
+        let mut count = 0_usize;
+        if self.nodes.is_empty() {
+            return Some(count);
+        }
+        for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            if p == q {
+                continue;
+            }
+            for _ in self.candidates(p, q) {
+                count = count.checked_add(2)?;
+                if count > max_rows {
+                    return None;
+                }
+            }
+        }
+        Some(count)
+    }
+
+    /// Append sorted samples for each perimeter edge. The ring may omit its
+    /// closing vertex. Degenerate triangles contribute no surface.
+    ///
+    /// Shared edges can contribute an identical Float32 pair twice. Keep one
+    /// copy per polygon edge, in stored triangle order for tied stations.
+    pub(crate) fn append_stitch_samples(
+        &self,
+        points: &[[f64; 4]],
+        triangles: &[[usize; 3]],
+        ring: &[Xy],
+        out: &mut Vec<(f32, f32)>,
+    ) -> Result<(), MapError> {
+        if self.nodes.is_empty() {
+            return Ok(());
+        }
+        let mut candidates = Vec::new();
+        candidates
+            .try_reserve_exact(triangles.len())
+            .map_err(|_| index_budget())?;
+        let mut station = 0.0;
+        for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            let [dx, dy] = subtract(q, p);
+            let length = dx.hypot(dy);
+            if length == 0.0 {
+                continue;
+            }
+            let first = out.len();
+            candidates.clear();
+            candidates.extend(self.candidates(p, q));
+            candidates.sort_unstable();
+            for &triangle in &candidates {
+                let [a, b, c] = triangles[triangle];
+                if let Some(samples) = triangle_samples(&points[a], &points[b], &points[c], p, q) {
+                    out.extend(
+                        samples.map(|[t, elevation]| {
+                            ((station + t * length) as f32, elevation as f32)
+                        }),
+                    );
+                }
+            }
+            sort_and_dedup_edge(out, first);
+            station += length;
+        }
+        Ok(())
+    }
+}
+
+fn node_count(triangles: usize) -> Option<usize> {
+    triangles.checked_add(triangles.saturating_sub(1))
+}
+
+fn index_budget() -> MapError {
+    MapError::Budget("stored stitch triangle index exceeds the admitted capacity".into())
+}
+
+fn build_index(entries: &mut [IndexEntry], nodes: &mut Vec<IndexNode>) {
+    let bounds = entries
+        .iter()
+        .skip(1)
+        .fold(entries[0].bounds, |bounds, item| {
+            bounds.merged(&item.bounds)
+        });
+    let index = nodes.len();
+    nodes.push(IndexNode {
+        bounds,
+        end: index + 1,
+        triangle: (entries.len() == 1).then_some(entries[0].triangle),
+    });
+    if entries.len() == 1 {
+        return;
+    }
+    let [dx, dy] = subtract(bounds.upper(), bounds.lower());
+    let axis = usize::from(dy > dx);
+    let middle = entries.len() / 2;
+    let center =
+        |item: &IndexEntry| 0.5 * item.bounds.lower()[axis] + 0.5 * item.bounds.upper()[axis];
+    entries.select_nth_unstable_by(middle, |a, b| {
+        center(a)
+            .total_cmp(&center(b))
+            .then(a.triangle.cmp(&b.triangle))
+    });
+    let (left, right) = entries.split_at_mut(middle);
+    build_index(left, nodes);
+    build_index(right, nodes);
+    nodes[index].end = nodes.len();
+}
 
 fn subtract([x, y]: Xy, [ox, oy]: Xy) -> Xy {
     [x - ox, y - oy]
@@ -10,34 +189,6 @@ fn subtract([x, y]: Xy, [ox, oy]: Xy) -> Xy {
 
 fn cross([x, y]: Xy, [u, v]: Xy) -> f64 {
     x * v - y * u
-}
-
-fn may_cross(a: &[f64; 4], b: &[f64; 4], c: &[f64; 4], p: Xy, q: Xy) -> bool {
-    (0..2).all(|axis| {
-        let lo = a[axis].min(b[axis]).min(c[axis]);
-        let hi = a[axis].max(b[axis]).max(c[axis]);
-        p[axis].max(q[axis]) >= lo && p[axis].min(q[axis]) <= hi
-    })
-}
-
-/// Bound output by the triangle boxes that intersect the edge boxes.
-pub(crate) fn sample_bound(
-    points: &[[f64; 4]],
-    triangles: &[[usize; 3]],
-    ring: &[[f64; 2]],
-) -> Option<usize> {
-    let mut count = 0_usize;
-    for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-        if p == q {
-            continue;
-        }
-        let hits = triangles
-            .iter()
-            .filter(|&&[a, b, c]| may_cross(&points[a], &points[b], &points[c], p, q))
-            .count();
-        count = count.checked_add(hits.checked_mul(2)?)?;
-    }
-    Some(count)
 }
 
 /// Restrict the segment parameter interval to `value + slope * t >= 0`.
@@ -60,9 +211,6 @@ fn triangle_samples(
     p: Xy,
     q: Xy,
 ) -> Option<[[f64; 2]; 2]> {
-    if !may_cross(a, b, c, p, q) {
-        return None;
-    }
     let [ax, ay, az, _] = *a;
     let [bx, by, bz, _] = *b;
     let [cx, cy, cz, _] = *c;
@@ -91,44 +239,6 @@ fn triangle_samples(
         let h = (v + dv * t) / det;
         [t, az + (bz - az) * w + (cz - az) * h]
     }))
-}
-
-/// Append sorted samples for each perimeter edge. The ring may omit its
-/// closing vertex. Points, indices and perimeter coordinates have been
-/// validated by the caller. Degenerate triangles contribute no surface.
-///
-/// Each triangle contributes at most two endpoints per ring edge. Candidate
-/// storage is the caller's output vector, with sorting and deduplication scratch
-/// bounded by the number of hits on one edge. A shared triangle edge can
-/// contribute an identical Float32 pair twice. Keep one copy per polygon edge,
-/// retaining stored triangle encounter order when tied stations differ in Z.
-pub(crate) fn append_stitch_samples(
-    points: &[[f64; 4]],
-    triangles: &[[usize; 3]],
-    ring: &[[f64; 2]],
-    out: &mut Vec<(f32, f32)>,
-) {
-    if triangles.is_empty() {
-        return;
-    }
-    let mut station = 0.0;
-    for (&p, &q) in ring.iter().zip(ring.iter().cycle().skip(1)) {
-        let [dx, dy] = subtract(q, p);
-        let length = dx.hypot(dy);
-        if length == 0.0 {
-            continue;
-        }
-        let first = out.len();
-        for &[a, b, c] in triangles {
-            if let Some(samples) = triangle_samples(&points[a], &points[b], &points[c], p, q) {
-                out.extend(
-                    samples.map(|[t, elevation]| ((station + t * length) as f32, elevation as f32)),
-                );
-            }
-        }
-        sort_and_dedup_edge(out, first);
-        station += length;
-    }
 }
 
 fn sort_and_dedup_edge(out: &mut Vec<(f32, f32)>, first: usize) {
@@ -172,7 +282,10 @@ mod tests {
         // Traverse the descending and ascending triangle orientations, then
         // close the perimeter with a reverse traversal.
         let mut out = vec![(0.0, 100.0)];
-        append_stitch_samples(&points, &triangles, &[[-1.0, 1.0], [3.0, 1.0]], &mut out);
+        TriangleIndex::new(&points, &triangles)
+            .unwrap()
+            .append_stitch_samples(&points, &triangles, &[[-1.0, 1.0], [3.0, 1.0]], &mut out)
+            .unwrap();
         assert_eq!(
             out,
             [
@@ -200,7 +313,10 @@ mod tests {
         let mut out = Vec::new();
         let triangles = [[0, 1, 2], [3, 4, 5], [0, 1, 2], [0, 1, 1]];
         // The ring touches the triangles at a single vertex.
-        append_stitch_samples(&points, &triangles, &[[-1.0, 1.0], [1.0, -1.0]], &mut out);
+        TriangleIndex::new(&points, &triangles)
+            .unwrap()
+            .append_stitch_samples(&points, &triangles, &[[-1.0, 1.0], [1.0, -1.0]], &mut out)
+            .unwrap();
         let diagonal = 2.0_f32.sqrt();
         assert_eq!(
             out,
@@ -211,5 +327,32 @@ mod tests {
                 (3.0 * diagonal, 10.0),
             ]
         );
+    }
+
+    #[test]
+    fn indexes_local_touches_and_checks_the_sample_budget() {
+        let mut points = Vec::new();
+        let mut triangles = Vec::new();
+        for x in (0..64).rev() {
+            let i = points.len();
+            let x = f64::from(x) * 2.0;
+            points.extend([
+                [x, 0.0, 10.0, 1.0],
+                [x + 1.0, 0.0, 10.0, 1.0],
+                [x, 1.0, 10.0, 1.0],
+            ]);
+            triangles.push([i, i + 1, i + 2]);
+        }
+        let index = TriangleIndex::new(&points, &triangles).unwrap();
+        assert_eq!(index.nodes.len(), 2 * triangles.len() - 1);
+        let ring = [[17.0, 0.0], [18.0, 0.0]];
+        let mut selected: Vec<_> = index.candidates(ring[0], ring[1]).collect();
+        selected.sort_unstable();
+        assert_eq!(selected, [54, 55]);
+        assert_eq!(index.sample_bound(&ring, 8), Some(8));
+        assert_eq!(index.sample_bound(&ring, 7), None);
+        assert_eq!(index.sample_bound(&[[17.0, 2.0], [18.0, 2.0]], 0), Some(0));
+        assert_eq!(TriangleIndex::memory(0), Some(0));
+        assert_eq!(TriangleIndex::memory(usize::MAX), None);
     }
 }

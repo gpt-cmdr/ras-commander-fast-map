@@ -163,6 +163,10 @@ The matrix covered HEC-RAS 6.6 and 7.0.1, one and four workers, two native
 exports, all four elevation modes, an interior mass point, and missing
 or conflicting stored profiles.
 
+For a long shape-Z rectangle, a 400,000.02-ft perimeter rounded to
+400,000.03125 ft in the Float32 profile. HEC-RAS 6.6 and 7.0.1 both rejected
+the export with a profile-length error. Fast-Map retains that refusal.
+
 Coarse exports can use different registered overview levels for different
 sources. Native perturbation tests at factors 2, 4 and 8 showed that the
 base export follows the selected overview while the sampled polygon follows
@@ -181,5 +185,9 @@ the engine. Two synthetic EPSG:2275 single-source fixtures exercised both
 sampling paths. All 24 Commander builds at factors 2, 4 and 8, with one and
 four workers on HEC-RAS 6.6 and 7.0.1, matched both native repeats bit for bit
 on the complete mask and valid values. The test fixtures used a registered
-level-1 overview. Coarse mixed sources, coarse crops and other grid layouts
-are outside this experimental option.
+level-1 overview. A separate EPSG:2275 single-source base fixture used
+0.1-ft TIFF cells at an origin of (1,000,000, 1,000,000). The output used the
+extent-derived cell size and matched the affine transform, mask and every
+valid Float32 value in all 24 comparisons at factors 2, 4 and 8 against
+two repeats each of HEC-RAS 6.6 and 7.0.1. Coarse mixed sources and coarse
+crops are outside this experimental option.

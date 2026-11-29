@@ -901,6 +901,7 @@ pub(crate) fn render_block([a, b, c, d]: [f32; 4], fx: f64, fy: f64) -> f64 {
 struct BoundaryStitch {
     points: Vec<[f64; 4]>,
     triangles: Vec<[usize; 3]>,
+    index: crate::stitch_profile::TriangleIndex,
 }
 
 fn boundary_budget() -> MapError {
@@ -911,7 +912,12 @@ impl BoundaryStitch {
     fn memory(desc: &StitchTin) -> Result<u64, MapError> {
         let points = checked_bytes(desc.points.shape[0], 4, 8)?;
         let triangles = checked_bytes(desc.triangles.shape[0], 3, size_of::<usize>())?;
-        points.checked_add(triangles).ok_or_else(boundary_budget)
+        let index = crate::stitch_profile::TriangleIndex::memory(desc.triangles.shape[0])
+            .ok_or_else(boundary_budget)?;
+        points
+            .checked_add(triangles)
+            .and_then(|bytes| bytes.checked_add(index))
+            .ok_or_else(boundary_budget)
     }
 
     fn read(desc: Option<&StitchTin>, base: &Path) -> Result<Self, MapError> {
@@ -957,7 +963,12 @@ impl BoundaryStitch {
             }
             triangles.push(tri);
         }
-        Ok(Self { points, triangles })
+        let index = crate::stitch_profile::TriangleIndex::new(&points, &triangles)?;
+        Ok(Self {
+            points,
+            triangles,
+            index,
+        })
     }
 }
 
@@ -1039,7 +1050,11 @@ fn sample_boundary(
         closed.push(ring[0]);
         std::borrow::Cow::Owned(closed)
     };
-    let stitch_rows = crate::stitch_profile::sample_bound(&stitch.points, &stitch.triangles, &ring)
+    const BYTES_PER_PROFILE_ROW: usize = 40;
+    let max_rows = usize::try_from(budget / BYTES_PER_PROFILE_ROW as u64).unwrap_or(usize::MAX);
+    let stitch_rows = stitch
+        .index
+        .sample_bound(&ring, max_rows)
         .ok_or_else(boundary_budget)?;
     let mut total = stitch_rows;
     let mut largest = 0;
@@ -1048,7 +1063,7 @@ fn sample_boundary(
         total = total.checked_add(count).ok_or_else(boundary_budget)?;
         largest = largest.max(count);
     }
-    let required = checked_bytes(total, 1, 40)?
+    let required = checked_bytes(total, 1, BYTES_PER_PROFILE_ROW)?
         .checked_add(checked_bytes(
             largest,
             1,
@@ -1078,12 +1093,14 @@ fn sample_boundary(
         )?;
     }
     let before_stitch = samples.len();
-    crate::stitch_profile::append_stitch_samples(
-        &stitch.points,
-        &stitch.triangles,
-        &ring,
-        &mut samples,
-    );
+    if stitch_rows != 0 {
+        stitch.index.append_stitch_samples(
+            &stitch.points,
+            &stitch.triangles,
+            &ring,
+            &mut samples,
+        )?;
+    }
     if samples[before_stitch..]
         .iter()
         .any(|p| !p.0.is_finite() || !p.1.is_finite())
@@ -1092,7 +1109,7 @@ fn sample_boundary(
     }
     *stitch_used |= samples.len() != before_stitch;
     crate::sampled_profile::sort_stations(&mut samples);
-    let mut profile = crate::sampled_profile::filter(&samples, tolerance);
+    let mut profile = crate::sampled_profile::filter(&samples, tolerance)?;
     profile.dedup_by(|right, left| right.0 == left.0);
     Ok(profile)
 }
@@ -1111,13 +1128,15 @@ fn coarse_factor(
     cell: f64,
     width: usize,
     height: usize,
+    allow_extent_cell: bool,
 ) -> Option<usize> {
     let t = &level_zero.terrain;
     if origin != [t.gt[0], t.gt[3]] {
         return None;
     }
     [2, 4, 8].into_iter().find(|&factor| {
-        cell == t.gt[1] * factor as f64
+        (cell == t.gt[1] * factor as f64
+            || (allow_extent_cell && cell == level_zero.lattice.cell * factor as f64))
             && width.checked_mul(factor) == Some(t.width)
             && height.checked_mul(factor) == Some(t.height)
     })
@@ -1125,6 +1144,7 @@ fn coarse_factor(
 
 /// Compute the effective terrain in memory.
 pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
+    const STRIP: usize = 64;
     req.validate()?;
     let crs = req.output_crs()?;
     let started = Instant::now();
@@ -1183,9 +1203,9 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     let (boundary_source, overview_factors) = if let Some(overview) = base_overview {
         let level_zero = &sources[0];
         let t = &level_zero.terrain;
-        if level_zero.lattice.cell != t.gt[1] {
+        if !level_zero.lattice.cell.is_finite() || level_zero.lattice.cell <= 0.0 {
             return Err(invalid(
-                "base_overview needs an exact level-0 registration cell size",
+                "base_overview needs a finite, positive level-0 render cell",
             ));
         }
         let output_factor = coarse_factor(
@@ -1194,6 +1214,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             grid.cell_size,
             grid.width,
             grid.height,
+            true,
         )
         .ok_or_else(|| {
             invalid("base_overview needs a full aligned output grid at factor 2, 4 or 8")
@@ -1206,7 +1227,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         let selected =
             SourceData::open(base, &overview.path, &overview.mask, &crs, identity, cache)?;
         let s = &selected.terrain;
-        let overview_factor = coarse_factor(level_zero, [s.gt[0], s.gt[3]], s.gt[1], s.width, s.height)
+        let overview_factor = coarse_factor(level_zero, [s.gt[0], s.gt[3]], s.gt[1], s.width, s.height, false)
             .filter(|factor| *factor <= output_factor)
             .ok_or_else(|| {
                 invalid("base_overview must cover the full level-0 extent at factor 2, 4 or 8, at or finer than the output")
@@ -1311,9 +1332,14 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             .and_then(|n| n.checked_add(cache))
             .ok_or_else(|| MapError::Budget("source cache/scratch size overflows".into()))?;
     }
-    let counts = checked_bytes(grid.height.div_ceil(64), sources.len(), 8)?;
+    let strips = grid.height.div_ceil(STRIP);
+    // Parallel collection owns one result header and one counter vector
+    // per strip. The reduction also needs one total per source.
+    let counters = checked_bytes(strips + 1, sources.len(), size_of::<u64>())?;
+    let entries = checked_bytes(strips, 1, size_of::<Result<Vec<u64>, MapError>>())?;
     sampler = sampler
-        .checked_add(counts)
+        .checked_add(counters)
+        .and_then(|bytes| bytes.checked_add(entries))
         .ok_or_else(|| MapError::Budget("strip counts overflow".into()))?;
     let remaining = req
         .max_working_bytes
@@ -1393,7 +1419,6 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     }
     // Strips stay inside one 256-row output tile, so each strip has a
     // single output tile row.
-    const STRIP: usize = 64;
     let width = grid.width;
     let lattice = OutputLattice::new(&grid);
     let counts: Vec<Result<Vec<u64>, MapError>> = pool.install(|| {

@@ -203,7 +203,7 @@ pub(crate) fn append_source_samples(
     samples.sort_unstable_by_key(|s| (s.tile, s.edge, s.ordinal));
     for group in samples.chunk_by(|a, b| (a.tile, a.edge) == (b.tile, b.edge)) {
         let points: Profile = group.iter().map(|sample| sample.point).collect();
-        output.extend(filter(&points, tolerance));
+        output.extend(filter(&points, tolerance)?);
     }
     Ok(())
 }
