@@ -127,7 +127,7 @@ elevations span exactly two 1/32-ft steps. Other spreads and nodata cells
 keep their original values. This is an elevation tolerance rule with a
 measured scope.
 
-On the mixed-source 4/8-ft EPSG:2275 fixture, the opt-in reduced maximum
+On the mixed-source 4/8-ft EPSG:2275 fixture, the default reduced maximum
 absolute error from 0.0625 ft to 0.03125 ft with identical complete masks.
 The result held for HEC-RAS 6.6 and 7.0.1, full extent at factor 1, on base,
 polygon-modified and raised-stitch variants. One and four workers produced
@@ -147,10 +147,11 @@ source terrains in EPSG:2278, at factor 1:
   after removing three perimeter controls to exercise terrain sampling.
   Both native repeats matched the full mask and all 110,856 valid values.
 
-On a full 11,261 × 11,430 single-layer export, supplying the reference
-grid reproduced all 112,736,063 valid values and the full mask. A separate
-default-grid comparison used a north origin one binary64 step higher and
-showed 13,586 mask differences. Those comparisons require the same grid.
+On a full 11,261 × 11,430 single-layer export, preserving binary64 grid
+coordinates in the Commander native export helper gave identical transforms,
+full masks and all 112,736,627 valid Float32 values with the default Fast-Map
+grid. The earlier native helper rounded the north origin down by one binary64
+step, shifting source-block ownership and producing 13,586 mask differences.
 
 Writer-authored single-ring shape-Z polygons with boundary generation
 disabled matched all 56 comparisons on an EPSG:2275 synthetic fixture.
@@ -161,6 +162,10 @@ or conflicting stored profiles.
 Coarse exports can use different registered overview levels for different
 sources. Native perturbation tests at factors 2, 4 and 8 showed that the
 base export follows the selected overview while the sampled polygon follows
-the original terrain. A separate 4× seam case exceeded 1/32 ft. The coarse
-export path still needs independent base and boundary source staging and
-its own acceptance matrix.
+the original terrain. In the mixed-source EPSG:2275 fixture, the 1× crops had
+identical masks and stayed within 1/32 ft. Factors 2 and 8 matched exactly.
+At factor 4, a full base export had up to six cells at 3/32 ft from both
+native repeats. In a separate modified crop, the two native repeats at
+7.0.1 differed by 3/32 ft at one cell. That spread exceeds the sum of the
+1/32-ft tolerances for the two comparisons. Coarse exports need independent
+base and boundary source staging and their own acceptance matrix.
