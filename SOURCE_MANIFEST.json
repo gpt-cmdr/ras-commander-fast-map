@@ -373,7 +373,7 @@
     "src/coupled_session.rs": "7e1c0a2f5b9b89e6a79bdcf5a59dd89f422b8170d7bb04163b33688d62b5cec0",
     "src/crs.rs": "f2c28f6b08b9cc1e1cd1bd273e32a02356f2f5e0bcc006d2d87b5d0ef563c427",
     "src/depth_groups.rs": "173c0a78fa0f4381a6db12a5d45de340a58fd14d8bd4e43fe838c32f12134592",
-    "src/effective_terrain.rs": "55377262b2fcbfd2606ea2197d626410e7d8ae8d5771cd170d257aff11a6b3cc",
+    "src/effective_terrain.rs": "f7144ba0657b102182247f4da2a7b54818e111ed30f539a0b9cbfc2c5694f994",
     "src/export_tin.rs": "77e87017aa687a3092d23cb01a62b0ed95eb11a263ed13d7fa69f93548a1ea09",
     "src/final_tiff.rs": "1a86a59ed1059b2286322e7bd5e154fb57c45b9dec857b866c5ac6fe90d191e4",
     "src/finalize.rs": "9bcc0f993f54f790b8d7ea785d0255a9abb050df230856600033a9110315bc3c",

@@ -138,11 +138,15 @@ combinations, geometries or real terrains.
 ### Follow-up coverage
 
 The Commander adapter can stage sampled boundaries explicitly when the
-engine advertises that field. Two HEC-RAS 7.0.1 comparisons used real
-source terrains in EPSG:2278, at factor 1:
+engine advertises that field. HEC-RAS 7.0.1 comparisons used real source
+terrains in EPSG:2278, at factor 1:
 
 - A 1,217 × 1,840 crop with all six original modification layers matched
   both native repeats for the full mask and all 2,239,280 valid Float32 values.
+- Three geometry-enclosing crops with all 13 original layers matched both
+  native repeats for their full base and modified masks and all 30,220,846
+  valid modified Float32 values. This includes 10,525 edited values and
+  66 cells made valid by the modifications.
 - A 372 × 298 crop of a test copy retained the real polygon and 34 controls
   after removing three perimeter controls to exercise terrain sampling.
   Both native repeats matched the full mask and all 110,856 valid values.
@@ -167,5 +171,15 @@ identical masks and stayed within 1/32 ft. Factors 2 and 8 matched exactly.
 At factor 4, a full base export had up to six cells at 3/32 ft from both
 native repeats. In a separate modified crop, the two native repeats at
 7.0.1 differed by 3/32 ft at one cell. That spread exceeds the sum of the
-1/32-ft tolerances for the two comparisons. Coarse exports need independent
-base and boundary source staging and their own acceptance matrix.
+1/32-ft tolerances for the two comparisons.
+
+The experimental schema-2 `sources[0].base_overview` field supplies the
+materialized overview TIFF and matching ownership mask for a full single-source
+export. Terrain-sampled polygon boundaries still use the original source.
+Commander validates the registered overview and aligned grid before calling
+the engine. Two synthetic EPSG:2275 single-source fixtures exercised both
+sampling paths. All 24 Commander builds at factors 2, 4 and 8, with one and
+four workers on HEC-RAS 6.6 and 7.0.1, matched both native repeats bit for bit
+on the complete mask and valid values. The test fixtures used a registered
+level-1 overview. Coarse mixed sources, coarse crops and other grid layouts
+are outside this experimental option.
