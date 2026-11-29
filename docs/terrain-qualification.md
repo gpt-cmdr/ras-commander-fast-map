@@ -117,14 +117,15 @@ polygon crosses its boundary.
 
 ### One-step export TIN seam tolerance
 
-Set `"center_export_tin_ties": true` on an experimental export request to
-use `center-two-step-cocircular-diagonals/1`. It evaluates both diagonals
+Export requests use `center-two-step-cocircular-diagonals/1` by default.
+Set `"center_export_tin_ties": false` to reproduce the previous export
+ordering rule. Stored-map requests omit this setting. The rule evaluates both diagonals
 of convex, exactly cocircular pairs of live gap-fill triangles where the
 shared edge is unconstrained and the alternate diagonal fits the existing
 gap limit. A valid cell gets the midpoint if the rounded candidate
 elevations span exactly two 1/32-ft steps. Other spreads and nodata cells
 keep their original values. This is an elevation tolerance rule with a
-measured scope. The default export keeps its existing operation order.
+measured scope.
 
 On the mixed-source 4/8-ft EPSG:2275 fixture, the opt-in reduced maximum
 absolute error from 0.0625 ft to 0.03125 ft with identical complete masks.

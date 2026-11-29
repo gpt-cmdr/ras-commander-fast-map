@@ -189,8 +189,9 @@ pub struct Request {
     pub sample_terrain_boundaries: bool,
     /// Center two-step elevation differences between legal cocircular
     /// diagonals of the export gap-fill TIN. Applies before modifications.
+    /// Omitted: enabled for export and disabled for stored-map requests.
     #[serde(default)]
-    pub center_export_tin_ties: bool,
+    pub center_export_tin_ties: Option<bool>,
     /// HEC-RAS release whose modification rules to follow (omitted: the
     /// 7.0.1 rule). One of the labels in
     /// [`crate::terrain_mods::HECRAS_VERSIONS`]; any other label is refused
@@ -260,6 +261,7 @@ pub fn method_record() -> Value {
         },
         "export_tin_ties": {
             "request_field": "center_export_tin_ties", "basis": BASIS_EXPORT,
+            "default": true,
             "rule": "center-two-step-cocircular-diagonals/1",
             "qualification": "experimental; a two-step span has a midpoint within one 1/32 step in raster elevation units"
         },
@@ -352,7 +354,7 @@ impl Request {
             return Err(invalid("threads and max_working_bytes must be positive"));
         }
         let basis = Basis::parse(self.basis.as_deref())?;
-        if self.center_export_tin_ties && basis != Basis::Export {
+        if self.center_export_tin_ties == Some(true) && basis != Basis::Export {
             return Err(invalid("center_export_tin_ties needs the export basis"));
         }
         if self.sample_terrain_boundaries && (self.schema != SCHEMA || basis != Basis::Export) {
@@ -1089,6 +1091,8 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         }
     };
     let basis = Basis::parse(req.basis.as_deref())?;
+    let center_export_tin_ties =
+        basis == Basis::Export && req.center_export_tin_ties.unwrap_or(true);
     if basis == Basis::StoredMap {
         stored_map_lattice(req, &sources, &grid)?;
     }
@@ -1215,7 +1219,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     // the number of concurrent workers) until that holds, or refuse before
     // any read.
     let tr = export_tin::TILE_RESULT_BYTES;
-    let min_share = if req.center_export_tin_ties {
+    let min_share = if center_export_tin_ties {
         4 * tr
     } else {
         2 * tr
@@ -1337,7 +1341,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                         &srcs,
                         &lattice.tile_grid(l, m),
                         &mut plan,
-                        req.center_export_tin_ties,
+                        center_export_tin_ties,
                     )
                 })
                 .collect()
@@ -1376,7 +1380,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         "hash_type_id": export_tin::HASH_TYPE_ID, "collect_workers": export_tin::COLLECT_WORKERS,
         "seconds": tin_started.elapsed().as_secs_f64(),
     });
-    if req.center_export_tin_ties {
+    if center_export_tin_ties {
         tin["tie_rule"] = json!("center-two-step-cocircular-diagonals/1");
         tin["centered_tile_samples"] = json!(centered_ties);
     }

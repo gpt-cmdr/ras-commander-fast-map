@@ -661,6 +661,18 @@ fn stored_map_basis_is_the_source_cells() {
     let srcs = json!([{"path": "a.tif", "mask": mask("a.u1", 20, 12)}]);
     let export = effective_terrain::compute(&request(srcs.clone(), json!({})), &dir).unwrap();
     assert_eq!(export.report["basis"], "export");
+    assert_eq!(
+        export.report["export_tin"]["tie_rule"],
+        "center-two-step-cocircular-diagonals/1"
+    );
+    let opt_out = request(srcs.clone(), json!({"center_export_tin_ties": false}));
+    let previous = effective_terrain::compute(&opt_out, &dir).unwrap();
+    assert!(previous.report["export_tin"]["tie_rule"].is_null());
+    let invalid = request(
+        srcs.clone(),
+        json!({"basis": "stored_map", "center_export_tin_ties": true}),
+    );
+    assert!(invalid.validate().is_err());
     let out =
         effective_terrain::compute(&request(srcs, json!({"basis": "stored_map"})), &dir).unwrap();
     assert_eq!(out.grid, g);
