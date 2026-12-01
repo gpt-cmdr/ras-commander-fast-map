@@ -23,8 +23,9 @@
 //!    B->C), 2 (bottom, C->D), so the block interior lies on the right of
 //!    each edge. Corner Z is the binary32 source value at the corner, X/Y the
 //!    block tile's recomputed cell geometry, M that block tile's cell size.
-//! 2. **Order.** Each source's segments are stable-sorted by a 32-bit hash of
-//!    the first point's X (`HASH_TYPE_ID`); the order inside equal hashes
+//! 2. **Order.** Each source's segments are stable-sorted by a signed hash
+//!    of endpoint A. Registered overview exports use the measured runtime
+//!    type identity and endpoint fields for the selected release. Order inside equal hashes
 //!    follows the export's parallel collection, modelled with
 //!    `COLLECT_WORKERS` range partitions per block tile.
 //! 3. **TIN.** Incremental Delaunay insertion (A then B of every segment)
@@ -51,9 +52,71 @@ pub(crate) const TILE: usize = 256;
 /// depends on the process (7 was measured in a fresh export process); it only
 /// decides the order of segments, and so only the rare cocircular ties.
 pub const HASH_TYPE_ID: u32 = 7;
-const HASH_K: u32 = HASH_TYPE_ID
-    .wrapping_mul(711_650_207)
-    .wrapping_add(2_506_965_631);
+// The registered-overview Commander export helper assigned this CLR type
+// identity in both measured releases. Other hosting contexts can differ.
+const OVERVIEW_HASH_TYPE_ID: u32 = 65;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentOrder {
+    Original,
+    Overview66,
+    Overview701,
+    Serial {
+        hash_type_id: u32,
+        hash_all_endpoint_fields: bool,
+    },
+}
+
+impl SegmentOrder {
+    pub(crate) fn hash_type_id(self) -> u32 {
+        match self {
+            Self::Original => HASH_TYPE_ID,
+            Self::Overview66 | Self::Overview701 => OVERVIEW_HASH_TYPE_ID,
+            Self::Serial { hash_type_id, .. } => hash_type_id,
+        }
+    }
+
+    pub(crate) fn collect_workers(self) -> usize {
+        if matches!(self, Self::Serial { .. }) {
+            1
+        } else {
+            COLLECT_WORKERS
+        }
+    }
+
+    fn hash_all_endpoint_fields(self) -> bool {
+        matches!(
+            self,
+            Self::Overview66
+                | Self::Serial {
+                    hash_all_endpoint_fields: true,
+                    ..
+                }
+        )
+    }
+
+    pub(crate) fn coordinates(self) -> &'static str {
+        if self.hash_all_endpoint_fields() {
+            "AXYZM"
+        } else {
+            "AX"
+        }
+    }
+
+    fn key(self, segment: &Seg) -> i32 {
+        let seed = self
+            .hash_type_id()
+            .wrapping_mul(711_650_207)
+            .wrapping_add(2_506_965_631);
+        let mut hash = seed ^ double_word_hash(segment.a[0]);
+        if self.hash_all_endpoint_fields() {
+            for &coordinate in &segment.a[1..] {
+                hash ^= double_word_hash(coordinate);
+            }
+        }
+        hash as i32
+    }
+}
 /// Range partitions per block tile in the modelled parallel collection
 /// (RAS Mapper's `Parallel.For` over block rows on an 8-thread host): block
 /// rows are split into ranges of `rows / 8`, and each range's segments are
@@ -145,6 +208,10 @@ pub(crate) trait BlockSource: Sync {
     fn tile_has_edges(&self, tile: usize) -> bool;
     /// Mask bytes of block rows `[row0, row0 + rows)` of block tile `tile`.
     fn mask_rows(&self, tile: usize, row0: usize, rows: usize) -> Result<Vec<u8>, MapError>;
+    /// Extra live scratch used to read a cell-value window.
+    fn values_scratch_bytes(&self, _row0: usize, _rows: usize, _col0: usize, _cols: usize) -> u64 {
+        0
+    }
     /// Raw binary32 cell values of `rows` x `cols` cells from (`row0`,
     /// `col0`), NaN outside the raster.
     fn values(
@@ -163,9 +230,9 @@ pub(crate) struct Seg {
     pub b: [f64; 4],
 }
 
-fn seg_key(ax: f64) -> i32 {
-    let b = ax.to_bits();
-    (HASH_K ^ (b as u32) ^ ((b >> 32) as u32)) as i32
+fn double_word_hash(coordinate: f64) -> u32 {
+    let bits = coordinate.to_bits();
+    (bits as u32) ^ ((bits >> 32) as u32)
 }
 
 type AxisList = Vec<(usize, Vec<usize>)>;
@@ -316,6 +383,7 @@ fn collect_source(
     src: &dyn BlockSource,
     ras: &TileGrid,
     plan: &mut Plan,
+    order: SegmentOrder,
 ) -> Result<Vec<Seg>, MapError> {
     let rb = src.lattice();
     let Some((trows, tcols)) = visit_lists(&src.extent(), &rb, ras) else {
@@ -332,7 +400,7 @@ fn collect_source(
     let mut out = Vec::new();
     for (tr, brl) in &trows {
         let n = brl.len();
-        let rs = (n / COLLECT_WORKERS).max(1);
+        let rs = (n / order.collect_workers()).max(1);
         let nr = n / rs + usize::from(n % rs != 0);
         let (rmin, rmax) = (*brl.iter().min().unwrap(), *brl.iter().max().unwrap());
         for (tc, bcl) in &tcols {
@@ -341,69 +409,77 @@ fn collect_source(
                 continue;
             }
             let mask_rows = rmax - rmin + 1;
-            plan.add((mask_rows * TILE) as u64)?;
+            // Retain the mask for two passes. The first pass counts the exact
+            // segment budget without allocating a record per emitting block.
+            let scan_bytes = (mask_rows * TILE + nr * std::mem::size_of::<(usize, usize)>()) as u64;
+            plan.add(scan_bytes)?;
             let mask = src.mask_rows(ti, rmin, mask_rows)?;
-            // (position in the block-row list, block row, block col, mask byte)
-            let mut blocks: Vec<(usize, usize, usize, u8)> = Vec::new();
+            let mut order = Vec::with_capacity(nr);
             let mut nseg = 0_u64;
-            for (pos, &r) in brl.iter().enumerate() {
-                for &c in bcl {
-                    let b = mask[(r - rmin) * TILE + c];
-                    if b & BLOCK_VALID != 0 && b & BLOCK_EDGES != 0 {
-                        blocks.push((pos, r, c, b));
-                        nseg += (b & BLOCK_EDGES).count_ones() as u64;
+            let (mut er0, mut er1, mut ec0, mut ec1) = (usize::MAX, 0, usize::MAX, 0);
+            for (k, rows) in brl.chunks(rs).enumerate() {
+                let mut first = None;
+                for (offset, &r) in rows.iter().enumerate() {
+                    for &c in bcl {
+                        let b = mask[(r - rmin) * TILE + c];
+                        if b & BLOCK_VALID != 0 && b & BLOCK_EDGES != 0 {
+                            first.get_or_insert(offset);
+                            nseg += (b & BLOCK_EDGES).count_ones() as u64;
+                            er0 = er0.min(r);
+                            er1 = er1.max(r);
+                            ec0 = ec0.min(c);
+                            ec1 = ec1.max(c);
+                        }
                     }
                 }
+                if let Some(offset) = first {
+                    order.push((offset, k));
+                }
             }
-            plan.used = plan.used.saturating_sub((mask_rows * TILE) as u64);
-            if blocks.is_empty() {
+            if nseg == 0 {
+                drop((mask, order));
+                plan.used -= scan_bytes;
                 continue;
             }
-            let (er0, er1) = blocks
-                .iter()
-                .fold((usize::MAX, 0), |(a, b), k| (a.min(k.1), b.max(k.1)));
-            let (ec0, ec1) = blocks
-                .iter()
-                .fold((usize::MAX, 0), |(a, b), k| (a.min(k.2), b.max(k.2)));
             let (wr, wc) = (er1 - er0 + 2, ec1 - ec0 + 2);
-            plan.add(nseg * BYTES_PER_SEGMENT + (wr * wc * 4) as u64)?;
             let (g_r0, g_c0) = (tr * TILE + er0, tc * TILE + ec0);
+            let value_bytes = (wr * wc * 4) as u64 + src.values_scratch_bytes(g_r0, wr, g_c0, wc);
+            plan.add(nseg * BYTES_PER_SEGMENT + value_bytes)?;
             let vals = src.values(g_r0, wr, g_c0, wc)?;
-            plan.used = plan.used.saturating_sub((wr * wc * 4) as u64);
             let v = |r: usize, c: usize| vals[(r - er0) * wc + (c - ec0)] as f64;
             let lt = rb.tile(*tr, *tc);
             let cs = lt.cs;
-            // Modelled parallel collection: one list per block-row range.
-            let mut ranges: Vec<Vec<usize>> = vec![Vec::new(); nr];
-            for (k, blk) in blocks.iter().enumerate() {
-                ranges[(blk.0 / rs).min(nr - 1)].push(k);
-            }
-            let mut order: Vec<(i64, usize)> = ranges
-                .iter()
-                .enumerate()
-                .filter(|(_, l)| !l.is_empty())
-                .map(|(k, l)| (blocks[l[0]].0 as i64 - (k * rs) as i64, k))
-                .collect();
-            order.sort_by(|a, b| b.cmp(a));
+            // Descending first-emitting row offset, then descending range
+            // index. Rows and columns retain their original visit order.
+            order.sort_unstable_by(|a, b| b.cmp(a));
             for (_, k) in order {
-                for &bi in &ranges[k] {
-                    let (_, r, c, b) = blocks[bi];
-                    let (x0, x1) = (lt.min_x + cs * c as f64, lt.min_x + cs * (c + 1) as f64);
-                    let (y0, y1) = (lt.max_y - cs * r as f64, lt.max_y - cs * (r + 1) as f64);
-                    let pa = [x0, y0, v(r, c), cs];
-                    let pb = [x1, y0, v(r, c + 1), cs];
-                    let pc = [x1, y1, v(r + 1, c + 1), cs];
-                    let pd = [x0, y1, v(r + 1, c), cs];
-                    for (bit, s) in [(8, (pd, pa)), (16, (pa, pb)), (4, (pb, pc)), (2, (pc, pd))] {
-                        if b & bit != 0 {
-                            out.push(Seg { a: s.0, b: s.1 });
+                for &r in &brl[k * rs..n.min((k + 1) * rs)] {
+                    for &c in bcl {
+                        let b = mask[(r - rmin) * TILE + c];
+                        if b & BLOCK_VALID == 0 || b & BLOCK_EDGES == 0 {
+                            continue;
+                        }
+                        let (x0, x1) = (lt.min_x + cs * c as f64, lt.min_x + cs * (c + 1) as f64);
+                        let (y0, y1) = (lt.max_y - cs * r as f64, lt.max_y - cs * (r + 1) as f64);
+                        let pa = [x0, y0, v(r, c), cs];
+                        let pb = [x1, y0, v(r, c + 1), cs];
+                        let pc = [x1, y1, v(r + 1, c + 1), cs];
+                        let pd = [x0, y1, v(r + 1, c), cs];
+                        for (bit, s) in
+                            [(8, (pd, pa)), (16, (pa, pb)), (4, (pb, pc)), (2, (pc, pd))]
+                        {
+                            if b & bit != 0 {
+                                out.push(Seg { a: s.0, b: s.1 });
+                            }
                         }
                     }
                 }
             }
+            drop((mask, vals));
+            plan.used -= scan_bytes + value_bytes;
         }
     }
-    out.sort_by_key(|s| seg_key(s.a[0]));
+    out.sort_by_key(|s| order.key(s));
     Ok(out)
 }
 
@@ -957,7 +1033,12 @@ impl Factory {
     }
 
     /// Delete the triangles on the right of A->B (the block interior).
-    fn delete_right_of(&mut self, seg: &Seg, off: (f64, f64)) -> Result<(), TinError> {
+    fn delete_right_of(
+        &mut self,
+        seg: &Seg,
+        off: (f64, f64),
+        direct_only: bool,
+    ) -> Result<(), TinError> {
         let (ax, ay) = (seg.a[0] + off.0, seg.a[1] + off.1);
         let (bx, by) = (seg.b[0] + off.0, seg.b[1] + off.1);
         let (mut t, mut p) = self.find_tp(ax, ay);
@@ -985,11 +1066,15 @@ impl Factory {
                     return Err(TinError("deletion crosses the TIN hull"));
                 }
                 self.mark(n5);
-                self.rotate_delete(n5)?;
+                if !direct_only {
+                    self.rotate_delete(n5)?;
+                }
             } else {
                 p = eb;
                 self.mark(t);
-                self.rotate_delete(t)?;
+                if !direct_only {
+                    self.rotate_delete(t)?;
+                }
             }
             let (px, py) = self.xy(p);
             if close_to(px, py, bx, by, self.tol) {
@@ -1105,6 +1190,7 @@ fn octagon(tol: f64, mx_x: f64, mn_x: f64, mx_y: f64, mn_y: f64) -> (Factory, (f
 /// Triangulate `segs` (non-empty), enforce them, delete and clean.
 fn build_tin(
     segs: &[Seg],
+    direct_only: bool,
     on_ready: impl FnOnce(&Factory, &CleanTin, f64),
 ) -> Result<CleanTin, TinError> {
     let min_m = segs.iter().map(|s| s.a[3]).fold(f64::INFINITY, f64::min);
@@ -1168,7 +1254,7 @@ fn build_tin(
     }
     // 3. The data side of every segment.
     for s in segs {
-        f.delete_right_of(s, off)?;
+        f.delete_right_of(s, off, direct_only)?;
     }
     let points = (0..f.x.len())
         .map(|i| [f.x[i] + mn_x, f.y[i] + mn_y, f.z[i] + 0.0])
@@ -1289,9 +1375,26 @@ pub(crate) fn rasterize(tin: &CleanTin, ras: &TileGrid, buf: &mut [f32]) -> u64 
     )
 }
 
-fn rasterize_triangles(
+pub(crate) fn rasterize_triangles(
     triangles: impl IntoIterator<Item = [[f64; 3]; 3]>,
     ras: &TileGrid,
+    put: impl FnMut(usize, f32),
+) -> u64 {
+    rasterize_triangle_samples(triangles, ras, false, put)
+}
+
+fn is_vertex(px: f64, py: f64, vertices: [[f64; 3]; 3]) -> bool {
+    let near =
+        |a: f64, b: f64| (a - b).abs() <= a.abs().max(b.abs()).max(1.0) * (4.0 * f64::EPSILON);
+    vertices
+        .iter()
+        .any(|[vx, vy, _]| near(px, *vx) && near(py, *vy))
+}
+
+fn rasterize_triangle_samples(
+    triangles: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    ras: &TileGrid,
+    skip_vertices: bool,
     mut put: impl FnMut(usize, f32),
 ) -> u64 {
     let (rows, cols) = (TILE as i64, TILE as i64);
@@ -1343,7 +1446,11 @@ fn rasterize_triangles(
                     let z = ((w0 * z0 + w1 * z1) + w2 * z2) / s;
                     // Writes are clipped to the tile (and, by the caller,
                     // to the export grid).
-                    if (0..rows).contains(&i) && (0..cols).contains(&j) && !z.is_nan() {
+                    if (0..rows).contains(&i)
+                        && (0..cols).contains(&j)
+                        && !z.is_nan()
+                        && (!skip_vertices || !is_vertex(ras.ccx(j), ras.ccy(i), [p0, p1, p2]))
+                    {
                         put((i * cols + j) as usize, z as f32);
                         writes += 1;
                     }
@@ -1459,11 +1566,38 @@ fn center_two_step_ties(
     changed
 }
 
+/// Keep the last direct-only non-vertex write where the primary TIN left a gap.
+fn legacy_edge_values(tin: &CleanTin, ras: &TileGrid, primary: &[f32]) -> Vec<f32> {
+    let mut fallback = vec![f32::NAN; TILE * TILE];
+    rasterize_triangle_samples(
+        tin.triangles
+            .iter()
+            .map(|t| t.map(|i| tin.points[i as usize])),
+        ras,
+        true,
+        |i, z| {
+            if primary[i].is_nan() {
+                fallback[i] = z;
+            }
+        },
+    );
+    // Mask nonfinite final writes after rasterization so overwrite priority is retained.
+    for value in &mut fallback {
+        if !value.is_finite() {
+            *value = f32::NAN;
+        }
+    }
+    fallback
+}
+
 /// One output tile's export TIN.
 #[derive(Default)]
 pub(crate) struct TileOutcome {
     /// 256 x 256 binary32 values, NaN where the TIN wrote nothing.
     pub values: Option<Vec<f32>>,
+    /// Finite 6.6 fallback candidates where the primary TIN wrote nothing.
+    pub legacy_values: Option<Vec<f32>>,
+    pub legacy_error: Option<TinError>,
     pub segments: u64,
     pub triangles: u64,
     pub writes: u64,
@@ -1478,13 +1612,15 @@ pub(crate) fn tile(
     ras: &TileGrid,
     plan: &mut Plan,
     center_ties: bool,
+    legacy_edges: bool,
+    order: SegmentOrder,
 ) -> Result<TileOutcome, MapError> {
     if center_ties {
         plan.add(2 * TILE_RESULT_BYTES)?;
     }
     let mut segs = Vec::new();
     for s in sources {
-        segs.extend(collect_source(*s, ras, plan)?);
+        segs.extend(collect_source(*s, ras, plan, order)?);
     }
     if segs.is_empty() {
         return Ok(TileOutcome::default());
@@ -1494,7 +1630,10 @@ pub(crate) fn tile(
         ..Default::default()
     };
     plan.add(TILE_RESULT_BYTES)?;
-    match build_tin(&segs, |factory, tin, limit| {
+    if legacy_edges {
+        plan.add(TILE_RESULT_BYTES)?;
+    }
+    match build_tin(&segs, false, |factory, tin, limit| {
         if center_ties {
             let mut buf = vec![f32::NAN; TILE * TILE];
             out.writes = rasterize(tin, ras, &mut buf);
@@ -1513,6 +1652,14 @@ pub(crate) fn tile(
         }
         Err(e) => out.error = Some(e),
     }
+    // The primary Factory and CleanTin have both been dropped before replay.
+    // A failed replay leaves the primary outcome intact.
+    if legacy_edges && let Some(primary) = &out.values {
+        match build_tin(&segs, true, |_, _, _| {}) {
+            Ok(tin) => out.legacy_values = Some(legacy_edge_values(&tin, ras, primary)),
+            Err(e) => out.legacy_error = Some(e),
+        }
+    }
     Ok(out)
 }
 
@@ -1523,6 +1670,78 @@ mod tests {
     /// Unit tile over [0, 256] x [0, 256], pixel size 1.
     fn unit_tile() -> TileGrid {
         TileGrid::new(0.0, 256.0, 0.0, 256.0)
+    }
+
+    #[test]
+    fn edge_collection_charges_live_mask_and_window_before_reading_values() {
+        struct OneEdge {
+            expect_values: bool,
+        }
+        impl BlockSource for OneEdge {
+            fn extent(&self) -> [f64; 4] {
+                [0.0, 256.0, 0.0, 256.0]
+            }
+            fn lattice(&self) -> BlockLattice {
+                BlockLattice {
+                    min_x: 0.0,
+                    max_y: 256.0,
+                    pitch: 256.0,
+                    tiles_x: 1,
+                    tiles_y: 1,
+                }
+            }
+            fn tile_has_edges(&self, _: usize) -> bool {
+                true
+            }
+            fn mask_rows(&self, _: usize, _: usize, rows: usize) -> Result<Vec<u8>, MapError> {
+                let mut mask = vec![0; rows * TILE];
+                mask[0] = BLOCK_VALID | 8;
+                Ok(mask)
+            }
+            fn values(
+                &self,
+                _: usize,
+                rows: usize,
+                _: usize,
+                cols: usize,
+            ) -> Result<Vec<f32>, MapError> {
+                assert!(self.expect_values);
+                assert_eq!((rows, cols), (2, 2));
+                Ok(vec![1.0; rows * cols])
+            }
+        }
+        let scan = TILE * TILE + COLLECT_WORKERS * std::mem::size_of::<(usize, usize)>();
+        let required = BYTES_PER_SEGMENT + (scan + 4 * std::mem::size_of::<f32>()) as u64;
+        let mut short = Plan {
+            used: 0,
+            share: required - 1,
+        };
+        assert!(matches!(
+            collect_source(
+                &OneEdge {
+                    expect_values: false
+                },
+                &unit_tile(),
+                &mut short,
+                SegmentOrder::Original,
+            ),
+            Err(MapError::Budget(_))
+        ));
+        let mut exact = Plan {
+            used: 0,
+            share: required,
+        };
+        let segments = collect_source(
+            &OneEdge {
+                expect_values: true,
+            },
+            &unit_tile(),
+            &mut exact,
+            SegmentOrder::Original,
+        )
+        .unwrap();
+        assert_eq!(segments.len(), 1);
+        assert_eq!(exact.used, BYTES_PER_SEGMENT);
     }
 
     #[test]
@@ -1559,6 +1778,40 @@ mod tests {
         assert_eq!(base[cell], 2.0 / 32.0);
     }
 
+    #[test]
+    fn legacy_edges_keep_last_nonvertex_write_in_primary_gaps() {
+        let tile = unit_tile();
+        let last_row = (TILE - 1) * TILE;
+        let tin = CleanTin {
+            points: vec![
+                [0.5, 0.5, 10.],
+                [5.5, 0.5, 10.],
+                [0.5, 5.5, 10.],
+                [0.5, 0.5, 20.],
+                [5.5, 0.5, 20.],
+                [0.5, 5.5, 20.],
+                [1.5, 0.5, 30.],
+                [5.5, 0.5, 30.],
+                [1.5, 4.5, 30.],
+                [0.5, 0.5, 1e40],
+                [5.5, 0.5, 1e40],
+                [0.5, 5.5, 1e40],
+            ],
+            triangles: vec![[0, 1, 2], [3, 4, 5], [6, 7, 8]],
+            crossings: 0,
+        };
+        let mut primary = vec![f32::NAN; TILE * TILE];
+        primary[last_row + 3] = 100.;
+        let legacy = legacy_edge_values(&tin, &tile, &primary);
+        assert!(legacy[last_row].is_nan());
+        assert_eq!(legacy[last_row + 1], 20.);
+        assert_eq!(legacy[last_row + 2], 30.);
+        assert!(legacy[last_row + 3].is_nan());
+        let mut nonfinite_last = tin;
+        nonfinite_last.triangles.push([9, 10, 11]);
+        assert!(legacy_edge_values(&nonfinite_last, &tile, &primary)[last_row + 2].is_nan());
+    }
+
     fn p(x: f64, y: f64, z: f64, m: f64) -> [f64; 4] {
         [x, y, z, m]
     }
@@ -1593,7 +1846,7 @@ mod tests {
     }
 
     fn render(segs: &[Seg]) -> Vec<f32> {
-        let tin = build_tin(segs, |_, _, _| {}).unwrap();
+        let tin = build_tin(segs, false, |_, _, _| {}).unwrap();
         let mut buf = vec![f32::NAN; TILE * TILE];
         rasterize(&tin, &unit_tile(), &mut buf);
         buf
@@ -1606,15 +1859,37 @@ mod tests {
     }
 
     #[test]
-    fn hash_matches_the_measured_type_id() {
+    fn segment_hash_uses_the_measured_endpoint_fields() {
+        let segment = Seg {
+            a: [1.0, 2.0, 3.0, 4.0],
+            b: [9.0; 4],
+        };
+        let alternate = Seg {
+            a: [1.0, 2.0, 3.0, 8.0],
+            b: [0.0; 4],
+        };
+        let expected = |id: u32, words: u32| {
+            (id.wrapping_mul(711_650_207).wrapping_add(2_506_965_631) ^ words) as i32
+        };
         assert_eq!(
-            HASH_K,
-            7_u32.wrapping_mul(711_650_207).wrapping_add(2_506_965_631)
+            SegmentOrder::Original.key(&segment),
+            expected(7, 0x3ff0_0000)
         );
-        let b = 3.5_f64.to_bits();
         assert_eq!(
-            seg_key(3.5),
-            (HASH_K ^ (b as u32) ^ ((b >> 32) as u32)) as i32
+            SegmentOrder::Overview701.key(&segment),
+            expected(65, 0x3ff0_0000)
+        );
+        assert_eq!(
+            SegmentOrder::Overview701.key(&segment),
+            SegmentOrder::Overview701.key(&alternate)
+        );
+        assert_eq!(
+            SegmentOrder::Overview66.key(&segment),
+            expected(65, 0x7fe8_0000)
+        );
+        assert_eq!(
+            SegmentOrder::Overview66.key(&alternate),
+            expected(65, 0x7fd8_0000)
         );
     }
 
@@ -1683,7 +1958,7 @@ mod tests {
             a: pt(22.0, 21.0),
             b: pt(22.0, 22.0),
         });
-        let tin = build_tin(&segs, |_, _, _| {}).unwrap();
+        let tin = build_tin(&segs, false, |_, _, _| {}).unwrap();
         let mut buf = vec![f32::NAN; TILE * TILE];
         rasterize(&tin, &unit_tile(), &mut buf);
         assert_eq!(at(&buf, 21.5, 21.5), 21.5);

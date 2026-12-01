@@ -47,13 +47,14 @@
 //! Terrain modifications (schema 2) are applied after the mosaic by
 //! `terrain_mods`; unqualified modification forms are refused.
 //!
-//! **Experimental coarse export** (schema 2). For one registered source,
-//! `sources[0].base_overview` can supply the caller-selected overview as a
-//! standalone TIFF with its same-level HDF tile mask. An explicit output grid
-//! must cover the original source exactly at factor 2, 4 or 8. The overview
-//! must be aligned on the original northwest corner, cover the same extent
-//! and be at least as fine as the output. Base render blocks and export TIN
-//! use the selected level. Terrain-sampled polygon boundaries use level 0.
+//! **Experimental coarse export** (schema 2). With `downsample_factor` set
+//! to 2, 4 or 8 the engine derives the grid from the original sources and
+//! optional requested extent. Each `sources[].base_overview` supplies that
+//! source's selected TIFF overview and matching HDF tile mask. Overviews use
+//! the original northwest origin and nominal power-of-two spacing, including
+//! partial edge cells. Base render blocks and export TIN use the selected level.
+//! Terrain-sampled polygon boundaries use level 0 for every source. The
+//! older explicit-grid form remains available for full single-source exports.
 //!
 //! **Stored-map basis** (opt-in `basis: "stored_map"`). RAS Mapper's export
 //! and RAS Mapper's stored maps do not read the same terrain. The export
@@ -73,7 +74,7 @@
 //! Without modifications this is the source TIFF bit for bit, i.e. the
 //! terrain that the qualified source-TIFF mapping route already uses.
 //! Several sources on one lattice (same cell size, origins whole cells apart)
-//! compose as RAS Mapper's stored maps do (`rasmapper-stored-map-composition/1`,
+//! compose as RAS Mapper's stored maps do (`rasmapper-stored-map-composition/2`,
 //! see `stored_map_multi`). Sources on different lattices, an explicit `grid`
 //! or `extent`, and a single source the lattice does not cover cell for cell
 //! are refused.
@@ -102,6 +103,8 @@ pub const SCHEMA_V1: &str = "ras-commander-effective-terrain-request/1";
 /// Nodata of the written terrain, as in RAS Mapper's export.
 pub const NODATA: f32 = -9999.0;
 const TILE: usize = 256;
+const TILE_PERIMETER_VALUES: usize = TILE * 2 + 1;
+const TILE_PERIMETER_BYTES: usize = TILE_PERIMETER_VALUES * size_of::<f32>();
 
 /// A raw little-endian array file staged by the caller.
 #[derive(Clone, Debug, Deserialize)]
@@ -139,6 +142,9 @@ pub struct Source {
 pub struct BaseOverview {
     pub path: String,
     pub mask: ArrayFile,
+    /// Registered tile halos, `<f4` `[tiles, 513]`, east edge then south edge.
+    #[serde(default)]
+    pub perimeter: Option<ArrayFile>,
     /// Defaults to the level-0 source identity, then the request identity.
     #[serde(default)]
     pub crs_identity: Option<CrsIdentity>,
@@ -200,6 +206,11 @@ pub struct Request {
     /// the union of the source extents.
     #[serde(default)]
     pub extent: Option<[f64; 4]>,
+    /// Experimental native export factor. The output frame comes from the
+    /// original source registration and optional extent. Overview descriptors
+    /// select the base per source. Polygon sampling still uses level zero.
+    #[serde(default)]
+    pub downsample_factor: Option<usize>,
     /// Number of modification layers in the terrain HDF. Schema 1: must be 0.
     /// Schema 2: must equal `modification_layers.len()`, so a caller cannot
     /// drop a layer silently.
@@ -216,7 +227,11 @@ pub struct Request {
     /// Omitted: enabled for export and disabled for stored-map requests.
     #[serde(default)]
     pub center_export_tin_ties: Option<bool>,
-    /// HEC-RAS release whose modification rules to follow (omitted: the
+    /// Experimental single-worker segment order for a level-zero export.
+    /// The hash type ID must come from the measured native helper process.
+    #[serde(default)]
+    pub serial_export_tin_hash_type_id: Option<u32>,
+    /// HEC-RAS release whose terrain rules to follow (omitted: the
     /// 7.0.1 rule). One of the labels in
     /// [`crate::terrain_mods::HECRAS_VERSIONS`]; any other label is refused
     /// before any read.
@@ -244,6 +259,9 @@ pub const BASIS_EXPORT: &str = "export";
 pub const BASIS_STORED_MAP: &str = "stored_map";
 /// Rule identifier of the stored-map basis, reported beside the method ID.
 pub const STORED_MAP_RULE_ID: &str = "rasmapper-stored-map-terrain/1";
+const OVERVIEW_ORDER_RULE: &str = "rasmapper-registered-overview-segment-order/1";
+const SERIAL_ORDER_RULE: &str = "rasmapper-native-serial-segment-order/1";
+const LEGACY_EDGE_RULE: &str = "rasmapper-export-tin-legacy-edge/1";
 
 impl Basis {
     pub fn parse(v: Option<&str>) -> Result<Self, MapError> {
@@ -265,6 +283,14 @@ impl Basis {
 }
 
 pub fn method_record() -> Value {
+    let stored_map_multi_source = json!({
+        "composition_rule_id": STORED_MAP_COMPOSITION_ID,
+        "legacy_composition_rule_id": LEGACY_STORED_MAP_COMPOSITION_ID,
+        "rule": "sources on one lattice (same cell size, origins whole cells apart) drawn in priority order, each over the ones before it; a lower source's cell is hidden under the 8-connected interior of any higher-priority source, and on a higher source's edge ring unless the cell is in the lower source's own interior; the 7.0.1 rule family clamps the neighborhood at the outer lattice bounds; then the modifications on the lattice, unrounded",
+        "known_differences": "RAS Mapper composes per-source depth maps: on a seam cell where the lower-priority source is dry and the higher-priority source is wet, its VRT shows the higher-priority source's depth, which one terrain cannot hold (66 + 26 pixels in the qualification, all on seams)",
+        "qualified": "Helena split into three aligned sources (3,000 + 1,877 + 3,000 columns, one with a nodata hole; HEC-RAS 7.0.1 CreateTerrain; Middle Cahaba p01 Max, horizontal; RAS Mapper 7.0.1 stored maps and their VRT): see the release notes",
+        "refused": "sources with different cell sizes or origins off the lattice"
+    });
     let mut record = json!({
         "method_id": METHOD_ID,
         "request_schema": SCHEMA,
@@ -274,11 +300,12 @@ pub fn method_record() -> Value {
         "receipt_method_id": "rasmapper-effective-terrain/2 for both request schemas: schema 1 (no modifications) is still accepted, but its values follow the /2 rule, which differs numerically from /1 engines",
         "modifications": crate::terrain_mods::method_record(),
         "export_base_overview": {"field": "base_overview", "scope": "single-source", "qualified": false},
-        "lattice": "finest source by extent-derived cell size (ties: priority), union of source extents snapped outward; or a supplied grid. base_overview requires an explicit coarse grid covering the registered level-0 extent. Pixel centres follow the export's 256-pixel tiles with recomputed tile pitch and pixel size",
+        "export_downsampling": {"request_field": "downsample_factor", "factors": [2, 4, 8], "perimeter_field": "perimeter", "qualified": false},
+        "lattice": "finest source by extent-derived cell size (ties: priority), union of source extents snapped outward; or a supplied grid. downsample_factor coarsens the source-derived grid, while the legacy base_overview form uses an explicit grid covering one level-0 extent. Pixel centres follow the export's 256-pixel tiles with recomputed tile pitch and pixel size",
         "order": "sources in priority order, first to answer wins; then the per-tile export TIN overwrites the pixels it covers",
         "source_test": "render block (quad between four source cell centres, 256-block tiles half a cell inside the source extent) located with recomputed tile geometry; the block answers when bit 0 of the mask byte at the sampled level is set (level 0 by default)",
         "interpolation": "four triangles on both block diagonals; binary32 fractions and corners, binary64 arithmetic, block-centre term held in binary32",
-        "export_tin": "per 256-pixel output tile: edges of valid render blocks with off neighbours (mask bits 1-4) from every source the tile visits (two-block halo), each source's segments stable-sorted by hash of A.X (type id 7) with equal-hash order modelled as 8 range partitions per block tile; constrained Delaunay TIN (merge tolerance min(0.01, 0.1 x smallest cell)); triangles touching the super polygon, wider or taller than 2.0001 x largest cell, or on the data side of a segment are deleted; the rest rasterized over the tile (inclusive edge functions, binary64 stepping, later triangles win), then rounded like every value. One-cell gaps and source seams are bridged",
+        "export_tin": "per 256-pixel output tile: edges of valid render blocks with off neighbours (mask bits 1-4) from every source the tile visits (two-block halo), each source's segments stable-sorted by a signed endpoint hash (type id 7 for the original order, or the recorded registered-overview order) with equal-hash order modelled as 8 range partitions per block tile; constrained Delaunay TIN (merge tolerance min(0.01, 0.1 x smallest cell)); triangles touching the super polygon, wider or taller than 2.0001 x largest cell, or on the data side of a segment are deleted; the rest rasterized over the tile (inclusive edge functions, binary64 stepping, later triangles win), then rounded like every value. One-cell gaps and source seams are bridged",
         "stitch_tin": "the stored stitch TIN participates in experimental polygon boundary sampling when requested",
         "terrain_sampled_boundaries": {
             "request_field": "sample_terrain_boundaries",
@@ -290,6 +317,20 @@ pub fn method_record() -> Value {
             "rule": "center-two-step-cocircular-diagonals/1",
             "qualification": "experimental; a two-step span has a midpoint within one 1/32 step in raster elevation units"
         },
+        "export_tin_registered_overview_order": {
+            "rule_id": OVERVIEW_ORDER_RULE, "request_field": "hecras_version",
+            "releases": ["6.6", "7.0.1"], "default_release": "7.0.1",
+            "scope": "schema 2 export with at least one registered base_overview"
+        },
+        "export_tin_serial_order": {
+            "rule_id": SERIAL_ORDER_RULE, "request_field": "serial_export_tin_hash_type_id",
+            "releases": ["6.6", "7.0.1"], "scope": "schema 2 level-zero export",
+            "hash_type_id": "measured in the native helper process", "qualified": false
+        },
+        "export_tin_legacy_edges": {
+            "rule_id": LEGACY_EDGE_RULE, "request_field": "hecras_version",
+            "release": "6.6", "basis": BASIS_EXPORT, "scope": "single-source-level-zero"
+        },
         "rounding": "binary32, then nearest 1/32 with ties to even",
         "nodata": NODATA,
         "qualified": {
@@ -298,7 +339,7 @@ pub fn method_record() -> Value {
             "synthetic HEC-RAS 7.0.1 terrains T1-T5 (1-3 sources, one export each)": "valid mask identical on all five; values: T1 identical, T2 and T4 2 px, T3 and T5 4 px (max 1.53 ft), all in export-TIN gap fills",
             "BaldEagleCrkMulti2D Terrain50 (2 sources, 20 ft + 36.5 ft)": "not re-run since the render-block rule"
         },
-        "known_differences": "inside export-TIN gap fills: the order of segments with equal hash comes from RAS Mapper's parallel collection and its hash seed varies by process, which decides cocircular Delaunay ties; this engine fixes one order (type id 7, 8 range partitions). On terrain A another seed order (type id 23) leaves 82 value differences in an independent prototype, consistent with the remaining differences being ordering ties. RAS Mapper's own repeated exports also disagree on some of these pixels",
+        "known_differences": "inside export-TIN gap fills: the order of equally hashed segments comes from RAS Mapper's parallel collection and its hash seed varies by process. This can decide cocircular Delaunay ties. The modeled parallel path uses fixed type identities and 8 range partitions, including the measured registered-overview context for 6.6 and 7.0.1. The serial path uses the supplied measured type identity and one collection worker. On terrain A another seed order (type id 23) leaves 82 value differences in an independent prototype. RAS Mapper's own parallel exports disagree on some of these pixels",
         "refused": "modification forms listed in modifications.refused, non-float32/rotated/non-square sources, sources in different CRSs",
         "bases": [BASIS_EXPORT, BASIS_STORED_MAP],
         "default_basis": BASIS_EXPORT,
@@ -310,13 +351,7 @@ pub fn method_record() -> Value {
             "why": "the export never answers a source's last cell row and column (no render block lies below or right of their centres) and rounds every value to 1/32; RAS Mapper's stored maps use those cells and the unrounded modification values",
             "unmodified": "bit-identical to the source TIFF (the source-TIFF mapping route's terrain)",
             "refused": "an explicit grid or extent; one source: a lattice that does not match the source's cell count and origin; several sources: a source whose cell size or origin is not on the lattice (RAS Mapper writes each source's map on its own grid)",
-            "multi_source": {
-                "composition_rule_id": STORED_MAP_COMPOSITION_ID,
-                "rule": "sources on one lattice (same cell size, origins whole cells apart) drawn in priority order, each over the ones before it; a lower source's cell is hidden under the 8-connected interior of any higher-priority source, and on a higher source's edge ring unless the cell is in the lower source's own interior (cells outside a source count as invalid); then the modifications on the lattice, unrounded",
-                "known_differences": "RAS Mapper composes per-source depth maps: on a seam cell where the lower source is dry and the higher wet, its VRT shows the higher source's depth, which one terrain cannot hold (66 + 26 pixels in the qualification, all on seams); 3 seam-corner cells where RAS Mapper shows the lower source",
-                "qualified": "Helena split into three aligned sources (3,000 + 1,877 + 3,000 columns, one with a nodata hole; HEC-RAS 7.0.1 CreateTerrain; Middle Cahaba p01 Max, horizontal; RAS Mapper 7.0.1 stored maps and their VRT): see the release notes",
-                "refused": "sources with different cell sizes or origins off the lattice"
-            },
+            "multi_source": stored_map_multi_source,
             "qualified": {
                 "Helena (1 source, 4877 x 4877 at 3.28 ft, ESRI:102630; Middle Cahaba p01 Max, sloping; RAS Mapper stored maps)": "HEC-RAS 7.0.1 and 6.6, two channel ground lines (SetIfLower): stored-map Depth equals float32(WSE - terrain) on all 7,506,407 wet pixels (the export basis: 2,341 wet pixels nodata, all in the source's last row and column, and 1,460 Depth mismatches up to 1/64 ft, all modified pixels); unmodified: bit-identical to the source TIFF; fast-map Depth/WSE mapped on it: 0 mask differences, 1 WSE/Depth value at 3.05e-5 ft (as on the source-TIFF route)"
             }
@@ -347,6 +382,24 @@ fn invalid(msg: impl Into<String>) -> MapError {
 }
 
 impl Request {
+    fn has_pier_noses(&self) -> bool {
+        self.modification_layers.iter().any(|layer| {
+            matches!(layer, crate::terrain_mods::Layer::Pier { features, .. }
+                if features.iter().any(crate::terrain_mods::Pier::has_nose))
+        })
+    }
+
+    fn can_sample_ground_line_ends(&self) -> bool {
+        matches!(self.basis.as_deref(), None | Some("export"))
+            && self.grid.is_none()
+            && self.downsample_factor.is_none()
+            && matches!(self.sources.as_slice(), [source] if source.base_overview.is_none())
+            && matches!(
+                crate::terrain_mods::RasVersion::parse(self.hecras_version.as_deref()),
+                Ok(crate::terrain_mods::RasVersion::V6_6 | crate::terrain_mods::RasVersion::V7_0_1)
+            )
+    }
+
     pub fn validate(&self) -> Result<(), MapError> {
         if self.schema == SCHEMA_V1 {
             if self.modifications != 0 || !self.modification_layers.is_empty() {
@@ -362,12 +415,15 @@ impl Request {
                     self.modification_layers.len()
                 )));
             }
-            crate::terrain_mods::validate(&self.modification_layers)?;
+            crate::terrain_mods::validate_with_short_ground_profiles(
+                &self.modification_layers,
+                self.can_sample_ground_line_ends(),
+            )?;
         } else {
             return Err(invalid(format!("schema must be {SCHEMA} or {SCHEMA_V1}")));
         }
         // An unqualified release is refused under either schema, before any read.
-        crate::terrain_mods::RasVersion::parse(self.hecras_version.as_deref())?;
+        let version = crate::terrain_mods::RasVersion::parse(self.hecras_version.as_deref())?;
         if self.sources.is_empty() {
             return Err(invalid("at least one source is required"));
         }
@@ -379,12 +435,114 @@ impl Request {
             return Err(invalid("threads and max_working_bytes must be positive"));
         }
         let basis = Basis::parse(self.basis.as_deref())?;
+        if matches!(
+            version,
+            crate::terrain_mods::RasVersion::V6_6 | crate::terrain_mods::RasVersion::V6_7
+        ) && self.modification_layers.iter().any(|layer| {
+            matches!(layer,
+                crate::terrain_mods::Layer::GroundLine { features, .. }
+                if features.iter().any(|feature| !feature.system_name.trim().is_empty()))
+        }) && !((self.hecras_version.as_deref() == Some("6.6")
+            || crate::terrain_mods::measured_named_beta(self.hecras_version.as_deref()))
+            && basis == Basis::Export
+            && self.grid.is_none()
+            && self.downsample_factor.is_none()
+            && matches!(self.sources.as_slice(), [source] if source.base_overview.is_none())
+            && self.extent.is_none()
+            && self.epsg == 2275)
+        {
+            return Err(invalid(
+                "legacy named levee systems require a measured release and a full single-source factor-1 EPSG:2275 export",
+            ));
+        }
+        if self.modification_layers.iter().any(|layer| {
+            matches!(
+                layer,
+                crate::terrain_mods::Layer::EncroachmentPolygon { .. }
+            )
+        }) && (basis != Basis::Export
+            || self.grid.is_some()
+            || self.downsample_factor.is_some()
+            || self
+                .sources
+                .iter()
+                .any(|source| source.base_overview.is_some()))
+        {
+            return Err(invalid(
+                "cached encroachment requires the source-derived factor-1 export basis",
+            ));
+        }
+        for layer in &self.modification_layers {
+            if let crate::terrain_mods::Layer::PreparedLevee { release, .. } = layer {
+                if !matches!(release.as_str(), "6.6" | "7.0.1")
+                    || self
+                        .hecras_version
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("7.0.1")
+                        != release
+                {
+                    return Err(invalid(
+                        "prepared levee TIN release must match the requested HEC-RAS release",
+                    ));
+                }
+                if basis != Basis::Export
+                    || self.grid.is_some()
+                    || self.downsample_factor.is_some()
+                    || !matches!(self.sources.as_slice(), [source] if source.base_overview.is_none())
+                {
+                    return Err(invalid(
+                        "prepared levee requires one source and a factor-1 export",
+                    ));
+                }
+            }
+        }
+        if self.has_pier_noses()
+            && (basis != Basis::Export
+                || self.grid.is_some()
+                || self.extent.is_some()
+                || self.downsample_factor.is_some()
+                || !matches!(self.sources.as_slice(), [source] if source.base_overview.is_none())
+                || !matches!(self.hecras_version.as_deref(), None | Some("6.6" | "7.0.1")))
+        {
+            return Err(invalid(
+                "pier noses require a full single-source factor-1 export for HEC-RAS 6.6 or 7.0.1",
+            ));
+        }
         if self.center_export_tin_ties == Some(true) && basis != Basis::Export {
             return Err(invalid("center_export_tin_ties needs the export basis"));
+        }
+        if self.serial_export_tin_hash_type_id.is_some()
+            && (self.schema != SCHEMA
+                || basis != Basis::Export
+                || self
+                    .sources
+                    .iter()
+                    .any(|source| source.base_overview.is_some())
+                || self.center_export_tin_ties == Some(true)
+                || !matches!(
+                    self.hecras_version.as_deref().map(str::trim),
+                    Some("6.6" | "7.0.1")
+                ))
+        {
+            return Err(invalid(
+                "serial_export_tin_hash_type_id needs a schema 2 level-zero export, an explicit HEC-RAS 6.6 or 7.0.1 release, and uncentered TIN ties",
+            ));
         }
         if self.sample_terrain_boundaries && (self.schema != SCHEMA || basis != Basis::Export) {
             return Err(invalid(
                 "sample_terrain_boundaries needs request schema 2 and the export basis",
+            ));
+        }
+        if let Some(factor) = self.downsample_factor
+            && (self.schema != SCHEMA
+                || basis != Basis::Export
+                || self.grid.is_some()
+                || !matches!(factor, 2 | 4 | 8)
+                || crs == crate::crs::OutputCrs::Epsg(0))
+        {
+            return Err(invalid(
+                "downsample_factor needs schema 2, the export basis, a declared CRS, no explicit grid, and a factor of 2, 4 or 8",
             ));
         }
         if let Some(grid) = &self.grid {
@@ -393,11 +551,12 @@ impl Request {
         for s in &self.sources {
             validate_source_mask(&s.mask)?;
             if let Some(overview) = &s.base_overview {
-                if self.schema != SCHEMA
-                    || basis != Basis::Export
-                    || self.sources.len() != 1
-                    || self.grid.is_none()
-                    || self.extent.is_some()
+                if self.downsample_factor.is_none()
+                    && (self.schema != SCHEMA
+                        || basis != Basis::Export
+                        || self.sources.len() != 1
+                        || self.grid.is_none()
+                        || self.extent.is_some())
                 {
                     return Err(invalid(
                         "base_overview needs schema 2, export basis, one source and an explicit full grid without extent",
@@ -407,6 +566,12 @@ impl Request {
                     return Err(invalid("base_overview needs a declared output CRS"));
                 }
                 validate_source_mask(&overview.mask)?;
+                if let Some(perimeter) = &overview.perimeter
+                    && (perimeter.dtype != "<f4"
+                        || perimeter.shape != [overview.mask.shape[0], TILE_PERIMETER_VALUES])
+                {
+                    return Err(invalid("base_overview perimeter needs <f4 [tiles, 513]"));
+                }
             }
         }
         if let Some(t) = &self.stitch_tin
@@ -486,6 +651,7 @@ pub fn quantize(v: f64) -> f32 {
 struct SourceData {
     terrain: NativeTerrain,
     mask_path: std::path::PathBuf,
+    perimeter_path: Option<std::path::PathBuf>,
     tiles_x: usize,
     lattice: SourceLattice,
     /// Per block tile: some valid block has an off neighbour (export TIN).
@@ -535,6 +701,7 @@ impl SourceData {
         Ok(Self {
             terrain,
             mask_path,
+            perimeter_path: None,
             tiles_x,
             lattice,
             edges: Vec::new(),
@@ -591,7 +758,8 @@ impl BlockSource for SourceData {
     }
 
     fn tile_has_edges(&self, tile: usize) -> bool {
-        self.edges.get(tile).copied().unwrap_or(false)
+        // With no edge index, the collector inspects the relevant mask window.
+        self.edges.is_empty() || self.edges.get(tile).copied().unwrap_or(false)
     }
 
     fn mask_rows(&self, tile: usize, row0: usize, rows: usize) -> Result<Vec<u8>, MapError> {
@@ -600,6 +768,16 @@ impl BlockSource for SourceData {
         let mut buf = vec![0_u8; rows * TILE];
         file.read_exact(&mut buf)?;
         Ok(buf)
+    }
+
+    fn values_scratch_bytes(&self, row0: usize, rows: usize, col0: usize, cols: usize) -> u64 {
+        if self.perimeter_path.is_some()
+            && ((row0 % TILE) + rows > TILE || (col0 % TILE) + cols > TILE)
+        {
+            TILE_PERIMETER_BYTES as u64
+        } else {
+            0
+        }
     }
 
     fn values(
@@ -625,6 +803,36 @@ impl BlockSource for SourceData {
                     let src = &block[(r - win.y) * win.width..][..win.width];
                     out[(r - row0) * cols + xa - col0..][..xb - xa]
                         .copy_from_slice(&src[xa - win.x..xb - win.x]);
+                }
+            }
+        }
+        let tile_row = row0 / TILE;
+        let edge_row = (tile_row + 1) * TILE;
+        let edge_col = (col0 / TILE + 1) * TILE;
+        let right = edge_col < col0 + cols;
+        let bottom = edge_row < row0 + rows;
+        if (right || bottom)
+            && let Some(path) = &self.perimeter_path
+        {
+            let tile = tile_row * self.tiles_x + col0 / TILE;
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(checked_bytes(
+                tile,
+                TILE_PERIMETER_BYTES,
+                1,
+            )?))?;
+            let mut perimeter = [0_u8; TILE_PERIMETER_BYTES];
+            file.read_exact(&mut perimeter)?;
+            if right {
+                for row in row0..(row0 + rows).min(edge_row) {
+                    out[(row - row0) * cols + edge_col - col0] =
+                        perimeter_sample(&perimeter, row % TILE);
+                }
+            }
+            if bottom {
+                for col in col0..(col0 + cols).min(edge_col + 1) {
+                    out[(edge_row - row0) * cols + col - col0] =
+                        perimeter_sample(&perimeter, TILE + col - (edge_col - TILE));
                 }
             }
         }
@@ -661,6 +869,10 @@ impl SourceLattice {
         let (left, top) = (gt[0], gt[3]);
         let (right, bottom) = (left + w * gt[1], top + h * gt[5]);
         let cell = ((right - left) / w).max((top - bottom) / h);
+        Self::with_registered_cell(left, top, width, height, cell)
+    }
+
+    fn with_registered_cell(left: f64, top: f64, width: usize, height: usize, cell: f64) -> Self {
         let (tiles_x, tiles_y) = (width.div_ceil(TILE), height.div_ceil(TILE));
         let tile_span = TILE as f64 * cell;
         let min_x = left + cell * 0.5;
@@ -788,9 +1000,70 @@ struct Band {
     width: usize,
     values: Vec<f32>,
     footprint: Vec<bool>,
+    perimeters: Option<PerimeterBand>,
+}
+
+struct PerimeterBand {
+    tile_row0: usize,
+    tiles_x: usize,
+    nodata: f32,
+    bytes: Vec<u8>,
+}
+
+#[inline]
+fn perimeter_sample(bytes: &[u8], index: usize) -> f32 {
+    let start = index * size_of::<f32>();
+    f32::from_le_bytes(bytes[start..start + size_of::<f32>()].try_into().unwrap())
+}
+
+impl PerimeterBand {
+    #[inline]
+    fn raw_value(&self, row: usize, col: usize, index: usize) -> f32 {
+        let tile = (row / TILE - self.tile_row0) * self.tiles_x + col / TILE;
+        perimeter_sample(&self.bytes[tile * TILE_PERIMETER_BYTES..], index)
+    }
+
+    #[inline]
+    fn value(&self, row: usize, col: usize, index: usize) -> f32 {
+        let value = self.raw_value(row, col, index);
+        if value.is_finite() && value != self.nodata {
+            value
+        } else {
+            f32::NAN
+        }
+    }
 }
 
 impl SourceData {
+    fn perimeter_band(
+        &self,
+        tile_row0: usize,
+        tile_row1: usize,
+    ) -> Result<Option<PerimeterBand>, MapError> {
+        let Some(path) = &self.perimeter_path else {
+            return Ok(None);
+        };
+        let length = checked_bytes(tile_row1 - tile_row0, self.tiles_x, TILE_PERIMETER_BYTES)?
+            .try_into()
+            .map_err(|_| {
+                MapError::Budget("overview perimeter band exceeds address space".into())
+            })?;
+        let mut file = File::open(path)?;
+        file.seek(SeekFrom::Start(checked_bytes(
+            tile_row0,
+            self.tiles_x,
+            TILE_PERIMETER_BYTES,
+        )?))?;
+        let mut bytes = vec![0_u8; length];
+        file.read_exact(&mut bytes)?;
+        Ok(Some(PerimeterBand {
+            tile_row0,
+            tiles_x: self.tiles_x,
+            nodata: self.terrain.nodata.unwrap_or(f64::NAN) as f32,
+            bytes,
+        }))
+    }
+
     /// Rows `[row0, row0 + rows)` with validity folded into NaN.
     fn band(&self, row0: usize, rows: usize) -> Result<Band, MapError> {
         let t = &self.terrain;
@@ -816,7 +1089,9 @@ impl SourceData {
         let mut footprint = vec![false; width * rows];
         let mut file = File::open(&self.mask_path)?;
         let mut tile_row = vec![0_u8; self.tiles_x * TILE * TILE];
-        for ty in row0 / TILE..=(row0 + rows - 1) / TILE {
+        let tile_row0 = row0 / TILE;
+        let tile_row1 = (row0 + rows - 1) / TILE + 1;
+        for ty in tile_row0..tile_row1 {
             file.seek(SeekFrom::Start((ty * self.tiles_x * TILE * TILE) as u64))?;
             file.read_exact(&mut tile_row)?;
             for r in row0.max(ty * TILE)..(row0 + rows).min(ty * TILE + TILE) {
@@ -828,12 +1103,14 @@ impl SourceData {
                 }
             }
         }
+        let perimeters = self.perimeter_band(tile_row0, tile_row1)?;
         Ok(Band {
             row0,
             rows,
             width,
             values,
             footprint,
+            perimeters,
         })
     }
 
@@ -867,12 +1144,25 @@ fn interpolate(band: &Band, row: usize, col: usize, fx: f32, fy: f32) -> Option<
         return None;
     }
     let j = i + band.width;
-    let (a, b, c, d) = (
+    let (a, mut b, mut c, mut d) = (
         band.values[i],
         band.values[i + 1],
         band.values[j + 1],
         band.values[j],
     );
+    if let Some(perimeter) = &band.perimeters {
+        let (local_row, local_col) = (row % TILE, col % TILE);
+        if local_col + 1 == TILE {
+            b = perimeter.value(row, col, local_row);
+            if local_row + 1 < TILE {
+                c = perimeter.value(row, col, local_row + 1);
+            }
+        }
+        if local_row + 1 == TILE {
+            d = perimeter.value(row, col, TILE + local_col);
+            c = perimeter.value(row, col, TILE + local_col + 1);
+        }
+    }
     if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
         return None;
     }
@@ -1027,8 +1317,36 @@ impl SourceData {
     }
 }
 
+fn sample_ground_line_ends(
+    source: &SourceData,
+    endpoints: [[f64; 2]; 2],
+    budget: u64,
+) -> Result<[f64; 2], MapError> {
+    if budget < PROFILE_TILE_BYTES {
+        return Err(MapError::Budget(
+            "terrain-sampled ground-line endpoints exceed max_working_bytes".into(),
+        ));
+    }
+    let mut tile = None;
+    let mut elevations = [0.0; 2];
+    for (index, [x, y]) in endpoints.into_iter().enumerate() {
+        let unsupported = || {
+            MapError::Unsupported(format!(
+                "terrain-sampled ground-line endpoint {index} has no valid level-0 render block"
+            ))
+        };
+        let (col, fx) = source.lattice.col(x).ok_or_else(unsupported)?;
+        let (row, fy) = source.lattice.row(y).ok_or_else(unsupported)?;
+        let corners = source
+            .profile_block(&mut tile, row, col)?
+            .ok_or_else(unsupported)?;
+        elevations[index] = f64::from(render_block(corners, f64::from(fx), f64::from(fy)) as f32);
+    }
+    Ok(elevations)
+}
+
 fn sample_boundary(
-    sources: &[SourceData],
+    sources: &[&SourceData],
     stitch: &BoundaryStitch,
     ring: &[[f64; 2]],
     tolerance: f64,
@@ -1121,6 +1439,12 @@ pub struct Effective {
     pub report: Value,
 }
 
+fn equivalent_cell_size(a: f64, b: f64) -> bool {
+    (a - b).abs() <= (a.abs().max(b.abs()) * 1e-9).max(1e-12)
+}
+
+const OVERVIEW_CELL_TOLERANCE_FT: f64 = 1e-5;
+
 /// Exact integer reductions of the original, full source extent.
 fn coarse_factor(
     level_zero: &SourceData,
@@ -1148,8 +1472,12 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     req.validate()?;
     let crs = req.output_crs()?;
     let started = Instant::now();
-    let base_overview = req.sources[0].base_overview.as_ref();
-    let raster_count = req.sources.len() + usize::from(base_overview.is_some());
+    let overview_count = req
+        .sources
+        .iter()
+        .filter(|s| s.base_overview.is_some())
+        .count();
+    let raster_count = req.sources.len() + overview_count;
     let cache = (req.max_working_bytes / 4 / raster_count as u64).max(1 << 20);
     let mut sources = req
         .sources
@@ -1170,68 +1498,120 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         None => {
             // Finest source by RAS Mapper's extent-derived cell size; the
             // first (highest priority) wins ties.
-            let auth = sources
+            let finest = sources
                 .iter()
                 .min_by(|a, b| a.lattice.cell.total_cmp(&b.lattice.cell))
                 .expect("sources");
-            let extent = req.extent.unwrap_or_else(|| {
-                sources.iter().fold(
+            let cell = finest.lattice.cell;
+            let auth = if req.downsample_factor.is_some() {
+                // The native export treats near-equal registrations as a tie
+                // and uses registered source priority to select the origin.
+                sources
+                    .iter()
+                    .find(|s| equivalent_cell_size(s.lattice.cell, cell))
+                    .unwrap_or(finest)
+            } else {
+                finest
+            };
+            let terrain_extent = sources.iter().fold(
+                [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ],
+                |e, s| {
+                    let g = s.terrain.gt;
+                    let (w, h) = (s.terrain.width as f64, s.terrain.height as f64);
                     [
-                        f64::INFINITY,
-                        f64::INFINITY,
-                        f64::NEG_INFINITY,
-                        f64::NEG_INFINITY,
-                    ],
-                    |e, s| {
-                        let g = s.terrain.gt;
-                        let (w, h) = (s.terrain.width as f64, s.terrain.height as f64);
-                        [
-                            e[0].min(g[0]),
-                            e[1].min(g[3] + h * g[5]),
-                            e[2].max(g[0] + w * g[1]),
-                            e[3].max(g[3]),
-                        ]
-                    },
-                )
-            });
+                        e[0].min(g[0]),
+                        e[1].min(g[3] + h * g[5]),
+                        e[2].max(g[0] + w * g[1]),
+                        e[3].max(g[3]),
+                    ]
+                },
+            );
+            let extent = req.extent.unwrap_or(terrain_extent);
+            if req.downsample_factor.is_some() && req.extent.is_some() {
+                let [xmin, ymin, xmax, ymax] = terrain_extent;
+                if extent[2] <= xmin || extent[3] <= ymin || extent[0] >= xmax || extent[1] >= ymax
+                {
+                    return Err(invalid(
+                        "requested extent does not intersect the registered terrain",
+                    ));
+                }
+            }
             let g = auth.terrain.gt;
-            snap_grid(extent, g[0], g[3], auth.lattice.cell)
-                .ok_or_else(|| invalid("snapped grid is empty or too large"))?
+            snap_grid(
+                extent,
+                g[0],
+                g[3],
+                cell * req.downsample_factor.unwrap_or(1) as f64,
+            )
+            .ok_or_else(|| invalid("snapped grid is empty or too large"))?
         }
     };
+    if req.has_pier_noses() && !matches!(grid.cell_size, 2.0 | 4.0 | 8.0) {
+        return Err(invalid("pier noses require 2-, 4-, or 8-ft grid cells"));
+    }
     let basis = Basis::parse(req.basis.as_deref())?;
-    let (boundary_source, overview_factors) = if let Some(overview) = base_overview {
-        let level_zero = &sources[0];
+    let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
+    let legacy_edges = basis == Basis::Export
+        && version == crate::terrain_mods::RasVersion::V6_6
+        && req.grid.is_none()
+        && req.downsample_factor.is_none()
+        && matches!(req.sources.as_slice(), [source] if source.base_overview.is_none());
+    let mut originals = Vec::with_capacity(sources.len());
+    for (source, input) in sources.iter_mut().zip(&req.sources) {
+        let Some(overview) = &input.base_overview else {
+            originals.push(None);
+            continue;
+        };
+        let level_zero = &*source;
         let t = &level_zero.terrain;
         if !level_zero.lattice.cell.is_finite() || level_zero.lattice.cell <= 0.0 {
             return Err(invalid(
                 "base_overview needs a finite, positive level-0 render cell",
             ));
         }
-        let output_factor = coarse_factor(
-            level_zero,
-            [grid.origin_x, grid.origin_y],
-            grid.cell_size,
-            grid.width,
-            grid.height,
-            true,
-        )
-        .ok_or_else(|| {
-            invalid("base_overview needs a full aligned output grid at factor 2, 4 or 8")
-        })?;
+        let output_factor = match req.downsample_factor {
+            Some(factor) => factor,
+            None => coarse_factor(
+                level_zero,
+                [grid.origin_x, grid.origin_y],
+                grid.cell_size,
+                grid.width,
+                grid.height,
+                true,
+            )
+            .ok_or_else(|| {
+                invalid("base_overview needs a full aligned output grid at factor 2, 4 or 8")
+            })?,
+        };
         let identity = overview
             .crs_identity
             .as_ref()
-            .or(req.sources[0].crs_identity.as_ref())
+            .or(input.crs_identity.as_ref())
             .unwrap_or(&req.crs_identity);
-        let selected =
+        let mut selected =
             SourceData::open(base, &overview.path, &overview.mask, &crs, identity, cache)?;
         let s = &selected.terrain;
-        let overview_factor = coarse_factor(level_zero, [s.gt[0], s.gt[3]], s.gt[1], s.width, s.height, false)
-            .filter(|factor| *factor <= output_factor)
-            .ok_or_else(|| {
-                invalid("base_overview must cover the full level-0 extent at factor 2, 4 or 8, at or finer than the output")
-            })?;
+        let overview_factor = if req.downsample_factor.is_some() {
+            [2, 4, 8].into_iter().find(|&factor| {
+                let finer_level_cell = level_zero.lattice.cell * (factor / 2) as f64;
+                [s.gt[0], s.gt[3]] == [t.gt[0], t.gt[3]]
+                    && s.gt[1] == t.gt[1] * factor as f64
+                    && s.width == t.width.div_ceil(factor)
+                    && s.height == t.height.div_ceil(factor)
+                    && grid.cell_size - finer_level_cell > OVERVIEW_CELL_TOLERANCE_FT
+            })
+        } else {
+            coarse_factor(level_zero, [s.gt[0], s.gt[3]], s.gt[1], s.width, s.height, false)
+                .filter(|factor| *factor <= output_factor)
+        }
+        .ok_or_else(|| {
+            invalid("base_overview must use the registered level-0 origin and a native power-of-two reduction for the output cell size")
+        })?;
         if !t
             .nodata
             .is_some_and(|v| v.is_finite() && (v as f32) as f64 == v)
@@ -1241,15 +1621,50 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                 "base_overview and level-0 source must declare the same finite float32 nodata",
             ));
         }
-        (
-            Some(std::mem::replace(&mut sources[0], selected)),
-            Some((overview_factor, output_factor)),
-        )
+        // RAS Mapper doubles the original registration's extent-derived cell
+        // at each pyramid level. Re-deriving it from the rounded overview
+        // dimensions displaces stitch vertices and can flip void-corner TINs.
+        selected.lattice = SourceLattice::with_registered_cell(
+            t.gt[0],
+            t.gt[3],
+            s.width,
+            s.height,
+            level_zero.lattice.cell * overview_factor as f64,
+        );
+        if let Some(perimeter) = &overview.perimeter {
+            let path = model::resolve(base, &perimeter.path);
+            let expected = checked_bytes(perimeter.shape[0], TILE_PERIMETER_BYTES, 1)?;
+            if std::fs::metadata(&path)?.len() != expected {
+                return Err(invalid("base_overview perimeter length mismatch"));
+            }
+            selected.perimeter_path = Some(path);
+        }
+        originals.push(Some((
+            std::mem::replace(source, selected),
+            overview_factor,
+            output_factor,
+        )));
+    }
+    let order = if let Some(hash_type_id) = req.serial_export_tin_hash_type_id {
+        export_tin::SegmentOrder::Serial {
+            hash_type_id,
+            hash_all_endpoint_fields: req.hecras_version.as_deref().map(str::trim) == Some("6.6"),
+        }
+    } else if req.schema == SCHEMA
+        && basis == Basis::Export
+        && originals.iter().any(Option::is_some)
+    {
+        match req.hecras_version.as_deref().map(str::trim) {
+            Some("6.6") => export_tin::SegmentOrder::Overview66,
+            None | Some("7.0.1") => export_tin::SegmentOrder::Overview701,
+            _ => export_tin::SegmentOrder::Original,
+        }
     } else {
-        (None, None)
+        export_tin::SegmentOrder::Original
     };
-    let center_export_tin_ties =
-        basis == Basis::Export && req.center_export_tin_ties.unwrap_or(true);
+    let center_export_tin_ties = basis == Basis::Export
+        && req.serial_export_tin_hash_type_id.is_none()
+        && req.center_export_tin_ties.unwrap_or(true);
     if basis == Basis::StoredMap {
         stored_map_lattice(req, &sources, &grid)?;
     }
@@ -1310,7 +1725,9 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     // bands and decode scratch before any mask scan or raster payload read.
     // The extra level-0 raster is only sampled serially by the polygon
     // profiler. Reserve its cache alongside the base cache even between phases.
-    let mut sampler = if boundary_source.is_some() { cache } else { 0 };
+    let mut sampler = cache
+        .checked_mul(overview_count as u64)
+        .ok_or_else(|| MapError::Budget("overview cache sizes overflow".into()))?;
     for source in &sources {
         let t = &source.terrain;
         let rows = ((64.0 * grid.cell_size / (source.lattice.pitch / TILE as f64)).ceil() as usize)
@@ -1322,8 +1739,15 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             .checked_add(retained)
             .ok_or_else(|| MapError::Budget("source edge flags overflow".into()))?;
         let mask = checked_bytes(source.tiles_x, TILE * TILE, 1)?;
+        let perimeter = if source.perimeter_path.is_some() {
+            let tile_rows = (rows.div_ceil(TILE) + 1).min(t.height.div_ceil(TILE));
+            checked_bytes(source.tiles_x, tile_rows, TILE_PERIMETER_BYTES)?
+        } else {
+            0
+        };
         let scratch = band
             .checked_add(mask)
+            .and_then(|n| n.checked_add(perimeter))
             .and_then(|n| n.checked_add(t.decoder_transient_bytes_per_load()))
             .and_then(|n| n.checked_mul(threads))
             .ok_or_else(|| MapError::Budget("source scratch size overflows".into()))?;
@@ -1373,9 +1797,12 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                 }
             }
         }
-        let level_zero_decoder = boundary_source
-            .as_ref()
-            .map_or(0, |s| s.terrain.decoder_transient_bytes_per_load());
+        let level_zero_decoder = originals
+            .iter()
+            .flatten()
+            .map(|(s, _, _)| s.terrain.decoder_transient_bytes_per_load())
+            .max()
+            .unwrap_or(0);
         boundary_budget_bytes = remaining
             .checked_sub(geometry)
             .and_then(|bytes| bytes.checked_sub(level_zero_decoder))
@@ -1387,22 +1814,26 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     // the number of concurrent workers) until that holds, or refuse before
     // any read.
     let tr = export_tin::TILE_RESULT_BYTES;
+    let legacy_bytes = if legacy_edges { tr } else { 0 };
+    let result_bytes = tr + legacy_bytes;
     let min_share = if center_export_tin_ties {
         4 * tr
     } else {
         2 * tr
-    };
-    let mut batch = threads.saturating_mul(4).min(remaining / (2 * tr));
+    } + legacy_bytes;
+    let mut batch = threads
+        .saturating_mul(4)
+        .min(remaining / (2 * result_bytes));
     let tin_share = loop {
         if batch == 0 {
             return Err(MapError::Budget(format!(
                 "export TIN needs at least {} bytes beyond the output grid and source caches; max_working_bytes is {}",
-                tr + min_share,
+                result_bytes + min_share,
                 req.max_working_bytes
             )));
         }
         let workers = threads.min(batch);
-        let share = remaining.saturating_sub(batch * tr) / workers;
+        let share = remaining.saturating_sub(batch * result_bytes) / workers;
         if share >= min_share {
             break share;
         }
@@ -1414,8 +1845,10 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         .num_threads(req.threads)
         .build()
         .map_err(|e| MapError::Internal(format!("thread pool: {e}")))?;
-    for s in sources.iter_mut() {
-        s.edges = pool.install(|| s.scan_edges())?;
+    if req.serial_export_tin_hash_type_id.is_none() {
+        for s in sources.iter_mut() {
+            s.edges = pool.install(|| s.scan_edges())?;
+        }
     }
     // Strips stay inside one 256-row output tile, so each strip has a
     // single output tile row.
@@ -1495,6 +1928,9 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         (0_u64, 0_u64, 0_u64, 0_u64, 0_u64);
     let mut failures = Vec::new();
     let mut centered_ties = 0;
+    let mut legacy_edge_pixels = 0_u64;
+    let mut legacy_failed_tiles = 0_u64;
+    let mut legacy_failures = Vec::new();
     for chunk in tiles.chunks(batch as usize) {
         let results: Vec<Result<export_tin::TileOutcome, MapError>> = pool.install(|| {
             chunk
@@ -1504,11 +1940,19 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                         share: tin_share,
                         used: 0,
                     };
+                    let needs_recovery = legacy_edges
+                        && (0..TILE.min(grid.height - l * TILE)).any(|i| {
+                            let col = m * TILE;
+                            let start = (l * TILE + i) * width + col;
+                            values[start..start + TILE.min(width - col)].contains(&NODATA)
+                        });
                     export_tin::tile(
                         &srcs,
                         &lattice.tile_grid(l, m),
                         &mut plan,
                         center_export_tin_ties,
+                        needs_recovery,
+                        order,
                     )
                 })
                 .collect()
@@ -1526,14 +1970,29 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             if let Some(e) = o.error {
                 failures.push(json!({"tile": [l, m], "error": e.0}));
             }
+            if let Some(error) = o.legacy_error {
+                legacy_failed_tiles += 1;
+                if legacy_failures.len() < 20 {
+                    legacy_failures.push(json!({"tile": [l, m], "error": error.0}));
+                }
+            }
             let Some(buf) = o.values else { continue };
+            let legacy = o.legacy_values.as_deref();
             for i in 0..TILE.min(grid.height - l * TILE) {
                 let row = (l * TILE + i) * width + m * TILE;
                 for j in 0..TILE.min(width - m * TILE) {
-                    let z = buf[i * TILE + j];
+                    let idx = i * TILE + j;
+                    let z = buf[idx];
                     if !z.is_nan() {
                         values[row + j] = z;
                         n_px += 1;
+                    } else if values[row + j] == NODATA
+                        && let Some(candidate) = legacy.map(|fallback| fallback[idx])
+                        && candidate.is_finite()
+                        && candidate != NODATA
+                    {
+                        values[row + j] = candidate;
+                        legacy_edge_pixels += 1;
                     }
                 }
             }
@@ -1544,21 +2003,41 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     let mut tin = json!({
         "tiles": n_tiles, "segments": n_segs, "triangles": n_tris, "pixels": n_px,
         "constraint_crossings": n_cross, "failed_tiles": failed_tiles, "failures": failures,
-        "hash_type_id": export_tin::HASH_TYPE_ID, "collect_workers": export_tin::COLLECT_WORKERS,
+        "hash_type_id": order.hash_type_id(), "collect_workers": order.collect_workers(),
         "seconds": tin_started.elapsed().as_secs_f64(),
     });
+    match order {
+        export_tin::SegmentOrder::Serial { .. } => {
+            tin["serial_order_rule"] = json!(SERIAL_ORDER_RULE);
+            tin["segment_hash_coordinates"] = json!(order.coordinates());
+            tin["edge_scan"] = json!("visited_block_tiles");
+        }
+        export_tin::SegmentOrder::Overview66 | export_tin::SegmentOrder::Overview701 => {
+            tin["registered_overview_order_rule"] = json!(OVERVIEW_ORDER_RULE);
+            tin["segment_hash_coordinates"] = json!(order.coordinates());
+        }
+        export_tin::SegmentOrder::Original => {}
+    }
     if center_export_tin_ties {
         tin["tie_rule"] = json!("center-two-step-cocircular-diagonals/1");
         tin["centered_tile_samples"] = json!(centered_ties);
     }
 
+    if legacy_edges {
+        tin["legacy_edge_rule"] = json!(LEGACY_EDGE_RULE);
+        tin["legacy_edge_pixels"] = json!(legacy_edge_pixels);
+        tin["legacy_edge_failed_tiles"] = json!(legacy_failed_tiles);
+        tin["legacy_edge_failures"] = json!(legacy_failures);
+    }
+
     let mods_started = Instant::now();
-    let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
     let mut boundary_stitch = None;
     let mut stitch_used = false;
-    let boundary_sources = boundary_source
-        .as_ref()
-        .map_or(sources.as_slice(), std::slice::from_ref);
+    let boundary_sources: Vec<_> = sources
+        .iter()
+        .zip(&originals)
+        .map(|(source, original)| original.as_ref().map_or(source, |(s, _, _)| s))
+        .collect();
     let mut boundary = |ring: &[[f64; 2]], units| {
         let retained = req
             .stitch_tin
@@ -1579,7 +2058,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             0.01
         };
         let profile = sample_boundary(
-            boundary_sources,
+            &boundary_sources,
             boundary_stitch.as_ref().expect("stitch loaded"),
             ring,
             tolerance,
@@ -1594,12 +2073,42 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         } else {
             None
         };
+    let mut sampled_ground_line_profiles = 0;
+    let mut sample_ground_line = |ends| {
+        let scratch = boundary_budget_bytes.saturating_sub(8 * 1024 + (TILE * TILE * 4) as u64);
+        let profile = sample_ground_line_ends(boundary_sources[0], ends, scratch)?;
+        sampled_ground_line_profiles += 1;
+        Ok(profile)
+    };
+    let line_sampler: Option<&mut crate::terrain_mods::GroundLineSampler<'_>> =
+        if req.can_sample_ground_line_ends() {
+            Some(&mut sample_ground_line)
+        } else {
+            None
+        };
+    let native_affine_edges = req.grid.is_none()
+        && req.extent.is_none()
+        && req.downsample_factor.is_none()
+        && grid.cell_size == 4.0
+        && matches!(&crs, crate::crs::OutputCrs::Epsg(2275))
+        && matches!(req.sources.as_slice(), [source] if source.base_overview.is_none())
+        && matches!(
+            version,
+            crate::terrain_mods::RasVersion::V6_6 | crate::terrain_mods::RasVersion::V7_0_1
+        );
     let mods = crate::terrain_mods::apply_version_with_boundary(
         &req.modification_layers,
         &grid,
         &mut values,
         version,
+        crate::terrain_mods::ModificationScope {
+            legacy_beta_named_ground: crate::terrain_mods::measured_named_beta(
+                req.hecras_version.as_deref(),
+            ),
+            native_affine_edges,
+        },
         sampler,
+        line_sampler,
     )?;
     // The TIFF writer's rounding, once, after the modifications.
     for v in values.iter_mut() {
@@ -1630,9 +2139,9 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         "valid_pixels": valid,
         "seconds": started.elapsed().as_secs_f64(),
     });
-    if let Some((overview_factor, output_factor)) = overview_factors {
-        let level_zero = &boundary_sources[0].terrain;
-        report["base_overview"] = json!({
+    let overview_record = |source: &SourceData, overview_factor, output_factor| {
+        let level_zero = &source.terrain;
+        json!({
             "qualified": false,
             "factor": overview_factor,
             "output_factor": output_factor,
@@ -1641,10 +2150,35 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                 "width": level_zero.width, "height": level_zero.height,
                 "cache": level_zero.stats().cache,
             },
-        });
+        })
+    };
+    if let Some(factor) = req.downsample_factor {
+        report["downsample_factor"] = json!(factor);
+        report["base_overview_perimeters"] = json!(
+            sources
+                .iter()
+                .map(|s| s.perimeter_path.is_some())
+                .collect::<Vec<_>>()
+        );
+        report["base_overviews"] = json!(
+            originals
+                .iter()
+                .map(|source| {
+                    source
+                        .as_ref()
+                        .map(|(s, overview, output)| overview_record(s, *overview, *output))
+                })
+                .collect::<Vec<_>>()
+        );
+    } else if let Some((source, overview, output)) = &originals[0] {
+        report["base_overview"] = overview_record(source, *overview, *output);
     }
     if req.sample_terrain_boundaries {
         report["terrain_sampled_boundaries"] = json!({"enabled": true, "qualified": false});
+    }
+    if sampled_ground_line_profiles != 0 {
+        report["modifications"]["terrain_sampled_ground_line_profiles"] =
+            json!(sampled_ground_line_profiles);
     }
     Ok(Effective {
         grid,
@@ -1701,7 +2235,8 @@ fn stored_map_lattice(req: &Request, sources: &[SourceData], grid: &Grid) -> Res
 }
 
 /// Rule identifier of the multi-source composition on the stored-map basis.
-pub const STORED_MAP_COMPOSITION_ID: &str = "rasmapper-stored-map-composition/1";
+pub const STORED_MAP_COMPOSITION_ID: &str = "rasmapper-stored-map-composition/2";
+const LEGACY_STORED_MAP_COMPOSITION_ID: &str = "rasmapper-stored-map-composition/1";
 
 /// Cell offset of a source on the stored-map lattice, or why it is not on it.
 fn lattice_offset(t: &NativeTerrain, grid: &Grid) -> Result<(usize, usize), String> {
@@ -1728,12 +2263,14 @@ fn lattice_offset(t: &NativeTerrain, grid: &Grid) -> Result<(usize, usize), Stri
 }
 
 /// The stored-map basis for several sources on one lattice
-/// (`rasmapper-stored-map-composition/1`, measured on RAS Mapper 7.0.1 stored
+/// (`rasmapper-stored-map-composition/2`, measured on RAS Mapper 7.0.1 stored
 /// maps): sources are drawn in priority order, each over the ones before it.
 /// A lower source draws its own valid cells except (a) under the 8-connected
 /// interior of a higher-priority source and (b) on a higher source's edge
 /// ring (valid there, not interior) unless the cell is in the lower source's
-/// own interior; cells outside a source's raster count as invalid. RAS
+/// own interior. Clamp the 7.0.1 interior test only at the outer bounds of
+/// the union lattice. Cells outside the source at internal edges count as
+/// invalid. RAS
 /// Mapper's per-source stored map of a lower source is masked this way, and
 /// the composed map (its VRT, sources in priority order) shows the later
 /// source on the ring. Then the modifications on the lattice, no rounding.
@@ -1752,6 +2289,8 @@ fn stored_map_multi(
     started: Instant,
 ) -> Result<Effective, MapError> {
     let width = grid.width;
+    let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
+    let clamp_edges = version == crate::terrain_mods::RasVersion::V7_0_1;
     // Per lattice cell: COVERED (inside the 8-connected interior of a source
     // drawn so far) and FOOTPRINT (valid in a source drawn so far).
     const COVERED: u8 = 1;
@@ -1788,13 +2327,20 @@ fn stored_map_multi(
         for r in results {
             r?;
         }
-        // Its 8-connected interior (cells outside the raster count as invalid).
+        let top = clamp_edges && row0 == 0;
+        let bottom = clamp_edges && row0 + t.height == grid.height;
+        let left = clamp_edges && col0 == 0;
+        let right = clamp_edges && col0 + t.width == grid.width;
+        // Repeated neighbors after clamping do not change an all-valid test.
         let interior = |r: usize, c: usize| {
-            r > 0
-                && c > 0
-                && r + 1 < t.height
-                && c + 1 < t.width
-                && (r - 1..=r + 1).all(|rr| (c - 1..=c + 1).all(|cc| valid[rr * t.width + cc]))
+            (r > 0 || top)
+                && (c > 0 || left)
+                && (r + 1 < t.height || bottom)
+                && (c + 1 < t.width || right)
+                && (r.saturating_sub(1)..=(r + 1).min(t.height - 1)).all(|rr| {
+                    (c.saturating_sub(1)..=(c + 1).min(t.width - 1))
+                        .all(|cc| valid[rr * t.width + cc])
+                })
         };
         let mut drawn = 0_u64;
         let mut hidden = 0_u64;
@@ -1845,7 +2391,6 @@ fn stored_map_multi(
     drop(drawn_by);
     let sample_seconds = started.elapsed().as_secs_f64();
     let mods_started = Instant::now();
-    let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
     let mods =
         crate::terrain_mods::apply_version(&req.modification_layers, &grid, &mut values, version)?;
     let mods_seconds = mods_started.elapsed().as_secs_f64();
@@ -1854,8 +2399,10 @@ fn stored_map_multi(
         "method_id": METHOD_ID,
         "basis": BASIS_STORED_MAP,
         "basis_rule_id": STORED_MAP_RULE_ID,
-        "composition": {"rule_id": STORED_MAP_COMPOSITION_ID, "order": "priority order, each source over the ones before it",
-                         "mask": "a lower source is hidden under any higher source's 8-connected interior, and on its edge ring unless interior itself"},
+        "composition": {"rule_id": if clamp_edges { STORED_MAP_COMPOSITION_ID } else { LEGACY_STORED_MAP_COMPOSITION_ID },
+                         "order": "priority order, each source over the ones before it",
+                         "mask": "a lower source is hidden under any higher source's 8-connected interior, and on its edge ring unless interior itself",
+                         "clamp_outer_lattice_edges": clamp_edges},
         "grid": {"origin_x": grid.origin_x, "origin_y": grid.origin_y, "cell_size": grid.cell_size,
                   "width": grid.width, "height": grid.height},
         "modification_lattice": {"origin_x": grid.origin_x, "origin_y": grid.origin_y,
@@ -2045,6 +2592,46 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_perimeter_supplies_three_corners_at_a_tile_boundary() {
+        let mut perimeter = vec![999.0_f32; TILE_PERIMETER_VALUES * 2];
+        perimeter[TILE - 1] = 120.0;
+        perimeter[TILE * 2 - 1] = 160.0;
+        perimeter[TILE * 2] = 140.0;
+        let band = Band {
+            row0: TILE - 1,
+            rows: 2,
+            width: TILE + 1,
+            values: vec![100.0; 2 * (TILE + 1)],
+            footprint: vec![true; 2 * (TILE + 1)],
+            perimeters: Some(PerimeterBand {
+                tile_row0: 0,
+                tiles_x: 2,
+                nodata: NODATA,
+                bytes: perimeter.into_iter().flat_map(f32::to_le_bytes).collect(),
+            }),
+        };
+        assert_eq!(
+            interpolate(&band, TILE - 1, TILE - 1, 0.25, 0.5),
+            Some(render_block([100.0, 120.0, 140.0, 160.0], 0.25, 0.5))
+        );
+    }
+
+    #[test]
+    fn registered_overview_retains_level_zero_spacing_at_a_fractional_void_corner() {
+        let base_gt = [761_000.0, 8.000000004, 0.0, 3_800_000.0, 0.0, -8.000000004];
+        let original = SourceLattice::new(&base_gt, 641, 641);
+        let overview = SourceLattice::with_registered_cell(
+            base_gt[0],
+            base_gt[3],
+            321,
+            321,
+            original.cell * 2.0,
+        );
+        assert_eq!(overview.cell, 16.000000008000146);
+        assert_eq!(overview.q_col0.max(overview.q_row0), 16.000000007999915);
+    }
 
     #[test]
     fn base_overview_uses_level_zero_for_boundaries_and_reserves_both_caches() {

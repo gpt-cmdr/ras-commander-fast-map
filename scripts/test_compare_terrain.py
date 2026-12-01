@@ -53,7 +53,110 @@ class TerrainComparison(unittest.TestCase):
         self.assertEqual(r['counts']['stable_bit_diff'], 1)
         self.assertFalse(r['accepted'])
         d = self.raster('d', [1, 2])
-        self.assertTrue(compare(d, [b,c])['accepted'])
+        diagnostic = compare(d, [b, c])
+        self.assertEqual(diagnostic['status'], 'stable_match_native_variable')
+        self.assertEqual(diagnostic['counts']['variable_matches_any'], 1)
+        self.assertFalse(diagnostic['accepted'])
+
+    def test_variable_native_mask_cannot_pass(self):
+        candidate = self.raster('candidate', [1.0])
+        valid = self.raster('valid', [1.0])
+        masked = self.raster('masked', [1.0], [0])
+        result = compare(candidate, [valid, masked])
+        self.assertEqual(result['status'], 'stable_match_native_variable')
+        self.assertEqual(result['acceptance_policy'], 'exact_every_reference')
+        self.assertFalse(result['accepted'])
+
+    def test_absolute_tolerance_measures_without_changing_strict_result(self):
+        a = self.raster('a', [1.03125, 2.0625, 3.0, 1.0, -9999.0])
+        b = self.raster('b', [1.0, 2.0, 3.0, 1.0, 1.0])
+        c = self.raster('c', [1.0, 2.0, 3.09375, 1.0625, 1.0])
+        r = compare(a, [b, c], absolute_tolerance=1/32)
+        self.assertFalse(r['accepted'])
+        self.assertEqual(r['absolute_residuals'], {
+            'tolerance': 1/32, 'stable_common_valid_pixels': 2,
+            'stable_above_tolerance': 1, 'stable_max_abs_error': 1/16,
+            'native_common_valid_pixels': 5,
+            'native_spread_above_twice_tolerance': 1, 'native_spread_equal_twice_tolerance': 1,
+            'native_max_spread': 3/32,
+            'candidate_mask_mismatch': 1, 'candidate_value_mismatch': 3,
+            'candidate_value_mismatch_outside_native_conflict': 2,
+            'candidate_max_abs_error': 3/32,
+        })
+        witnesses = r['absolute_samples']
+        self.assertEqual([s['col'] for s in witnesses['mask_mismatch']], [4])
+        self.assertEqual([s['col'] for s in witnesses['value_mismatch']], [1, 2, 3])
+        self.assertEqual([s['col'] for s in witnesses['native_spread']], [2])
+        self.assertEqual([s['col'] for s in witnesses['native_span_at_twice_tolerance']], [3])
+        self.assertEqual(witnesses['mask_mismatch'][0]['valid'], [False, True, True])
+        self.assertEqual([s['col'] for s in r['samples']], [0, 1, 4])
+        exact = self.raster('exact', [1.03125, 2.0, 3.0, 1.0, 1.0])
+        within = compare(exact, [b, c], absolute_tolerance=1/32)
+        self.assertFalse(within['accepted'])
+        self.assertEqual(within['absolute_residuals']['stable_above_tolerance'], 0)
+
+    def test_tolerance_acceptance_requires_every_native_reference(self):
+        a = self.raster('a', [10.03125, 20.03125])
+        b = self.raster('b', [10.0, 20.0625])
+        c = self.raster('c', [10.0625, 20.0])
+        opts = dict(absolute_tolerance=1/32, accept_within_tolerance=True)
+        result = compare(a, [b, c], **opts)
+        self.assertEqual(result['status'], 'within_absolute_tolerance')
+        self.assertEqual(result['strict_status'], 'mismatching')
+        self.assertTrue(result['accepted'])
+        # One passing repeat cannot hide an out-of-tolerance value in another.
+        bad = self.raster('beyond', [10.09375, 20.0])
+        self.assertFalse(compare(a, [b, bad], **opts)['accepted'])
+        masked = self.raster('masked', [10.0625, 20.0], [0, 255])
+        self.assertFalse(compare(a, [b, masked], **opts)['accepted'])
+        with self.assertRaisesRegex(ValueError, 'requires an absolute tolerance'):
+            compare(a, [b, c], accept_within_tolerance=True)
+
+    def test_exact_canonical_endpoint_can_fail_every_repeat_tolerance(self):
+        canonical = self.raster('canonical', [816.90625])
+        historical = self.raster('historical', [816.84375])
+        endpoint = self.raster('endpoint', [816.90625])
+        midpoint = self.raster('midpoint', [816.875])
+        self.assertTrue(compare(endpoint, self.refs(canonical))['accepted'])
+        options = dict(absolute_tolerance=1/32, accept_within_tolerance=True)
+        endpoint_result = compare(endpoint, [canonical, historical], **options)
+        self.assertFalse(endpoint_result['accepted'])
+        self.assertEqual(endpoint_result['absolute_residuals']['native_spread_above_twice_tolerance'], 0)
+        self.assertEqual(endpoint_result['absolute_residuals']['native_spread_equal_twice_tolerance'], 1)
+        self.assertEqual(endpoint_result['absolute_residuals']['candidate_value_mismatch_outside_native_conflict'], 1)
+        self.assertTrue(compare(midpoint, [canonical, historical], **options)['accepted'])
+        self.assertFalse(compare(midpoint, self.refs(canonical))['accepted'])
+
+    def test_cli_accuracy_receipt_has_both_results(self):
+        candidate = self.raster('candidate', [8.03125])
+        reference = self.raster('reference', [8.0])
+        provenance = self.root / 'provenance.json'
+        provenance.write_text(json.dumps(dict(
+            fixture='fixture', engine_revision='revision', native_release='7.0.1',
+            options={}, source_order=[], layer_inventory=[], input_hashes={'input': 'a'*64},
+        )))
+        receipt = self.root / 'receipt.json'
+        cmd = [str(candidate), *map(str, self.refs(reference)), '--provenance', str(provenance),
+               '--receipt', str(receipt), '--absolute-tolerance', '0.03125',
+               '--accept-within-tolerance']
+        self.assertEqual(main(cmd), 0)
+        output = json.loads(receipt.read_text())
+        self.assertEqual(output['status'], 'within_absolute_tolerance')
+        self.assertEqual(output['acceptance_policy'], 'absolute_tolerance_every_reference')
+        self.assertEqual(output['strict_status'], 'mismatching')
+        self.assertEqual(output['absolute_residuals']['candidate_max_abs_error'], 1/32)
+
+    def test_absolute_tolerance_excludes_nonfinite_values(self):
+        a = self.raster('a', [float('inf')], [255])
+        b = self.raster('b', [float('inf')], [255])
+        refs = self.refs(b)
+        result = compare(a, refs, absolute_tolerance=1/32)
+        self.assertTrue(result['accepted'])
+        self.assertIsNone(result['absolute_residuals']['stable_max_abs_error'])
+        self.assertIsNone(result['absolute_residuals']['native_max_spread'])
+        for tolerance in (-1, float('nan'), float('inf')):
+            with self.assertRaisesRegex(ValueError, 'tolerance'):
+                compare(a, refs, absolute_tolerance=tolerance)
 
     def test_nan_and_metadata(self):
         a = self.raster('a', [float('nan')], nodata=float('nan'))

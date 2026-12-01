@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.23.0 - Unreleased
+
+- Define terrain export parity on the qualified single-worker HEC-RAS
+  reference. The opt-in schema-2 serial export rule accepts the segment hash
+  type ID measured in that native export context. It preserves the complete
+  mask and valid Float32 bits in the tested Windows 6.6 and 7.0.1 level-zero
+  cases. Historical parallel comparisons retain their own 1/32-ft results.
+  Three seam locations exceeded the feasible spread for agreement with every
+  native repeat. See [terrain qualification](docs/terrain-qualification.md).
+- Extend measured terrain support for admitted ground lines, levee controls,
+  sampled boundaries, registered overviews, multipart footprints, capped
+  piers, and near-axis Tree rotations. The qualification tables identify
+  the release, grid, source layout and staging prerequisites for each form.
+- Version the aligned multi-source stored-map terrain composition as `/2`
+  for the 7.0.1 rule family. It clamps the neighborhood at the outer bounds
+  of the union grid. Per-source wet/dry composition for overlapping stored
+  Depth and WSE remains a separate qualification item.
+- The JSON effective-terrain request continues to accept the existing schemas.
+  Schema-1 terrain values can change for the 6.6 single-source, factor-1
+  full export (native tile-edge gap recovery) and the 7.0.1 rule family's
+  aligned multi-source stored-map terrain (outer-edge mask composition).
+  Rust struct-literal callers must supply the new optional `Request` and
+  `BaseOverview` fields. Rust exhaustive `Layer` matches must account for the
+  additional modification variants.
+
 ## 0.22.0 - 2026-11-21
 
 Release summary: an opt-in bounded corner fit for plain sloping maps (#60),

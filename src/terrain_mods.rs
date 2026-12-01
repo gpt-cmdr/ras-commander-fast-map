@@ -122,10 +122,11 @@
 //! release selects one rule. 7.0, 7.0.1 and 7.0.2 take the 7.0.1 rule (the
 //! default). The 6.6 rule (measured on HEC-RAS 6.6 exports): ground lines
 //! whose Max Reach is not wider than one cell of the output tile are not
-//! drawn; named ground lines (6.6 builds systems differently) and boundary
-//! elevations without perimeter control points (6.6 samples the terrain) are
-//! refused; everything else follows the 7.0.1 rule. The 6.7 rule (HEC-RAS
-//! 6.7 Beta 4 and Beta 5 exports) is the 6.6 rule, except that boundary
+//! drawn. A qualified two-member levee system retains the nominal downstream
+//! station on physically shortened sections. Boundary elevations without
+//! perimeter controls use terrain sampling. The 6.7 rule (HEC-RAS 6.7 Beta
+//! 4 and Beta 5 exports) uses the same named transition when the request
+//! identifies the beta build. Its polygon rule differs in that boundary
 //! elevations without perimeter control points come from the stored profile
 //! as under 7.0.1. Any other release is refused.
 use crate::{
@@ -134,6 +135,9 @@ use crate::{
     export_tin::{self, CleanTin, TILE, TileGrid},
 };
 use serde::Deserialize;
+
+mod pier;
+pub use pier::Pier;
 use serde_json::{Value, json};
 
 pub const NODATA: f32 = -9999.0;
@@ -259,6 +263,29 @@ pub struct Ellipse {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rectangle {
+    pub elevation_type: ElevationType,
+    pub elevation: f64,
+    pub center: [f64; 2],
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub rotation: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Triangle {
+    pub elevation_type: ElevationType,
+    pub elevation: f64,
+    pub center: [f64; 2],
+    pub vertices: [[f64; 2]; 3],
+    #[serde(default)]
+    pub rotation: f64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Layer {
     GroundLine {
@@ -289,6 +316,58 @@ pub enum Layer {
         priority: i64,
         features: Vec<Ellipse>,
     },
+    Rectangle {
+        name: String,
+        priority: i64,
+        features: Vec<Rectangle>,
+    },
+    Triangle {
+        name: String,
+        priority: i64,
+        features: Vec<Triangle>,
+    },
+    Pier {
+        name: String,
+        priority: i64,
+        features: Vec<Pier>,
+    },
+    Tree {
+        name: String,
+        priority: i64,
+        features: Vec<Tree>,
+    },
+    EncroachmentPolygon {
+        name: String,
+        priority: i64,
+        features: Vec<EncroachmentTin>,
+    },
+    PreparedLevee {
+        name: String,
+        priority: i64,
+        /// Exact release that generated the development TIN.
+        release: String,
+        features: Vec<EncroachmentTin>,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EncroachmentTin {
+    pub points: Vec<[f64; 3]>,
+    pub triangles: Vec<[i32; 3]>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tree {
+    pub center: [f64; 2],
+    pub diameter: f64,
+    pub length: f64,
+    pub root_width: f64,
+    pub root_length: f64,
+    pub rotation: f64,
+    pub elevation: f64,
+    pub elevation_type: ElevationType,
 }
 
 impl Layer {
@@ -296,25 +375,54 @@ impl Layer {
         match self {
             Layer::GroundLine { priority, .. }
             | Layer::Polygon { priority, .. }
-            | Layer::Ellipse { priority, .. } => *priority,
+            | Layer::Ellipse { priority, .. }
+            | Layer::Rectangle { priority, .. }
+            | Layer::Triangle { priority, .. }
+            | Layer::Pier { priority, .. }
+            | Layer::Tree { priority, .. }
+            | Layer::EncroachmentPolygon { priority, .. }
+            | Layer::PreparedLevee { priority, .. } => *priority,
         }
     }
     pub fn name(&self) -> &str {
         match self {
             Layer::GroundLine { name, .. }
             | Layer::Polygon { name, .. }
-            | Layer::Ellipse { name, .. } => name,
+            | Layer::Ellipse { name, .. }
+            | Layer::Rectangle { name, .. }
+            | Layer::Triangle { name, .. }
+            | Layer::Pier { name, .. }
+            | Layer::Tree { name, .. }
+            | Layer::EncroachmentPolygon { name, .. }
+            | Layer::PreparedLevee { name, .. } => name,
         }
     }
 }
 
 pub fn method_record() -> Value {
+    let tree = json!({
+        "elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"],
+        "requires": "rectangular trunk (type 0), positive finite dimensions and root wad; rotated pixel-center edge ties require the qualified native rectangle path",
+        "native_affine_edges": {"releases": ["6.6", "7.0.1"], "epsg": 2275, "cell_size_ft": 4.0,
+                                "basis": "export", "sources": 1, "downsample_factor": 1, "full_extent": true,
+                                "angles_deg_measured": [0.02, 180.0], "rule": "shared-pivot rectangles in the native Float32 small-sine branch"}
+    });
     json!({
         "basis": "ground lines and ellipses: interoperability study of RasMapperLib 7.0.1 (no vendor code used or copied); polygons: fitted against HEC-RAS 7.0.1 exports",
         "supported": {
             "ground_line": {"subtypes": ["levee", "channel"], "elevation_types": ["SetValue", "SetIfHigher", "SetIfLower", "Add"],
-                             "requires": "one part, a stored profile of >= 2 stations unless the layer has control points; named features: finite template and no layer control points",
+                             "requires": "one part; named features need a stored profile with at least two stations and a finite template",
+                             "single_station_profile": {"length_units": "feet", "rules": ["6.6", "7.0.1"],
+                                                        "requires": "unnamed features without layer controls; the stored elevation is constant and does not require a terrain sampler"},
+                             "short_profiles": {"basis": "export", "sources": 1, "downsample_factor": 1,
+                                                "length_units": "feet", "rules": ["6.6", "7.0.1"],
+                                                "requires": "unnamed features and no layer controls; one stored station is constant, an empty profile samples both ends from level zero"},
                              "control_points": "layer control_points within the feature's elev_pt_tolerance of an unnamed centerline set the profile",
+                             "named_system_6_6": {"release": "6.6", "measured_beta_releases": ["6.7 Beta 4", "6.7 Beta 5"],
+                                                  "basis": "export", "sources": 1, "downsample_factor": 1,
+                                                  "full_extent": true, "epsg": 2275, "cell_size_ft": 4.0,
+                                                  "requires": "two joined two-vertex SetIfHigher levees with finite templates, common reach and slopes, changing width and up to one interior control on the first member"},
+                             "named_controls": {"rule": "7.0.1", "requires": "finite nonnegative distance tolerance; accepted points are strictly inside the joined system and do not coincide with template stations"},
                              "nan_template": "NaN Max Reach draws nothing, NaN slope read as 3; NaN Top Width with a finite Max Reach refused (RAS Mapper's export fails)",
                              "named": "non-empty system_name: joined systems through RAS Mapper's system path (transition_percent, elev_pt_tolerance optional; null = NaN)",
                              "length_units": "feet (default) or meters: profile densification every 100 ft (single features 100/3.281 m, systems 30.48 m)"},
@@ -322,16 +430,38 @@ pub fn method_record() -> Value {
                         "constant": "no boundary elevations and no control point inside: constant fill",
                         "tin": "boundary elevations from perimeter control points or a stored perimeter profile, interior control points as mass points",
                         "shape_z": "one finite Float32-representable vertex_z per vertex of a single ring with generate_boundary=false; a closed ring repeats the first elevation",
+                        "disjoint_rectangles": {"releases": ["6.6", "7.0.1"], "epsg": 2275, "cell_size_ft": 4.0,
+                                                "basis": "export", "sources": 1, "downsample_factor": 1, "full_extent": true,
+                                                "requires": "Commander stages two disjoint closed axis-aligned constant SetValue rectangles as two single-ring features with inclusive edges"},
+                        "disjoint_rectangle_parallelogram": {
+                            "releases": ["6.6", "7.0.1"], "epsg": 2275, "cell_size_ft": 4.0,
+                            "basis": "export", "sources": 1, "downsample_factor": 1, "full_extent": true,
+                            "requires": "Commander stages a closed axis-aligned rectangle first and a disjoint closed oblique parallelogram second as ordered single-ring constant SetValue features"
+                        },
                         "requires": "one ring (no interior ring, one part)"},
-            "ellipse": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"], "rotation": "degrees, any; positive turns the RadiusX axis clockwise in map view"}
+            "ellipse": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"], "rotation": "degrees, any; positive turns the RadiusX axis clockwise in map view"},
+            "rectangle": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"],
+                          "requires": "finite center and positive width and height. The legacy affine path refuses samples near edges"},
+            "triangle": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"],
+                         "requires": "finite center and three noncollinear vertices. The legacy affine path refuses samples near edges"},
+            "pier": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"],
+                     "requires": "positive rectangular body",
+                     "noses": {"kinds": ["ellipse", "triangle"], "releases": ["6.6", "7.0.1"],
+                               "requires": "single-source, uncropped factor-1 export on a 4 ft grid in projected US survey feet"}},
+            "tree": tree,
+            "encroachment_polygon": {"elevation_types": ["SetIfHigher"],
+                     "requires": "one cached native TIN, finite nondegenerate counter-clockwise triangles, no other modification layer or covered terrain void"},
+            "prepared_levee": {"elevation_types": ["SetIfHigher"], "releases": ["6.6", "7.0.1"],
+                     "requires": "one release-matched native Levee1 development TIN with finite nondegenerate counter-clockwise triangles, one source, factor-1 export, no other modification layer or covered terrain void"}
         },
         "ground_line_rule": "profile: binary32 stations shifted to start at 0, clamped to the length, first value per station, 100 ft (100/3.281 m) densification from a running start that only advances over segments longer than the spacing, length appended when the last station is > 0.01 short; binary32 linear query clamped at both ends. Offset lines: toes at Max Reach/2, ridges at Top Width/2, M = centerline station; joints meet at the offset-segment intersection (M averaged) or get the previous end, an arc split while chord-mid/r < 0.95, and the next start; square ends; self-intersections trimmed (farthest crossing later segment, M averaged); profile stations injected by M fraction. Centre and ridges z = profile(station); toes z = profile -/+ (Max Reach/2 - Top Width/2)/slope (binary32 half-widths, binary64 product), slope 0 read as 0.001; Max Reach <= Top Width folds the toes inside the ridges (those strips draw nothing). Ribbon TIN (left toe, left ridge, centre, right ridge, right toe; 0.01 dedupe; shorter diagonal, ties advance the right ribbon; fan at the end), rasterized per 256-pixel output tile with the export TIN rasterizer (inclusive, last triangle wins, clockwise triangles draw nothing). Top Width <= 0 or Max Reach <= 0: no change",
         "system_rule": "named features joined in feature-ID order (same name, elevation type and Elev Pt Tolerance; end-to-start within 60 ft; nearest first), centerline = members' vertices concatenated; profile = member profiles offset by the running last station, each member's first point a control cross section (Max Reach <= 0 read as 2 x Top Width) that enters the centre profile first (the next feature's start elevation wins at a junction); a closing cross section at the system end; per section, cross-section lines perpendicular to the chord half a reach up and down the centerline carry the trapezoid (Top Width = Max Reach narrowed by 0.01), a changing template with positive Transition Percent ends its section Top Width x Transition Percent early (NaN adds nothing); toe and ridge stream lines grown in 4-16 lateral steps (resample, smooth blend, Douglas-Peucker, crossing trims), M-fraction injection, template values interpolated by station; same ribbon TIN and rasterizer; drawn at the highest member feature ID",
         "polygon_rule": "constant: pixel centre inside (even-odd). TIN: perimeter profile from control points within Elev Pt Tolerance of the perimeter (boundary elevations on), else the stored profile (on), vertex elevations at perimeter stations for shape Z (boundary elevations off), or the constant Elevation Value; Douglas-Peucker filtered at 0.01 ft (binary32); perimeter points with z from the profile (wrapping across the ring start); Delaunay factory of the export TIN at 0.1 ft (binary32 widened), extent of perimeter and mass points (10 x tolerance, 1:8) widened to 3 x the perimeter's, perimeter then interior control points inserted, perimeter enforced, triangles touching the super polygon deleted and the deletion flooded across non-perimeter edges; rasterized per output tile over the cells holding the polygon's extent",
         "ellipse_rule": "per output-tile pixel centre: circle (equal radii) distance <= radius; otherwise (c dx + s dy)^2/rx^2 + (s dx - c dy)^2/ry^2 <= 1 with c, s = cos, sin(-rotation degrees), so a positive rotation turns the RadiusX axis clockwise in map view (y up), as in HEC-RAS 6.6 and 7.0.1 exports",
+        "rectangle_triangle_pier_rule": "constant elevation at output-tile pixel centers after clockwise rotation in map view. Angles must lie in [-360, 360] degrees. Full single-source 4-ft EPSG:2275 exports under the 6.6 and 7.0.1 rules rotate geometry in binary32. Rectangles and nose-free piers use the eight-vertex footprint, and triangles use inclusive barycentric weights from -1e-6 through 1+1e-6. Other affine paths refuse samples near an edge",
         "combine": "binary32 on the unrounded terrain (the mosaic and export TIN hold binary32 values; 1/32 rounding once after all modifications): a nodata terrain pixel takes the modification value; SetValue replaces; Add adds; SetIfHigher/SetIfLower replace when strictly higher/lower; layers stable-sorted by ascending Priority and applied in reverse (Priority 0 last, so it wins), features in stored order",
         "rounding": "binary32 throughout, then nearest 1/32 (ties to even) once at the end",
-        "hecras_version": "a HEC-RAS release label from effective_terrain.hecras_versions (omitted: the 7.0.1 rule); any other label is refused before any read. Rules: 7.0.1 (7.0, 7.0.0, 7.0.1, 7.0.2); 6.6 (measured on HEC-RAS 6.6 exports): ground lines with Max Reach not wider than one output-tile cell are not drawn, named ground lines and boundary elevations without perimeter control points are refused (6.6 builds systems differently and samples the terrain), all else as 7.0.1; 6.7 (6.7, 6.7 Beta 4, 6.7 Beta 5): the 6.6 rule, except that boundary elevations without perimeter control points come from the stored profile as under 7.0.1 (a polygon with neither is still refused). Releases before 6.6 and after 7.0.2 are not qualified",
+        "hecras_version": "a HEC-RAS release label from effective_terrain.hecras_versions (omitted: the 7.0.1 rule); any other label is refused before any read. Rules: 7.0.1 (7.0, 7.0.0, 7.0.1, 7.0.2); 6.6 (measured on HEC-RAS 6.6 exports): ground lines with Max Reach not wider than one output-tile cell are not drawn, the qualified two-member named levee system uses the nominal station for its shortened downstream section; boundary elevations without perimeter control points require terrain sampling, all else as 7.0.1; 6.7 (6.7, 6.7 Beta 4, 6.7 Beta 5): the exact Beta 4 and Beta 5 labels enable the same qualified named system as 6.6, and a generic 6.7 label refuses it; otherwise the 6.6 rule, except that boundary elevations without perimeter control points come from the stored profile as under 7.0.1 (a polygon with neither is still refused). Releases before 6.6 and after 7.0.2 are not qualified",
         "qualified": {
             "scope": "fast-map 0.16.0 working tree, ras2fim-batch effective-terrain, request schema 2, HEC-RAS 7.0.1 exports with rasterize_modifications=True, downsample_factor=1, whole terrain",
             "real terrains A and B1-B4 (pixels where two exports differ excluded; unnamed ground lines, constant polygons, circles)": "no difference inside any modification footprint: B1 0 values (was 3 at 1/32 ft), B2 0 values (was 443, max 1.47 ft), B3 and B4 0; the remaining pixels (A 322 values, max 0.53 ft; B1, B2 and B3 2 mask pixels each) lie outside every footprint, in export-TIN gap fills",
@@ -343,7 +473,7 @@ pub fn method_record() -> Value {
             "ellipse rotation and multi-part polygons (Bald Eagle Creek copy, 20 ft, 300 x 300 px extent exports, HEC-RAS 6.6 and 7.0.1, two repeats agree)": "ellipses 420 x 110 ft at rotations 0, 30, 90, -30, 45, 150, 120, -63.5: 0 mask and 0 value differences in both versions (a counter-clockwise reading would differ by 444-487 px at every rotation but 0 and 90). Multi-part constant polygons (holes in all four windings, disjoint parts, overlapping parts, hole ring first, hole with an island): even-odd fill differed by 70-467 px per case; the exports fill holes and islands, join overlaps and draw triangulation artefacts for disjoint parts and a leading hole ring, identically in 6.6 and 7.0.1; refused"
         },
         "known_differences": "RasMapperLib's binary64 powers (.NET Framework Math.Pow, e.g. distances as Pow(x, 0.5)) are not correctly rounded; this engine uses correctly rounded square roots and products. On terrain C's 3-feature system this moves 4 stream-line points by up to 6e-5 ft; no pixel changed in the measured cases",
-        "refused": "boundary elevations sampled from the terrain unless the export request explicitly enables sampling, multi-part polygons (an interior ring or several parts: RAS Mapper joins the parts into one perimeter-TIN ring, filling holes, with triangulation artefacts that depend on part order and placement), named ground lines with a NaN template or in a layer with control points, a NaN Top Width with a finite Max Reach, multi-part features, any other modification type (the caller also refuses duplicate priorities)"
+        "refused": "boundary elevations sampled from the terrain unless the export request explicitly enables sampling, multi-part polygons (an interior ring or several parts: RAS Mapper joins the parts into one perimeter-TIN ring, filling holes, with triangulation artefacts that depend on part order and placement), named ground lines with a NaN template, a NaN Top Width with a finite Max Reach, multi-part features, any other modification type (the caller also refuses duplicate priorities)"
     })
 }
 
@@ -356,11 +486,19 @@ fn finite(v: f64) -> bool {
 }
 
 pub fn validate(layers: &[Layer]) -> Result<(), MapError> {
+    validate_with_short_ground_profiles(layers, false)
+}
+
+pub(crate) fn validate_with_short_ground_profiles(
+    layers: &[Layer],
+    can_use_short_profiles: bool,
+) -> Result<(), MapError> {
     for l in layers {
         match l {
             Layer::GroundLine {
                 features,
                 name,
+                length_units,
                 control_points,
                 ..
             } => {
@@ -376,14 +514,23 @@ pub fn validate(layers: &[Layer]) -> Result<(), MapError> {
                 for f in features {
                     // With control points RAS Mapper builds the profile from
                     // them, so a stored profile may be empty.
-                    if f.points.len() < 2 || (!with_cps && f.profile.len() < 2) {
+                    let named = !f.system_name.trim().is_empty();
+                    let short_profile = *length_units == LengthUnits::Feet
+                        && !named
+                        && (f.profile.len() == 1 || can_use_short_profiles);
+                    if f.points.len() < 2
+                        || (f.profile.len() < 2 && (named || (!with_cps && !short_profile)))
+                    {
                         return Err(invalid(format!(
                             "ground line layer {name:?}: needs >= 2 points and >= 2 profile stations"
                         )));
                     }
-                    if with_cps && !f.system_name.trim().is_empty() {
+                    if with_cps
+                        && named
+                        && (!(f.elev_pt_tolerance as f32).is_finite() || f.elev_pt_tolerance < 0.0)
+                    {
                         return Err(MapError::Unsupported(format!(
-                            "ground line layer {name:?}: named ground lines with control points are not qualified"
+                            "ground line layer {name:?}: named ground-line controls need a finite nonnegative distance tolerance"
                         )));
                     }
                     let template = [f.top_width, f.left_slope, f.right_slope, f.max_reach];
@@ -395,7 +542,6 @@ pub fn validate(layers: &[Layer]) -> Result<(), MapError> {
                             "ground line layer {name:?}: non-finite geometry, template or profile"
                         )));
                     }
-                    let named = !f.system_name.trim().is_empty();
                     if named && template.iter().any(|v| v.is_nan()) {
                         return Err(MapError::Unsupported(format!(
                             "ground line layer {name:?}: named ground lines with a NaN template are not qualified"
@@ -500,6 +646,42 @@ pub fn validate(layers: &[Layer]) -> Result<(), MapError> {
                         return Err(invalid(format!("ellipse layer {name:?}: invalid ellipse")));
                     }
                 }
+            }
+            Layer::Rectangle { features, name, .. } => {
+                for f in features {
+                    f.footprint(name)?;
+                }
+            }
+            Layer::Pier { features, name, .. } => {
+                for f in features {
+                    f.validate(name)?;
+                }
+            }
+            Layer::Triangle { features, name, .. } => {
+                for f in features {
+                    f.footprint(name)?;
+                }
+            }
+            Layer::Tree { features, name, .. } => {
+                for feature in features {
+                    feature.validate(name)?;
+                }
+            }
+            Layer::EncroachmentPolygon { features, name, .. } => {
+                if features.len() != 1 || layers.len() != 1 {
+                    return Err(MapError::Unsupported(format!(
+                        "encroachment layer {name:?}: one cached feature without other modification layers is required"
+                    )));
+                }
+                features[0].validate("encroachment", name)?;
+            }
+            Layer::PreparedLevee { features, name, .. } => {
+                if features.len() != 1 || layers.len() != 1 {
+                    return Err(MapError::Unsupported(format!(
+                        "prepared levee layer {name:?}: one feature without other modification layers is required"
+                    )));
+                }
+                features[0].validate("prepared levee", name)?;
             }
         }
     }
@@ -820,6 +1002,11 @@ fn levee_profile(
     spacing: f64,
     cps: Option<(&[ControlPoint], f32)>,
 ) -> Profile {
+    // A lone saved elevation extends over the whole line. Its saved station
+    // does not locate a break in the profile and needs no terrain sample.
+    if let ([[_, elevation]], None) = (stored, cps) {
+        return seeded_profile(&[], &[(0.0, *elevation as f32)], line, len, spacing, None);
+    }
     let stored: Profile = stored.iter().map(|s| (s[0] as f32, s[1] as f32)).collect();
     seeded_profile(&[], &stored, line, len, spacing, cps)
 }
@@ -1095,26 +1282,38 @@ fn ribbon_tin(ribbons: &[Vec<Pm>], tol: f64) -> CleanTin {
 
 /// The ribbon TIN of one ground-line feature; `None` when RAS Mapper builds
 /// none (Top Width or Max Reach not positive).
+fn draws_unnamed_ground_line(feature: &GroundLine) -> bool {
+    let reach = feature.max_reach as f32;
+    let top = feature.top_width as f32;
+    // RAS Mapper skips nonpositive widths and reaches. A NaN reach draws nothing.
+    reach > 0.0 && (top > 0.0 || top.is_nan())
+}
+
 pub(crate) fn ground_line_tin(
     f: &GroundLine,
     subtype: GroundLineSubtype,
     units: LengthUnits,
     cps: &[ControlPoint],
+    sampled_ends: Option<[f64; 2]>,
 ) -> Option<CleanTin> {
     let reach = f.max_reach as f32;
     let top = f.top_width as f32;
-    // RAS Mapper's `<= 0` skips; a NaN Max Reach draws nothing (measured).
-    if reach.is_nan() || reach <= 0.0 || top <= 0.0 {
+    if !draws_unnamed_ground_line(f) {
         return None;
     }
     let line: Vec<Pm> = f.points.iter().map(|p| Pm::xy(p[0], p[1])).collect();
     let total = length(&line);
+    let end_profile =
+        sampled_ends.map(|[start, end]| [[0.0, start], [f64::from(total as f32), end]]);
+    let stored = end_profile
+        .as_ref()
+        .map_or(f.profile.as_slice(), |p| p.as_slice());
     let cp = if cps.is_empty() {
         None
     } else {
         Some((cps, f.elev_pt_tolerance as f32))
     };
-    let prof = levee_profile(&f.profile, &line, total, units.profile_spacing(), cp);
+    let prof = levee_profile(stored, &line, total, units.profile_spacing(), cp);
     let stream = dedupe_xy(&line, 0.001_f32 as f64);
     if stream.len() < 2 {
         return None;
@@ -1893,6 +2092,8 @@ fn system_ribbons(
     sys: &System,
     subtype: GroundLineSubtype,
     units: LengthUnits,
+    controls: Option<(&[ControlPoint], f32)>,
+    version: RasVersion,
 ) -> Option<[Vec<Pm>; 5]> {
     let line = &sys.line;
     if line.len() < 2 {
@@ -1904,7 +2105,7 @@ fn system_ribbons(
         LengthUnits::Meters => 100.0 * 0.3048,
     };
     let seed: Profile = sys.xs.iter().map(|x| (x.station, x.elevation)).collect();
-    let profile = seeded_profile(&seed, &sys.profile, line, total, spacing, None);
+    let profile = seeded_profile(&seed, &sys.profile, line, total, spacing, controls);
     // Control cross sections by station (stable), lines at their stations.
     let mut xs: Vec<(ControlXs, Vec<Pm>)> = sys
         .xs
@@ -1976,7 +2177,7 @@ fn system_ribbons(
     }
     // Transition stations: a cross section that changes the template ends
     // its section Top Width x Transition Percent before the next one.
-    if n >= 2 {
+    if n >= 2 && version != RasVersion::V6_6 {
         for k in 0..=(n - 2).min(p2.len() - 2) {
             if !(tp[k] <= 0.0) && (tw[k] != tw[k + 1] || mr[k] != mr[k + 1]) {
                 let (x, x2) = (p2[k].0, p2[k + 1].0);
@@ -2023,7 +2224,10 @@ fn system_ribbons(
             s2 = f32_max(x, x2 - tw[m] * tp[m]);
         }
         let ds_line = xs_line(&mm, s2, tw[m], mr[m]);
-        let ds = set_m(with_z(&ds_line, &xprof[m])?, s2 as f64 / total);
+        // Both releases shorten XY. In 6.6 the downstream ribbon points
+        // retain the nominal station for their M fraction and elevation.
+        let station = if version == RasVersion::V6_6 { x2 } else { s2 };
+        let ds = set_m(with_z(&ds_line, &xprof[m])?, station as f64 / total);
         let at = |hit: (f64, f64, usize, f64, usize, f64), st: f32| {
             let p = Pm {
                 x: hit.0,
@@ -2056,7 +2260,7 @@ fn system_ribbons(
         } else {
             *xs_crossings(&mm, &ds).first()?
         };
-        let (a1, b1) = at(h1, s2);
+        let (a1, b1) = at(h1, station);
         let stream = point_subsection(&mm, &a0, &a1);
         let us_tot = length(&us);
         let ds_tot = length(&ds);
@@ -2187,17 +2391,92 @@ fn ground_line_systems(features: &[GroundLine]) -> (Vec<Option<usize>>, Vec<Vec<
     (of, systems)
 }
 
+/// The 6.6 comparison covers an open pair of straight SetIfHigher levees.
+fn legacy_named_levee(
+    features: &[GroundLine],
+    subtype: GroundLineSubtype,
+    units: LengthUnits,
+    controls: &[ControlPoint],
+) -> bool {
+    let [first, second] = features else {
+        return false;
+    };
+    let supported = |feature: &GroundLine| {
+        feature.points.len() == 2
+            && feature.profile.len() >= 2
+            && feature.profile[0][0] == 0.0
+            && feature
+                .profile
+                .windows(2)
+                .all(|pair| pair[0][0] < pair[1][0])
+            && feature.elevation_type == ElevationType::SetIfHigher
+            && feature.top_width > 0.0
+            && feature.max_reach > feature.top_width
+            && feature.left_slope > 0.0
+            && feature.left_slope == feature.right_slope
+            && (0.0..=1.0).contains(&feature.transition_percent)
+            && (feature.elev_pt_tolerance as f32).is_finite()
+            && feature.elev_pt_tolerance >= 0.0
+    };
+    subtype == GroundLineSubtype::Levee
+        && units == LengthUnits::Feet
+        && controls.len() <= 1
+        && controls.iter().all(|p| p.elevation.is_finite())
+        && supported(first)
+        && supported(second)
+        && first.profile.len() <= 3
+        && second.profile.len() == 2
+        && (controls.is_empty() || first.profile.len() == 2)
+        && first.max_reach == second.max_reach
+        && first.left_slope == second.left_slope
+        && first.top_width != second.top_width
+        && first.points[0] != second.points[1]
+        && ground_line_systems(features).1 == [vec![0, 1]]
+}
+
 /// The ribbon TIN of one system.
 fn system_tin(
     features: &[GroundLine],
     members: &[usize],
     subtype: GroundLineSubtype,
     units: LengthUnits,
-) -> Option<CleanTin> {
+    control_points: &[ControlPoint],
+    version: RasVersion,
+) -> Result<Option<CleanTin>, MapError> {
     let fs: Vec<&GroundLine> = members.iter().map(|&k| &features[k]).collect();
     let sys = build_system(&fs);
-    let ribbons = system_ribbons(&sys, subtype, units)?;
-    Some(ribbon_tin(&ribbons, 0.01))
+    let controls = if control_points.is_empty() {
+        None
+    } else {
+        let tol = fs[0].elev_pt_tolerance as f32;
+        let end = length(&sys.line) as f32;
+        for point in control_points
+            .iter()
+            .filter(|point| !point.elevation.is_nan())
+        {
+            let (position, distance) = nearest_on(&sys.line, Pm::xy(point.x, point.y));
+            if version == RasVersion::V6_6 && (distance > f64::from(tol) || position.seg != 0) {
+                return Err(MapError::Unsupported(
+                    "6.6 named levee control must project onto the first member".into(),
+                ));
+            }
+            if distance <= f64::from(tol) {
+                let station = distance_along(&sys.line, &position) as f32;
+                if station <= 0.0
+                    || station >= end
+                    || (version == RasVersion::V6_6 && position.frac >= 1.0)
+                    || sys.xs.iter().any(|xs| xs.station == station)
+                {
+                    return Err(MapError::Unsupported(
+                        "named ground-line control coincides with a system endpoint or template station".into(),
+                    ));
+                }
+            }
+        }
+        Some((control_points, tol))
+    };
+    Ok(system_ribbons(&sys, subtype, units, controls, version)
+        .map(|ribbons| ribbon_tin(&ribbons, 0.01)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2417,7 +2696,7 @@ fn polygon_needs_tin(f: &Polygon, cps: &[ControlPoint]) -> bool {
         || f.use_shape_z
         || cps
             .iter()
-            .any(|c| !c.elevation.is_nan() && point_in_rings(&f.rings, c.x, c.y))
+            .any(|c| !c.elevation.is_nan() && point_in_rings(&f.rings, c.x, c.y, false))
 }
 
 /// The perimeter TIN of a polygon (single ring; [`validate`] refuses more).
@@ -2458,7 +2737,7 @@ fn polygon_tin(
             continue;
         }
         let e = c.elevation as f32;
-        if point_in_rings(&f.rings, c.x, c.y) {
+        if point_in_rings(&f.rings, c.x, c.y, false) {
             mass.push([c.x, c.y, e as f64]);
             continue;
         }
@@ -2566,7 +2845,7 @@ fn polygon_tin(
 // Application
 // ---------------------------------------------------------------------------
 
-fn point_in_rings(rings: &[Vec<[f64; 2]>], x: f64, y: f64) -> bool {
+fn point_in_rings(rings: &[Vec<[f64; 2]>], x: f64, y: f64, include_boundary: bool) -> bool {
     let mut inside = false;
     for ring in rings {
         let n = ring.len();
@@ -2574,6 +2853,14 @@ fn point_in_rings(rings: &[Vec<[f64; 2]>], x: f64, y: f64) -> bool {
         for i in 0..n {
             let (xi, yi) = (ring[i][0], ring[i][1]);
             let (xj, yj) = (ring[j][0], ring[j][1]);
+            if x >= xi.min(xj)
+                && x <= xi.max(xj)
+                && y >= yi.min(yj)
+                && y <= yi.max(yj)
+                && (x - xi) * (yj - yi) == (y - yi) * (xj - xi)
+            {
+                return include_boundary;
+            }
             if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
                 inside = !inside;
             }
@@ -2593,6 +2880,363 @@ fn ellipse_contains(f: &Ellipse, x: f64, y: f64) -> bool {
     let u = (c * dx + s * dy).powi(2);
     let v = (s * dx - c * dy).powi(2);
     u / (f.radius_x * f.radius_x) + v / (f.radius_y * f.radius_y) <= 1.0
+}
+
+impl EncroachmentTin {
+    fn validate(&self, layer_type: &str, name: &str) -> Result<(), MapError> {
+        let fail = || invalid(format!("{layer_type} layer {name:?}: invalid prepared TIN"));
+        if self.points.len() < 3
+            || self.triangles.is_empty()
+            || !self
+                .points
+                .iter()
+                .all(|&[x, y, z]| x.is_finite() && y.is_finite() && (z as f32).is_finite())
+        {
+            return Err(fail());
+        }
+        for &indices in &self.triangles {
+            let [Some(a), Some(b), Some(c)] =
+                indices.map(|i| usize::try_from(i).ok().and_then(|i| self.points.get(i)))
+            else {
+                return Err(fail());
+            };
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            if !area.is_finite() || area <= 0.0 {
+                return Err(fail());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Tree {
+    fn validate(&self, name: &str) -> Result<(), MapError> {
+        if !self.center.iter().all(|coordinate| coordinate.is_finite())
+            || ![
+                self.diameter,
+                self.length,
+                self.root_width,
+                self.root_length,
+            ]
+            .into_iter()
+            .all(|dimension| dimension.is_finite() && dimension > 0.0)
+            || !(-360.0..=360.0).contains(&self.rotation)
+            || !(self.elevation as f32).is_finite()
+            || !((self.elevation + self.diameter) as f32).is_finite()
+            || !((self.elevation + (self.diameter + self.root_width) * 0.5) as f32).is_finite()
+            || self.elevation_type == ElevationType::Add
+        {
+            return Err(invalid(format!(
+                "tree layer {name:?}: invalid geometry or elevation mode"
+            )));
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &self,
+        grid: &Grid,
+        tiles: &Tiles,
+        name: &str,
+        native_affine_edges: bool,
+        mut set: impl FnMut(usize, usize, f32),
+    ) -> Result<(), MapError> {
+        let [cx, cy] = self.center;
+        let h = self.length * 0.5;
+        let root_end = -h - self.root_length;
+        let parts = [
+            (
+                self.diameter * 0.5,
+                -h,
+                h,
+                (self.elevation + self.diameter) as f32,
+            ),
+            (
+                self.root_width * 0.5,
+                root_end,
+                -h,
+                (self.elevation + (self.diameter + self.root_width) * 0.5) as f32,
+            ),
+        ];
+        if native_affine_edges
+            && self.rotation != 0.0
+            && pier::uses_small_sine_rotation(self.rotation)
+        {
+            // The trunk and root wad rotate around the same stored pivot.
+            // Each keeps the native rectangle's world-space edge ownership.
+            for (half, near, far, elevation) in parts {
+                let ring = pier::ring(
+                    self.center,
+                    [cx - half, cy + near, cx + half, cy + far],
+                    self.rotation,
+                );
+                if !ring
+                    .iter()
+                    .flatten()
+                    .all(|coordinate| coordinate.is_finite())
+                {
+                    return Err(invalid(format!("tree layer {name:?}: invalid bounds")));
+                }
+                let bounds = bbox_of(ring.into_iter().map(|[x, y]| (x, y)));
+                let [row_start, row_end, col_start, col_end] = pier::pixel_window(grid, bounds);
+                for (ti, tj, tile, rows, cols) in tiles.over(bounds) {
+                    for row in row_start.max(ti * TILE)..row_end.min(ti * TILE + rows) {
+                        let y = tile.ccy((row - ti * TILE) as i64);
+                        for col in col_start.max(tj * TILE)..col_end.min(tj * TILE + cols) {
+                            let x = tile.ccx((col - tj * TILE) as i64);
+                            if pier::contains_ring(&ring, [x, y]) {
+                                set(row, col, elevation);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let w = self.diameter.max(self.root_width) * 0.5;
+        let bounds = bbox_of(
+            [[-w, root_end], [w, root_end], [w, h], [-w, h]]
+                .into_iter()
+                .map(|[u, t]| (cx + cos * u + sin * t, cy - sin * u + cos * t)),
+        );
+        if !bounds.iter().all(|coordinate| coordinate.is_finite()) {
+            return Err(invalid(format!("tree layer {name:?}: invalid bounds")));
+        }
+        let tolerance = if self.rotation == 0.0 {
+            0.0
+        } else {
+            32.0 * f64::EPSILON * (cx.abs().max(cy.abs()) + h + w + self.root_length)
+        };
+        for (l, m, tile, rows, columns) in tiles.over(bounds) {
+            for row in 0..rows {
+                let dy = tile.ccy(row as i64) - cy;
+                for col in 0..columns {
+                    let dx = tile.ccx(col as i64) - cx;
+                    let u = cos * dx - sin * dy;
+                    let t = sin * dx + cos * dy;
+                    for (half, near, far, elevation) in parts {
+                        if u.abs() > half + tolerance || t < near - tolerance || t > far + tolerance
+                        {
+                            continue;
+                        }
+                        if tolerance != 0.0
+                            && ((u.abs() - half).abs() <= tolerance
+                                || (t - near).abs() <= tolerance
+                                || (t - far).abs() <= tolerance)
+                        {
+                            return Err(MapError::Unsupported(format!(
+                                "tree layer {name:?}: pixel center is numerically close to a rotated edge"
+                            )));
+                        }
+                        if u >= -half && u < half && t > near && t <= far {
+                            set(l * TILE + row, m * TILE + col, elevation);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ConvexFootprint<const N: usize> {
+    vertices: [[f64; 2]; N],
+    inward_normals: [[f64; 2]; N],
+    bounds: [f64; 4],
+    edge_tolerance: f64,
+}
+
+impl Rectangle {
+    fn footprint(&self, name: &str) -> Result<ConvexFootprint<4>, MapError> {
+        if self.width <= 0.0 || self.height <= 0.0 {
+            return Err(invalid(format!(
+                "rectangle layer {name:?}: invalid dimensions"
+            )));
+        }
+        let (w, h) = (self.width * 0.5, self.height * 0.5);
+        convex_footprint(
+            self.center,
+            [[-w, -h], [w, -h], [w, h], [-w, h]],
+            self.rotation,
+            self.elevation,
+            self.elevation_type,
+            name,
+        )
+    }
+}
+
+impl Triangle {
+    fn footprint(&self, name: &str) -> Result<ConvexFootprint<3>, MapError> {
+        convex_footprint(
+            self.center,
+            self.vertices
+                .map(|[x, y]| [x - self.center[0], y - self.center[1]]),
+            self.rotation,
+            self.elevation,
+            self.elevation_type,
+            name,
+        )
+    }
+
+    fn draw_native(
+        &self,
+        grid: &Grid,
+        tiles: &Tiles,
+        name: &str,
+        mut set: impl FnMut(usize, usize),
+    ) -> Result<(), MapError> {
+        let [a, b, c] = pier::rotate_world_vertices(self.center, self.vertices, self.rotation);
+        let [ux, uy] = [a[0] - c[0], a[1] - c[1]];
+        let [vx, vy] = [b[0] - c[0], b[1] - c[1]];
+        let area = ux * vy - uy * vx;
+        if !area.is_finite() || area == 0.0 {
+            return Err(invalid(format!(
+                "triangle layer {name:?}: degenerate rotated footprint"
+            )));
+        }
+        const TOLERANCE: f64 = 1e-6;
+        let [xmin, ymin, xmax, ymax] = bbox_of([a, b, c].into_iter().map(|[x, y]| (x, y)));
+        let dx = (xmax - xmin) * TOLERANCE;
+        let dy = (ymax - ymin) * TOLERANCE;
+        let bounds = [xmin - dx, ymin - dy, xmax + dx, ymax + dy];
+        let [row_start, row_end, col_start, col_end] = pier::pixel_window(grid, bounds);
+        for (ti, tj, tile, rows, cols) in tiles.over(bounds) {
+            for row in row_start.max(ti * TILE)..row_end.min(ti * TILE + rows) {
+                let y = tile.ccy((row - ti * TILE) as i64);
+                for col in col_start.max(tj * TILE)..col_end.min(tj * TILE + cols) {
+                    let x = tile.ccx((col - tj * TILE) as i64);
+                    let [dx, dy] = [x - c[0], y - c[1]];
+                    let wa = (dx * vy - dy * vx) / area;
+                    let wb = (ux * dy - uy * dx) / area;
+                    let wc = (1.0 - wa) - wb;
+                    if [wa, wb, wc]
+                        .into_iter()
+                        .all(|weight| (-TOLERANCE..=1.0 + TOLERANCE).contains(&weight))
+                    {
+                        set(row, col);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn convex_footprint<const N: usize>(
+    center: [f64; 2],
+    offsets: [[f64; 2]; N],
+    rotation: f64,
+    elevation: f64,
+    elevation_type: ElevationType,
+    name: &str,
+) -> Result<ConvexFootprint<N>, MapError> {
+    if matches!(elevation_type, ElevationType::Add) {
+        return Err(MapError::Unsupported(format!(
+            "shape layer {name:?}: Add is not qualified"
+        )));
+    }
+    if !(-360.0..=360.0).contains(&rotation) {
+        return Err(MapError::Unsupported(format!(
+            "shape layer {name:?}: rotation must be within -360 to 360 degrees"
+        )));
+    }
+    let (s, c) = rotation.to_radians().sin_cos();
+    let vertices = offsets.map(|[x, y]| [center[0] + (c * x + s * y), center[1] + (c * y - s * x)]);
+    let bounds = bbox_of(vertices.iter().map(|&[x, y]| (x, y)));
+    let coordinate_scale = vertices
+        .iter()
+        .flatten()
+        .fold(1.0_f64, |s, x| s.max(x.abs()));
+    let offset_scale = offsets
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |s, x| s.max(x.abs()));
+    // Native edge ownership varies at ties. Exclude both coordinate and
+    // local rotation roundoff from the admitted interior/exterior test.
+    let edge_tolerance =
+        32.0 * f64::EPSILON * coordinate_scale + 8.0 * f64::from(f32::EPSILON) * offset_scale;
+    if !(elevation as f32).is_finite() || !vertices.iter().flatten().all(|v| v.is_finite()) {
+        return Err(invalid(format!(
+            "shape layer {name:?}: non-finite geometry or elevation"
+        )));
+    }
+    let d1 = [
+        vertices[1][0] - vertices[0][0],
+        vertices[1][1] - vertices[0][1],
+    ];
+    let d2 = [
+        vertices[2][0] - vertices[0][0],
+        vertices[2][1] - vertices[0][1],
+    ];
+    let turn = d1[0] * d2[1] - d1[1] * d2[0];
+    if !turn.is_finite() || turn == 0.0 {
+        return Err(invalid(format!(
+            "shape layer {name:?}: degenerate footprint"
+        )));
+    }
+    let handedness = turn.signum();
+    let mut inward_normals = [[0.0; 2]; N];
+    for (i, normal) in inward_normals.iter_mut().enumerate() {
+        let [x, y] = vertices[i];
+        let [x_next, y_next] = vertices[(i + 1) % N];
+        let (dx, dy) = (x_next - x, y_next - y);
+        let length = dx.hypot(dy);
+        if !length.is_finite() || length <= edge_tolerance {
+            return Err(invalid(format!("shape layer {name:?}: degenerate edge")));
+        }
+        *normal = [-dy / length * handedness, dx / length * handedness];
+    }
+    Ok(ConvexFootprint {
+        vertices,
+        inward_normals,
+        bounds,
+        edge_tolerance,
+    })
+}
+
+impl<const N: usize> ConvexFootprint<N> {
+    fn draw(
+        &self,
+        tiles: &Tiles,
+        name: &str,
+        mut set: impl FnMut(usize, usize),
+    ) -> Result<(), MapError> {
+        let [xmin, ymin, xmax, ymax] = self.bounds;
+        let tol = self.edge_tolerance;
+        let bounds = [xmin - tol, ymin - tol, xmax + tol, ymax + tol];
+        for (l, m, tile, rows, cols) in tiles.over(bounds) {
+            for row in 0..rows {
+                let y = tile.ccy(row as i64);
+                if y < bounds[1] || y > bounds[3] {
+                    continue;
+                }
+                for col in 0..cols {
+                    let x = tile.ccx(col as i64);
+                    if x < bounds[0] || x > bounds[2] {
+                        continue;
+                    }
+                    let distance = self
+                        .vertices
+                        .iter()
+                        .zip(&self.inward_normals)
+                        .fold(f64::INFINITY, |d, (&[vx, vy], &[nx, ny])| {
+                            d.min((x - vx) * nx + (y - vy) * ny)
+                        });
+                    if distance.abs() <= tol {
+                        return Err(MapError::Unsupported(format!(
+                            "shape layer {name:?}: an output pixel center lies on or numerically close to an edge"
+                        )));
+                    }
+                    if distance > tol {
+                        set(l * TILE + row, m * TILE + col);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Output tiles of the grid, with their RAS Mapper geometry.
@@ -2675,6 +3319,18 @@ pub const HECRAS_VERSIONS: [(&str, RasVersion); 8] = [
     ("7.0.2", RasVersion::V7_0_1),
 ];
 
+/// A generic 6.7 plan label does not identify either measured beta build.
+pub(crate) fn measured_named_beta(label: Option<&str>) -> bool {
+    let Some(label) = label else { return false };
+    let mut parts = label.split_whitespace();
+    parts.next() == Some("6.7")
+        && parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("Beta"))
+        && matches!(parts.next(), Some("4" | "5"))
+        && parts.next().is_none()
+}
+
 impl RasVersion {
     /// The rule's name, as advertised in `hecras_versions`.
     pub fn rule(self) -> &'static str {
@@ -2739,29 +3395,84 @@ pub fn apply_version(
     values: &mut [f32],
     version: RasVersion,
 ) -> Result<Value, MapError> {
-    apply_version_with_boundary(layers, grid, values, version, None)
+    apply_version_with_boundary(
+        layers,
+        grid,
+        values,
+        version,
+        ModificationScope::default(),
+        None,
+        None,
+    )
 }
 
 pub(crate) type BoundarySampler<'a> =
     dyn FnMut(&[[f64; 2]], LengthUnits) -> Result<(Profile, u64), MapError> + 'a;
+
+pub(crate) type GroundLineSampler<'a> = dyn FnMut([[f64; 2]; 2]) -> Result<[f64; 2], MapError> + 'a;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ModificationScope {
+    pub legacy_beta_named_ground: bool,
+    pub native_affine_edges: bool,
+}
 
 pub(crate) fn apply_version_with_boundary(
     layers: &[Layer],
     grid: &Grid,
     values: &mut [f32],
     version: RasVersion,
+    scope: ModificationScope,
     mut sampler: Option<&mut BoundarySampler<'_>>,
+    mut ground_line_sampler: Option<&mut GroundLineSampler<'_>>,
 ) -> Result<Value, MapError> {
-    validate(layers)?;
+    validate_with_short_ground_profiles(layers, ground_line_sampler.is_some())?;
+    for layer in layers {
+        if let Layer::PreparedLevee { release, .. } = layer
+            && (!matches!(release.as_str(), "6.6" | "7.0.1") || release != version.rule())
+        {
+            return Err(invalid(
+                "prepared levee TIN release must match the requested HEC-RAS release",
+            ));
+        }
+    }
     let v6_lines = version.v6_ground_lines();
+    // Only the named ribbon inherits the 6.6 transition. Beta polygons
+    // and unnamed ground lines retain the 6.7 rules.
+    let named_version = if version == RasVersion::V6_7 && scope.legacy_beta_named_ground {
+        RasVersion::V6_6
+    } else {
+        version
+    };
     if v6_lines {
-        for l in layers {
-            if let Layer::GroundLine { features, name, .. } = l
-                && features.iter().any(|f| !f.system_name.trim().is_empty())
+        for layer in layers {
+            let Layer::GroundLine {
+                features,
+                control_points,
+                name,
+                subtype,
+                length_units,
+                ..
+            } = layer
+            else {
+                continue;
+            };
+            if features.iter().any(|f| !f.system_name.trim().is_empty())
+                && !(named_version == RasVersion::V6_6
+                    && grid.cell_size == 4.0
+                    && legacy_named_levee(features, *subtype, *length_units, control_points))
             {
                 return Err(MapError::Unsupported(format!(
                     "ground line layer {name:?}: named ground lines under HEC-RAS {} are not qualified (its system path differs)",
                     version.rule()
+                )));
+            }
+            if version == RasVersion::V6_7
+                && control_points.is_empty()
+                && features.iter().any(|feature| feature.profile.len() == 1)
+            {
+                return Err(MapError::Unsupported(format!(
+                    "ground line layer {name:?}: one stored profile station under HEC-RAS 6.7 is not qualified"
                 )));
             }
         }
@@ -2779,8 +3490,17 @@ pub(crate) fn apply_version_with_boundary(
         let layer = &layers[li];
         let mut changed = 0_u64;
         let mut skipped = 0_u64;
+        let forbid_void = matches!(
+            layer,
+            Layer::EncroachmentPolygon { .. } | Layer::PreparedLevee { .. }
+        );
+        let mut covered_void = false;
         let mut set = |r: usize, c: usize, s: f32, et: ElevationType| {
             let i = r * width + c;
+            if forbid_void && values[i] == NODATA {
+                covered_void = true;
+                return;
+            }
             let v = combine(values[i], s, et);
             if v.to_bits() != values[i].to_bits() {
                 changed += 1;
@@ -2798,12 +3518,35 @@ pub(crate) fn apply_version_with_boundary(
                 let (system_of, systems) = ground_line_systems(features);
                 for (fi, f) in features.iter().enumerate() {
                     let tin = match system_of[fi] {
-                        None => ground_line_tin(f, *subtype, *length_units, control_points),
+                        None if !draws_unnamed_ground_line(f) => continue,
+                        None => {
+                            let sampled_ends = if control_points.is_empty() && f.profile.is_empty()
+                            {
+                                let sample = ground_line_sampler
+                                    .as_mut()
+                                    .expect("sampled profile was validated");
+                                Some(sample([f.points[0], f.points[f.points.len() - 1]])?)
+                            } else {
+                                None
+                            };
+                            ground_line_tin(
+                                f,
+                                *subtype,
+                                *length_units,
+                                control_points,
+                                sampled_ends,
+                            )
+                        }
                         // A system is drawn once, in the place of its
                         // highest feature ID, with that feature's type.
-                        Some(s) if systems[s].iter().max() == Some(&fi) => {
-                            system_tin(features, &systems[s], *subtype, *length_units)
-                        }
+                        Some(s) if systems[s].iter().max() == Some(&fi) => system_tin(
+                            features,
+                            &systems[s],
+                            *subtype,
+                            *length_units,
+                            control_points,
+                            named_version,
+                        )?,
                         Some(_) => continue,
                     };
                     let Some(tin) = tin else {
@@ -2890,7 +3633,7 @@ pub(crate) fn apply_version_with_boundary(
                     for r in w.r0..w.r1 {
                         for c in w.c0..w.c1 {
                             let (x, y) = centre(grid, r, c);
-                            if point_in_rings(&f.rings, x, y) {
+                            if point_in_rings(&f.rings, x, y, true) {
                                 set(r, c, f.elevation as f32, f.elevation_type);
                             }
                         }
@@ -2930,6 +3673,77 @@ pub(crate) fn apply_version_with_boundary(
                     }
                 }
             }
+            Layer::Pier { features, name, .. } => {
+                for f in features {
+                    f.draw(grid, &tiles, name, scope.native_affine_edges, |r, c| {
+                        set(r, c, f.elevation as f32, f.elevation_type);
+                    })?;
+                }
+            }
+            Layer::Rectangle { features, name, .. } => {
+                for f in features {
+                    let paint = |r, c| set(r, c, f.elevation as f32, f.elevation_type);
+                    if scope.native_affine_edges {
+                        Pier::draw_rectangle(f, grid, &tiles, name, paint)?;
+                    } else {
+                        f.footprint(name)?.draw(&tiles, name, paint)?;
+                    }
+                }
+            }
+            Layer::Triangle { features, name, .. } => {
+                for f in features {
+                    let paint = |r, c| set(r, c, f.elevation as f32, f.elevation_type);
+                    if scope.native_affine_edges {
+                        f.draw_native(grid, &tiles, name, paint)?;
+                    } else {
+                        f.footprint(name)?.draw(&tiles, name, paint)?;
+                    }
+                }
+            }
+            Layer::Tree { features, name, .. } => {
+                for feature in features {
+                    feature.draw(
+                        grid,
+                        &tiles,
+                        name,
+                        scope.native_affine_edges,
+                        |r, c, elevation| set(r, c, elevation, feature.elevation_type),
+                    )?;
+                }
+            }
+            Layer::EncroachmentPolygon { features, .. } | Layer::PreparedLevee { features, .. } => {
+                let tin = &features[0];
+                let bounds = bbox_of(tin.points.iter().map(|p| (p[0], p[1])));
+                for (l, m, tile, rows, cols) in tiles.over(bounds) {
+                    buf.fill(f32::NAN);
+                    export_tin::rasterize_triangles(
+                        tin.triangles
+                            .iter()
+                            .map(|indices| indices.map(|i| tin.points[i as usize])),
+                        &tile,
+                        |i, z| buf[i] = z,
+                    );
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let z = buf[r * TILE + c];
+                            if z.is_finite() {
+                                set(l * TILE + r, m * TILE + c, z, ElevationType::SetIfHigher);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if covered_void {
+            let kind = if matches!(layer, Layer::PreparedLevee { .. }) {
+                "prepared levee"
+            } else {
+                "encroachment"
+            };
+            return Err(MapError::Unsupported(format!(
+                "{kind} layer {:?}: a cached triangle covers a terrain void",
+                layer.name()
+            )));
         }
         let mut rec =
             json!({"name": layer.name(), "priority": layer.priority(), "changed_pixels": changed});
@@ -2944,6 +3758,71 @@ pub(crate) fn apply_version_with_boundary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_polygon_contains_pixel_centers_on_its_edges() {
+        let rings = [vec![[0.0, 0.0], [6.0, 0.0], [6.0, 6.0]]];
+        for [x, y] in [[6.0, 3.0], [3.0, 0.0], [3.0, 3.0]] {
+            assert!(point_in_rings(&rings, x, y, true));
+        }
+        assert!(!point_in_rings(&rings, 0.0, 3.0, true));
+    }
+
+    #[test]
+    fn strict_polygon_controls_exclude_both_edges_and_closed_vertices() {
+        let rings = [vec![
+            [0.0, 0.0],
+            [8.0, 0.0],
+            [8.0, 8.0],
+            [0.0, 8.0],
+            [0.0, 0.0],
+        ]];
+        for [x, y] in [[0.0, 4.0], [8.0, 4.0], [4.0, 0.0], [4.0, 8.0], [0.0, 0.0]] {
+            assert!(!point_in_rings(&rings, x, y, false));
+            assert!(point_in_rings(&rings, x, y, true));
+        }
+        assert!(point_in_rings(&rings, 4.0, 4.0, false));
+    }
+
+    #[test]
+    fn prepared_levee_public_apply_requires_the_right_release_before_writing() {
+        let layer = Layer::PreparedLevee {
+            name: "levee".into(),
+            priority: 0,
+            release: "6.6".into(),
+            features: vec![EncroachmentTin {
+                points: vec![[10.0, 10.0, 5.0], [90.0, 10.0, 5.0], [10.0, 90.0, 5.0]],
+                triangles: vec![[0, 1, 2]],
+            }],
+        };
+        let g = grid();
+        let mut values = vec![0.0; g.width * g.height];
+        let err = apply(std::slice::from_ref(&layer), &g, &mut values).unwrap_err();
+        assert!(err.to_string().contains("TIN release must match"));
+        assert!(values.iter().all(|&v| v == 0.0));
+        apply_version(&[layer], &g, &mut values, RasVersion::V6_6).unwrap();
+        assert!(values.contains(&5.0));
+    }
+
+    #[test]
+    fn nondrawing_unnamed_ground_line_skips_the_endpoint_sampler() {
+        let mut feature = levee(vec![[10.0, 50.0], [90.0, 50.0]], Vec::new());
+        feature.max_reach = f64::NAN;
+        let mut sampler = |_| Err(invalid("the sampler should not be called"));
+        let g = grid();
+        let mut values = vec![0.0; g.width * g.height];
+        apply_version_with_boundary(
+            &[gl_layer(GroundLineSubtype::Levee, vec![feature])],
+            &g,
+            &mut values,
+            RasVersion::V7_0_1,
+            ModificationScope::default(),
+            None,
+            Some(&mut sampler),
+        )
+        .unwrap();
+        assert!(values.iter().all(|&v| v == 0.0));
+    }
 
     fn grid() -> Grid {
         Grid {
@@ -3221,7 +4100,8 @@ mod tests {
             vec![[0.0, 0.0], [80.0, 0.0]],
         );
         f.elevation_type = ElevationType::SetIfLower;
-        let tin = ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[]).unwrap();
+        let tin =
+            ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[], None).unwrap();
         // Left toe: 15 / 2 above; right toe: 15 / 4 above; centre and ridges 0.
         let zs: Vec<f64> = tin.points.iter().map(|p| p[2]).collect();
         assert!(zs.contains(&7.5) && zs.contains(&3.75));
@@ -3357,6 +4237,236 @@ mod tests {
     }
 
     #[test]
+    fn native_rectangular_footprints_fill_only_interior_cells() {
+        let grid = grid();
+        let feature = Rectangle {
+            elevation_type: ElevationType::SetIfHigher,
+            elevation: 7.0,
+            center: [50.0, 50.0],
+            width: 6.0,
+            height: 4.0,
+            rotation: 0.0,
+        };
+        for layer in [
+            Layer::Rectangle {
+                name: "rectangle".into(),
+                priority: 0,
+                features: vec![feature.clone()],
+            },
+            Layer::Pier {
+                name: "pier".into(),
+                priority: 0,
+                features: vec![
+                    serde_json::from_value(json!({
+                        "elevation_type":"SetIfHigher", "elevation": 7.0,
+                        "center": [50.0, 50.0], "width": 6.0, "height": 4.0,
+                    }))
+                    .unwrap(),
+                ],
+            },
+        ] {
+            let mut values = vec![1.0; grid.width * grid.height];
+            values[50 * grid.width + 50] = NODATA;
+            values[50 * grid.width + 49] = 10.0;
+            apply(&[layer], &grid, &mut values).unwrap();
+            assert_eq!(values[50 * grid.width + 50], 7.0);
+            assert_eq!(values[50 * grid.width + 49], 10.0);
+            assert_eq!(values.iter().filter(|&&v| v == 7.0).count(), 23);
+        }
+    }
+
+    #[test]
+    fn native_triangle_rotates_clockwise_around_the_stored_pivot() {
+        let grid = grid();
+        let layer = Layer::Triangle {
+            name: "triangle".into(),
+            priority: 0,
+            features: vec![Triangle {
+                elevation_type: ElevationType::SetValue,
+                elevation: 7.0,
+                center: [50.0, 50.0],
+                vertices: [[48.0, 48.0], [52.0, 48.0], [50.0, 53.0]],
+                rotation: 90.0,
+            }],
+        };
+        let mut values = vec![1.0; grid.width * grid.height];
+        apply(&[layer], &grid, &mut values).unwrap();
+        assert_eq!(values[50 * grid.width + 51], 7.0);
+        assert_eq!(values[50 * grid.width + 52], 1.0);
+        assert_eq!(values[49 * grid.width + 48], 7.0);
+    }
+
+    #[test]
+    fn native_rectangle_and_nose_free_pier_use_eight_vertex_edge_ownership() {
+        let grid = Grid {
+            origin_x: 740000.0,
+            origin_y: 3800000.0,
+            cell_size: 4.0,
+            width: 320,
+            height: 112,
+        };
+        let render = |kind| {
+            let layer = serde_json::from_value(json!({
+                "kind": kind, "name": kind, "priority": 0, "features": [{
+                    "elevation_type": "SetValue", "elevation": 7.0,
+                    "center": [740102.0, 3799898.0], "width": 72.0, "height": 40.0,
+                }],
+            }))
+            .unwrap();
+            let mut values = vec![1.0; grid.width * grid.height];
+            apply_version_with_boundary(
+                &[layer],
+                &grid,
+                &mut values,
+                RasVersion::V6_6,
+                ModificationScope {
+                    native_affine_edges: true,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            values
+        };
+        let rectangle = render("rectangle");
+        assert_eq!(rectangle, render("pier"));
+        assert_eq!(rectangle.iter().filter(|&&value| value == 7.0).count(), 180);
+    }
+
+    fn rotated_tree(rotation: f64, elevation_type: ElevationType) -> Layer {
+        Layer::Tree {
+            name: "tree".into(),
+            priority: 0,
+            features: vec![Tree {
+                center: [740142.0, 3799782.0],
+                diameter: 24.0,
+                length: 72.0,
+                root_width: 48.0,
+                root_length: 16.0,
+                rotation,
+                elevation: 840.125,
+                elevation_type,
+            }],
+        }
+    }
+
+    #[test]
+    fn native_tree_small_sine_rotation_owns_edges_in_world_coordinates() {
+        let grid = Grid {
+            origin_x: 740000.0,
+            origin_y: 3800000.0,
+            cell_size: 4.0,
+            width: 320,
+            height: 112,
+        };
+        let mode = ModificationScope {
+            native_affine_edges: true,
+            ..Default::default()
+        };
+        let base: Vec<f32> = [860.0, 870.0, 880.0, NODATA]
+            .into_iter()
+            .cycle()
+            .take(grid.width * grid.height)
+            .collect();
+        for version in [RasVersion::V6_6, RasVersion::V7_0_1] {
+            // Native exports use the same trunk rows at both angles. The root
+            // wad is north at 180° and south at 0.02°, with one owner at the seam.
+            for (rotation, root_rows) in [(180.0, 41..45), (0.02, 63..67)] {
+                for elevation_type in [
+                    ElevationType::SetValue,
+                    ElevationType::SetIfHigher,
+                    ElevationType::SetIfLower,
+                ] {
+                    let mut values = base.clone();
+                    apply_version_with_boundary(
+                        &[rotated_tree(rotation, elevation_type)],
+                        &grid,
+                        &mut values,
+                        version,
+                        mode,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    for (index, (&actual, &terrain)) in values.iter().zip(&base).enumerate() {
+                        let (row, col) = (index / grid.width, index % grid.width);
+                        let feature = if (45..63).contains(&row) && (32..38).contains(&col) {
+                            Some(864.125_f32)
+                        } else if root_rows.contains(&row) && (29..41).contains(&col) {
+                            Some(876.125_f32)
+                        } else {
+                            None
+                        };
+                        let expected = match (feature, elevation_type) {
+                            (Some(z), _) if terrain == NODATA => z,
+                            (Some(z), ElevationType::SetValue) => z,
+                            (Some(z), ElevationType::SetIfHigher) => terrain.max(z),
+                            (Some(z), ElevationType::SetIfLower) => terrain.min(z),
+                            _ => terrain,
+                        };
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "{rotation}° ({row}, {col})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tree_retains_rotated_edge_refusal_outside_native_small_sine_scope() {
+        let grid = Grid {
+            origin_x: 740000.0,
+            origin_y: 3800000.0,
+            cell_size: 4.0,
+            width: 320,
+            height: 112,
+        };
+        for (rotation, native_affine_edges) in [(180.0, false), (90.0, true)] {
+            let mut values = vec![0.0; grid.width * grid.height];
+            let error = apply_version_with_boundary(
+                &[rotated_tree(rotation, ElevationType::SetValue)],
+                &grid,
+                &mut values,
+                RasVersion::V7_0_1,
+                ModificationScope {
+                    native_affine_edges,
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(error, MapError::Unsupported(_)));
+            assert!(error.to_string().contains("close to a rotated edge"));
+        }
+    }
+
+    #[test]
+    fn native_rectangle_refuses_ambiguous_cell_center_edges() {
+        let grid = grid();
+        let layer = Layer::Rectangle {
+            name: "rectangle".into(),
+            priority: 0,
+            features: vec![Rectangle {
+                elevation_type: ElevationType::SetValue,
+                elevation: 7.0,
+                center: [50.5, 50.5],
+                width: 6.0,
+                height: 4.0,
+                rotation: 0.0,
+            }],
+        };
+        let mut values = vec![1.0; grid.width * grid.height];
+        let err = apply(&[layer], &grid, &mut values).unwrap_err();
+        assert!(matches!(err, MapError::Unsupported(_)));
+        assert!(err.to_string().contains("pixel center"));
+    }
+
+    #[test]
     fn positive_rotation_turns_the_ellipse_clockwise() {
         // HEC-RAS 6.6 and 7.0.1 exports turn the RadiusX axis clockwise in
         // map view (y up) for a positive rotation.
@@ -3470,12 +4580,63 @@ mod tests {
         );
         b.max_reach = 60.0;
         let sys = build_system(&[&a, &b]);
-        let r = system_ribbons(&sys, GroundLineSubtype::Levee, LengthUnits::Feet).unwrap();
+        let r = system_ribbons(
+            &sys,
+            GroundLineSubtype::Levee,
+            LengthUnits::Feet,
+            None,
+            RasVersion::V7_0_1,
+        )
+        .unwrap();
         let stations: Vec<f64> = r[2].iter().map(|p| p.m * 95.0).collect();
         assert!(
             stations.iter().any(|s| (s - 55.0).abs() < 1e-3),
             "{stations:?}"
         );
+    }
+
+    #[test]
+    fn legacy_named_levee_retains_nominal_station_on_shortened_crest() {
+        let mut first = named(
+            vec![[0.0, 0.0], [542.0, 0.0]],
+            [843.0, 843.0],
+            "S",
+            32.0,
+            0.25,
+        );
+        let mut second = named(
+            vec![[545.0, 3.0], [965.0, 45.0]],
+            [851.0, 851.0],
+            "S",
+            24.0,
+            0.25,
+        );
+        for member in [&mut first, &mut second] {
+            member.max_reach = 132.0;
+            member.left_slope = 2.5;
+            member.right_slope = 2.5;
+        }
+        let sys = build_system(&[&first, &second]);
+        let total = length(&sys.line);
+        let crest = |version| {
+            system_ribbons(
+                &sys,
+                GroundLineSubtype::Levee,
+                LengthUnits::Feet,
+                None,
+                version,
+            )
+            .unwrap()[1]
+                .clone()
+        };
+        let modern = crest(RasVersion::V7_0_1);
+        let legacy = crest(RasVersion::V6_6);
+        assert!(modern.iter().any(|p| {
+            (p.m * total - 534.0).abs() < 1e-5
+                && legacy
+                    .iter()
+                    .any(|q| dist(*p, *q) < 1e-5 && (q.m * total - 542.0).abs() < 1e-5)
+        }));
     }
 
     #[test]
@@ -3660,8 +4821,41 @@ mod tests {
         );
         f.elevation_type = ElevationType::SetIfLower;
         f.left_slope = -2.0;
-        let tin = ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[]).unwrap();
+        let tin =
+            ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[], None).unwrap();
         assert!(tin.points.iter().any(|p| p[2] == -7.5));
+    }
+
+    #[test]
+    fn one_saved_station_does_not_require_terrain_sampling() {
+        let g = grid();
+        let mut base = vec![0.0_f32; g.width * g.height];
+        base[..g.width].fill(NODATA);
+        let points = vec![[10.0, 50.0], [90.0, 50.0]];
+        let single = gl_layer(
+            GroundLineSubtype::Levee,
+            vec![levee(points.clone(), vec![[40.0, 15.0]])],
+        );
+        let constant = gl_layer(
+            GroundLineSubtype::Levee,
+            vec![levee(points, vec![[0.0, 15.0], [80.0, 15.0]])],
+        );
+        for version in [RasVersion::V6_6, RasVersion::V7_0_1] {
+            let mut expected = base.clone();
+            apply_version(std::slice::from_ref(&constant), &g, &mut expected, version).unwrap();
+            assert!(expected.contains(&15.0));
+            let mut actual = base.clone();
+            apply_version(std::slice::from_ref(&single), &g, &mut actual, version).unwrap();
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+        let mut actual = base.clone();
+        assert!(apply_version(&[single], &g, &mut actual, RasVersion::V6_7).is_err());
+        assert_eq!(actual, base);
     }
 
     #[test]
@@ -3741,6 +4935,56 @@ mod tests {
     }
 
     #[test]
+    fn only_identified_beta_builds_use_the_legacy_named_transition() {
+        for label in ["6.7 Beta 4", "6.7 beta  5"] {
+            assert!(measured_named_beta(Some(label)));
+        }
+        for label in [
+            None,
+            Some("6.7"),
+            Some("6.7 Beta 6"),
+            Some("6.7 Beta 5 preview"),
+        ] {
+            assert!(!measured_named_beta(label));
+        }
+        let mut a = named(vec![[10., 50.], [210., 50.]], [84., 84.], "S", 32., 0.25);
+        let mut b = named(vec![[213., 53.], [413., 73.]], [85., 85.], "S", 24., 0.25);
+        for member in [&mut a, &mut b] {
+            member.max_reach = 132.;
+            member.left_slope = 2.5;
+            member.right_slope = 2.5;
+        }
+        let layers = [gl_layer(GroundLineSubtype::Levee, vec![a, b])];
+        let lattice = Grid {
+            origin_x: 0.,
+            origin_y: 100.,
+            width: 100,
+            height: 25,
+            cell_size: 4.,
+        };
+        let mut legacy = vec![0.; 2500];
+        let mut beta = legacy.clone();
+        assert!(apply_version(&layers, &lattice, &mut beta, RasVersion::V6_7).is_err());
+        apply_version(&layers, &lattice, &mut legacy, RasVersion::V6_6).unwrap();
+        let scope = ModificationScope {
+            legacy_beta_named_ground: true,
+            ..Default::default()
+        };
+        apply_version_with_boundary(
+            &layers,
+            &lattice,
+            &mut beta,
+            RasVersion::V6_7,
+            scope,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(legacy.iter().any(|&z| z > 0.));
+        assert_eq!(legacy, beta);
+    }
+
+    #[test]
     fn hecras_6_7_uses_the_stored_boundary_profile() {
         let ring = vec![
             [20.0, 20.0],
@@ -3791,6 +5035,12 @@ mod tests {
             vec![f],
             vec![cp(0.0, 0.0, 1.0)],
         )];
-        assert!(matches!(validate(&layers), Err(MapError::Unsupported(_))));
+        assert!(validate(&layers).is_ok());
+        let grid = grid();
+        let mut values = vec![10.0; grid.width * grid.height];
+        let err = apply(&layers, &grid, &mut values).unwrap_err();
+        assert!(
+            matches!(err, MapError::Unsupported(ref message) if message.contains("system endpoint"))
+        );
     }
 }
