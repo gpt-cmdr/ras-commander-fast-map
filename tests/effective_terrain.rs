@@ -583,6 +583,10 @@ fn prepared_levee_requires_a_matching_factor_one_export() {
     let out = effective_terrain::compute(&request(sources.clone(), extra.clone()), &dir).unwrap();
     assert_eq!(out.values[5 * 20 + 6], 70.0);
     assert_eq!(out.values[0], 50.0);
+    let mut padded = extra.clone();
+    padded["hecras_version"] = json!(" 6.6 ");
+    let padded = effective_terrain::compute(&request(sources.clone(), padded), &dir).unwrap();
+    assert_eq!(padded.values, out.values);
 
     for (field, value) in [
         ("hecras_version", json!("7.0.1")),
@@ -599,6 +603,31 @@ fn prepared_levee_requires_a_matching_factor_one_export() {
                 .contains("prepared levee")
         );
     }
+}
+
+#[test]
+fn ordinary_disjoint_extent_returns_the_snapped_nodata_grid() {
+    let dir = scratch();
+    let g = grid(1000.0, 2000.0, 4.0, 4, 4);
+    write_source(&dir, "a.tif", g, vec![50.0; 16]);
+    write_mask(&dir, "a.u1", 4, 4, |_, _| true);
+    let sources = json!([{"path": "a.tif", "mask": mask("a.u1", 4, 4)}]);
+    let extra =
+        json!({"schema": effective_terrain::SCHEMA, "extent": [1032.0,1984.0,1048.0,2000.0]});
+    let output =
+        effective_terrain::compute(&request(sources.clone(), extra.clone()), &dir).unwrap();
+    assert_eq!(output.grid, grid(1032.0, 2000.0, 4.0, 4, 4));
+    assert!(output.values.iter().all(|&z| z == NODATA));
+
+    let mut coarse = extra;
+    coarse["downsample_factor"] = json!(2);
+    assert!(
+        effective_terrain::compute(&request(sources, coarse), &dir)
+            .err()
+            .expect("disjoint native coarse export must refuse")
+            .to_string()
+            .contains("does not intersect")
+    );
 }
 
 /// Every accepted HEC-RAS release label gives the same pixels as its rule,

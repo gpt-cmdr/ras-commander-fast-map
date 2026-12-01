@@ -208,6 +208,10 @@ pub(crate) trait BlockSource: Sync {
     fn tile_has_edges(&self, tile: usize) -> bool;
     /// Mask bytes of block rows `[row0, row0 + rows)` of block tile `tile`.
     fn mask_rows(&self, tile: usize, row0: usize, rows: usize) -> Result<Vec<u8>, MapError>;
+    /// Extra live scratch used to read a cell-value window.
+    fn values_scratch_bytes(&self, _row0: usize, _rows: usize, _col0: usize, _cols: usize) -> u64 {
+        0
+    }
     /// Raw binary32 cell values of `rows` x `cols` cells from (`row0`,
     /// `col0`), NaN outside the raster.
     fn values(
@@ -438,9 +442,9 @@ fn collect_source(
                 continue;
             }
             let (wr, wc) = (er1 - er0 + 2, ec1 - ec0 + 2);
-            let value_bytes = (wr * wc * 4) as u64;
-            plan.add(nseg * BYTES_PER_SEGMENT + value_bytes)?;
             let (g_r0, g_c0) = (tr * TILE + er0, tc * TILE + ec0);
+            let value_bytes = (wr * wc * 4) as u64 + src.values_scratch_bytes(g_r0, wr, g_c0, wc);
+            plan.add(nseg * BYTES_PER_SEGMENT + value_bytes)?;
             let vals = src.values(g_r0, wr, g_c0, wc)?;
             let v = |r: usize, c: usize| vals[(r - er0) * wc + (c - ec0)] as f64;
             let lt = rb.tile(*tr, *tc);

@@ -339,7 +339,7 @@ pub fn method_record() -> Value {
             "synthetic HEC-RAS 7.0.1 terrains T1-T5 (1-3 sources, one export each)": "valid mask identical on all five; values: T1 identical, T2 and T4 2 px, T3 and T5 4 px (max 1.53 ft), all in export-TIN gap fills",
             "BaldEagleCrkMulti2D Terrain50 (2 sources, 20 ft + 36.5 ft)": "not re-run since the render-block rule"
         },
-        "known_differences": "inside export-TIN gap fills: the order of segments with equal hash comes from RAS Mapper's parallel collection and its hash seed varies by process, which decides cocircular Delaunay ties; this engine uses fixed type identities and 8 range partitions; registered overview exports on 6.6 and 7.0.1 use the measured Commander export context. On terrain A another seed order (type id 23) leaves 82 value differences in an independent prototype, consistent with the remaining differences being ordering ties. RAS Mapper's own repeated exports also disagree on some of these pixels",
+        "known_differences": "inside export-TIN gap fills: the order of equally hashed segments comes from RAS Mapper's parallel collection and its hash seed varies by process. This can decide cocircular Delaunay ties. The modeled parallel path uses fixed type identities and 8 range partitions, including the measured registered-overview context for 6.6 and 7.0.1. The serial path uses the supplied measured type identity and one collection worker. On terrain A another seed order (type id 23) leaves 82 value differences in an independent prototype. RAS Mapper's own parallel exports disagree on some of these pixels",
         "refused": "modification forms listed in modifications.refused, non-float32/rotated/non-square sources, sources in different CRSs",
         "bases": [BASIS_EXPORT, BASIS_STORED_MAP],
         "default_basis": BASIS_EXPORT,
@@ -475,7 +475,12 @@ impl Request {
         for layer in &self.modification_layers {
             if let crate::terrain_mods::Layer::PreparedLevee { release, .. } = layer {
                 if !matches!(release.as_str(), "6.6" | "7.0.1")
-                    || self.hecras_version.as_deref().unwrap_or("7.0.1") != release
+                    || self
+                        .hecras_version
+                        .as_deref()
+                        .map(str::trim)
+                        .unwrap_or("7.0.1")
+                        != release
                 {
                     return Err(invalid(
                         "prepared levee TIN release must match the requested HEC-RAS release",
@@ -765,6 +770,16 @@ impl BlockSource for SourceData {
         Ok(buf)
     }
 
+    fn values_scratch_bytes(&self, row0: usize, rows: usize, col0: usize, cols: usize) -> u64 {
+        if self.perimeter_path.is_some()
+            && ((row0 % TILE) + rows > TILE || (col0 % TILE) + cols > TILE)
+        {
+            TILE_PERIMETER_BYTES as u64
+        } else {
+            0
+        }
+    }
+
     fn values(
         &self,
         row0: usize,
@@ -797,18 +812,27 @@ impl BlockSource for SourceData {
         let right = edge_col < col0 + cols;
         let bottom = edge_row < row0 + rows;
         if (right || bottom)
-            && let Some(perimeter) = self.perimeter_band(tile_row, tile_row + 1)?
+            && let Some(path) = &self.perimeter_path
         {
+            let tile = tile_row * self.tiles_x + col0 / TILE;
+            let mut file = File::open(path)?;
+            file.seek(SeekFrom::Start(checked_bytes(
+                tile,
+                TILE_PERIMETER_BYTES,
+                1,
+            )?))?;
+            let mut perimeter = [0_u8; TILE_PERIMETER_BYTES];
+            file.read_exact(&mut perimeter)?;
             if right {
                 for row in row0..(row0 + rows).min(edge_row) {
                     out[(row - row0) * cols + edge_col - col0] =
-                        perimeter.raw_value(row0, col0, row % TILE);
+                        perimeter_sample(&perimeter, row % TILE);
                 }
             }
             if bottom {
                 for col in col0..(col0 + cols).min(edge_col + 1) {
                     out[(edge_row - row0) * cols + col - col0] =
-                        perimeter.raw_value(row0, col0, TILE + col - (edge_col - TILE));
+                        perimeter_sample(&perimeter, TILE + col - (edge_col - TILE));
                 }
             }
         }
@@ -986,16 +1010,17 @@ struct PerimeterBand {
     bytes: Vec<u8>,
 }
 
+#[inline]
+fn perimeter_sample(bytes: &[u8], index: usize) -> f32 {
+    let start = index * size_of::<f32>();
+    f32::from_le_bytes(bytes[start..start + size_of::<f32>()].try_into().unwrap())
+}
+
 impl PerimeterBand {
     #[inline]
     fn raw_value(&self, row: usize, col: usize, index: usize) -> f32 {
         let tile = (row / TILE - self.tile_row0) * self.tiles_x + col / TILE;
-        let start = tile * TILE_PERIMETER_BYTES + index * size_of::<f32>();
-        f32::from_le_bytes(
-            self.bytes[start..start + size_of::<f32>()]
-                .try_into()
-                .unwrap(),
-        )
+        perimeter_sample(&self.bytes[tile * TILE_PERIMETER_BYTES..], index)
     }
 
     #[inline]
@@ -1507,7 +1532,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
                 },
             );
             let extent = req.extent.unwrap_or(terrain_extent);
-            if req.extent.is_some() {
+            if req.downsample_factor.is_some() && req.extent.is_some() {
                 let [xmin, ymin, xmax, ymax] = terrain_extent;
                 if extent[2] <= xmin || extent[3] <= ymin || extent[0] >= xmax || extent[1] >= ymax
                 {

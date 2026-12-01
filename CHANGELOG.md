@@ -18,6 +18,9 @@
   of the union grid. Per-source wet/dry composition for overlapping stored
   Depth and WSE remains a separate qualification item.
 - The JSON effective-terrain request continues to accept the existing schemas.
+  Schema-1 terrain values can change for the 6.6 single-source, factor-1
+  full export (native tile-edge gap recovery) and the 7.0.1 rule family's
+  aligned multi-source stored-map terrain (outer-edge mask composition).
   Rust struct-literal callers must supply the new optional `Request` and
   `BaseOverview` fields. Rust exhaustive `Layer` matches must account for the
   additional modification variants.

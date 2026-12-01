@@ -1282,6 +1282,13 @@ fn ribbon_tin(ribbons: &[Vec<Pm>], tol: f64) -> CleanTin {
 
 /// The ribbon TIN of one ground-line feature; `None` when RAS Mapper builds
 /// none (Top Width or Max Reach not positive).
+fn draws_unnamed_ground_line(feature: &GroundLine) -> bool {
+    let reach = feature.max_reach as f32;
+    let top = feature.top_width as f32;
+    // RAS Mapper skips nonpositive widths and reaches. A NaN reach draws nothing.
+    reach > 0.0 && (top > 0.0 || top.is_nan())
+}
+
 pub(crate) fn ground_line_tin(
     f: &GroundLine,
     subtype: GroundLineSubtype,
@@ -1291,8 +1298,7 @@ pub(crate) fn ground_line_tin(
 ) -> Option<CleanTin> {
     let reach = f.max_reach as f32;
     let top = f.top_width as f32;
-    // RAS Mapper's `<= 0` skips; a NaN Max Reach draws nothing (measured).
-    if reach.is_nan() || reach <= 0.0 || top <= 0.0 {
+    if !draws_unnamed_ground_line(f) {
         return None;
     }
     let line: Vec<Pm> = f.points.iter().map(|p| Pm::xy(p[0], p[1])).collect();
@@ -2847,14 +2853,13 @@ fn point_in_rings(rings: &[Vec<[f64; 2]>], x: f64, y: f64, include_boundary: boo
         for i in 0..n {
             let (xi, yi) = (ring[i][0], ring[i][1]);
             let (xj, yj) = (ring[j][0], ring[j][1]);
-            if include_boundary
-                && x >= xi.min(xj)
+            if x >= xi.min(xj)
                 && x <= xi.max(xj)
                 && y >= yi.min(yj)
                 && y <= yi.max(yj)
                 && (x - xi) * (yj - yi) == (y - yi) * (xj - xi)
             {
-                return true;
+                return include_boundary;
             }
             if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
                 inside = !inside;
@@ -3422,6 +3427,15 @@ pub(crate) fn apply_version_with_boundary(
     mut ground_line_sampler: Option<&mut GroundLineSampler<'_>>,
 ) -> Result<Value, MapError> {
     validate_with_short_ground_profiles(layers, ground_line_sampler.is_some())?;
+    for layer in layers {
+        if let Layer::PreparedLevee { release, .. } = layer
+            && (!matches!(release.as_str(), "6.6" | "7.0.1") || release != version.rule())
+        {
+            return Err(invalid(
+                "prepared levee TIN release must match the requested HEC-RAS release",
+            ));
+        }
+    }
     let v6_lines = version.v6_ground_lines();
     // Only the named ribbon inherits the 6.6 transition. Beta polygons
     // and unnamed ground lines retain the 6.7 rules.
@@ -3504,6 +3518,7 @@ pub(crate) fn apply_version_with_boundary(
                 let (system_of, systems) = ground_line_systems(features);
                 for (fi, f) in features.iter().enumerate() {
                     let tin = match system_of[fi] {
+                        None if !draws_unnamed_ground_line(f) => continue,
                         None => {
                             let sampled_ends = if control_points.is_empty() && f.profile.is_empty()
                             {
@@ -3751,6 +3766,62 @@ mod tests {
             assert!(point_in_rings(&rings, x, y, true));
         }
         assert!(!point_in_rings(&rings, 0.0, 3.0, true));
+    }
+
+    #[test]
+    fn strict_polygon_controls_exclude_both_edges_and_closed_vertices() {
+        let rings = [vec![
+            [0.0, 0.0],
+            [8.0, 0.0],
+            [8.0, 8.0],
+            [0.0, 8.0],
+            [0.0, 0.0],
+        ]];
+        for [x, y] in [[0.0, 4.0], [8.0, 4.0], [4.0, 0.0], [4.0, 8.0], [0.0, 0.0]] {
+            assert!(!point_in_rings(&rings, x, y, false));
+            assert!(point_in_rings(&rings, x, y, true));
+        }
+        assert!(point_in_rings(&rings, 4.0, 4.0, false));
+    }
+
+    #[test]
+    fn prepared_levee_public_apply_requires_the_right_release_before_writing() {
+        let layer = Layer::PreparedLevee {
+            name: "levee".into(),
+            priority: 0,
+            release: "6.6".into(),
+            features: vec![EncroachmentTin {
+                points: vec![[10.0, 10.0, 5.0], [90.0, 10.0, 5.0], [10.0, 90.0, 5.0]],
+                triangles: vec![[0, 1, 2]],
+            }],
+        };
+        let g = grid();
+        let mut values = vec![0.0; g.width * g.height];
+        let err = apply(std::slice::from_ref(&layer), &g, &mut values).unwrap_err();
+        assert!(err.to_string().contains("TIN release must match"));
+        assert!(values.iter().all(|&v| v == 0.0));
+        apply_version(&[layer], &g, &mut values, RasVersion::V6_6).unwrap();
+        assert!(values.contains(&5.0));
+    }
+
+    #[test]
+    fn nondrawing_unnamed_ground_line_skips_the_endpoint_sampler() {
+        let mut feature = levee(vec![[10.0, 50.0], [90.0, 50.0]], Vec::new());
+        feature.max_reach = f64::NAN;
+        let mut sampler = |_| Err(invalid("the sampler should not be called"));
+        let g = grid();
+        let mut values = vec![0.0; g.width * g.height];
+        apply_version_with_boundary(
+            &[gl_layer(GroundLineSubtype::Levee, vec![feature])],
+            &g,
+            &mut values,
+            RasVersion::V7_0_1,
+            ModificationScope::default(),
+            None,
+            Some(&mut sampler),
+        )
+        .unwrap();
+        assert!(values.iter().all(|&v| v == 0.0));
     }
 
     fn grid() -> Grid {
