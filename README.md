@@ -262,7 +262,7 @@ before selecting a delivery path.
 Mapping supports storage-area level pools (`storage_area_surfaces`
 `storage-area-level-pool/1` on the `sloping`, `horizontal` and
 `whole_simulation` methods), `ras2fim-batch effective-terrain` for unmodified
-multi-source terrains (`effective_terrain` `rasmapper-effective-terrain/1`),
+multi-source terrains (`effective_terrain` `rasmapper-effective-terrain/2`),
 the qualified duration rule (`duration_rule`
 `rasmapper-backward-window-recession/1`), velocity clipping by the rendered or
 horizontal depth (`velocity_depth`), and D x V, D x V^2 and Froude with their
@@ -820,9 +820,14 @@ rule `rasmapper-stored-map-terrain/1`) get that terrain for a single-source
 terrain: the source's cells on its GeoTIFF grid (source nodata or NaN is
 nodata; no render blocks, no export TIN), then the modifications rasterized
 and combined as for the export, on the export lattice, and no rounding.
-Without modifications this is the source TIFF bit for bit. The report names
-`basis`, `basis_rule_id` and the `modification_lattice`. Multi-source
-terrains and requests with `grid` or `extent` are refused on this basis.
+Without modifications a single-source result preserves every valid source
+cell bit for bit. Aligned sources with equal cell size and whole-cell offsets
+are also supported. Their valid cells are composed in source priority order
+under `rasmapper-stored-map-composition/2` for the 7.0.1 rule family. The
+8-connected interior test clamps at the union grid's outer edges. The earlier
+families use composition rule `/1`. The report names `basis`, `basis_rule_id`
+and the `modification_lattice`. Requests with `grid`, `extent` or sources on
+different lattices are refused on this basis.
 
 Qualification (Helena: one source, 4877 x 4877; Middle Cahaba p01 Max,
 sloping; two channel ground lines, SetIfLower):

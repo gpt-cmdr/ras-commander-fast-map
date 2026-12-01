@@ -114,6 +114,73 @@ fn grid(x: f64, y: f64, cell: f64, w: usize, h: usize) -> Grid {
 }
 
 #[test]
+fn capped_pier_renders_on_qualified_grids_and_refuses_other_cell_sizes() {
+    let dir = scratch();
+    let (x, y) = (740_000.0, 3_800_000.0);
+    let epsg = 2275;
+    write_mask(&dir, "pier.u1", 8, 8, |_, _| true);
+    for cell in [2.0, 4.0, 8.0, 3.0] {
+        let g = grid(x, y, cell, 8, 8);
+        let path = format!("pier-{cell}.tif");
+        effective_terrain::write_geotiff(
+            &dir.join(&path),
+            Effective {
+                grid: g,
+                values: vec![100.0; 64],
+                report: Value::Null,
+            },
+            epsg,
+        )
+        .unwrap();
+        let req = request(
+            json!([{"path":path, "mask":mask("pier.u1", 8, 8)}]),
+            json!({
+                "schema": effective_terrain::SCHEMA,
+                "epsg": epsg,
+                "hecras_version": "6.6",
+                "modifications": 1,
+                "modification_layers": [{
+                    "kind":"pier", "name":"pier", "priority":0,
+                    "features":[{
+                        "center":[x + 4.0 * cell, y - 4.0 * cell],
+                        "width":2.0 * cell, "height":2.0 * cell,
+                        "top":{"kind":"ellipse", "length":2.0 * cell},
+                        "bottom":{"kind":"triangle", "length":cell},
+                        "elevation_type":"SetValue", "elevation":110.0
+                    }]
+                }]
+            }),
+        );
+        let result = effective_terrain::compute(&req, &dir);
+        if cell == 3.0 {
+            let error = match result {
+                Ok(_) => panic!("unqualified pier grid accepted"),
+                Err(error) => error,
+            };
+            assert!(error.to_string().contains("2-, 4-, or 8-ft"));
+            continue;
+        }
+        let out = result.unwrap();
+        for row in 0..8 {
+            for col in 0..8 {
+                let expected = if row == 7 || col == 7 {
+                    NODATA
+                } else if (1..=5).contains(&row) && (3..=4).contains(&col) {
+                    110.0
+                } else {
+                    100.0
+                };
+                assert_eq!(
+                    out.values[row * 8 + col],
+                    expected,
+                    "cell {cell}, ({row}, {col})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn terrain_sampled_polygon_is_explicit_and_uses_the_source_elevation() {
     let dir = scratch();
     let g = grid(0.0, 8.0, 1.0, 8, 8);
@@ -497,6 +564,43 @@ fn modifications_follow_priority_and_round() {
     assert_eq!(out.report["method_id"], METHOD_ID);
 }
 
+#[test]
+fn prepared_levee_requires_a_matching_factor_one_export() {
+    let dir = scratch();
+    let g = grid(1000.0, 2000.0, 10.0, 20, 12);
+    write_source(&dir, "a.tif", g, vec![50.0; 20 * 12]);
+    write_mask(&dir, "a.u1", 20, 12, |_, _| true);
+    let sources = json!([{"path": "a.tif", "mask": mask("a.u1", 20, 12)}]);
+    let extra = json!({
+        "schema": "ras-commander-effective-terrain-request/2",
+        "modifications": 1, "hecras_version": "6.6",
+        "modification_layers": [{"kind": "prepared_levee", "name": "levee", "priority": 0,
+            "release": "6.6", "features": [{
+                "points": [[1040.0, 1920.0, 70.0], [1120.0, 1920.0, 70.0], [1040.0, 1980.0, 70.0]],
+                "triangles": [[0, 1, 2]]
+            }]}]
+    });
+    let out = effective_terrain::compute(&request(sources.clone(), extra.clone()), &dir).unwrap();
+    assert_eq!(out.values[5 * 20 + 6], 70.0);
+    assert_eq!(out.values[0], 50.0);
+
+    for (field, value) in [
+        ("hecras_version", json!("7.0.1")),
+        ("basis", json!("stored_map")),
+        ("downsample_factor", json!(2)),
+    ] {
+        let mut unsupported = extra.clone();
+        unsupported[field] = value;
+        assert!(
+            request(sources.clone(), unsupported)
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("prepared levee")
+        );
+    }
+}
+
 /// Every accepted HEC-RAS release label gives the same pixels as its rule,
 /// the report names both, and the method record advertises the table.
 #[test]
@@ -535,6 +639,9 @@ fn hecras_release_labels_follow_their_rule() {
     );
     let record = effective_terrain::method_record();
     let table = record["hecras_versions"].as_object().unwrap();
+    let legacy_edge_rule = &record["export_tin_legacy_edges"]["rule_id"];
+    assert_eq!(legacy_edge_rule, "rasmapper-export-tin-legacy-edge/1");
+    assert!(default.report["export_tin"]["legacy_edge_rule"].is_null());
     for (label, rule) in [
         ("6.6", "6.6"),
         ("6.7", "6.7"),
@@ -549,6 +656,17 @@ fn hecras_release_labels_follow_their_rule() {
         let out = build(Some(label));
         assert_eq!(out.report["modifications"]["hecras_rule"], rule);
         assert_eq!(out.report["modifications"]["hecras_version"], label);
+        if label == "6.6" {
+            assert_eq!(
+                &out.report["export_tin"]["legacy_edge_rule"],
+                legacy_edge_rule
+            );
+            assert_eq!(out.report["export_tin"]["legacy_edge_pixels"], 0);
+            assert_eq!(out.report["export_tin"]["legacy_edge_failed_tiles"], 0);
+            assert_eq!(out.report["export_tin"]["legacy_edge_failures"], json!([]));
+        } else {
+            assert!(out.report["export_tin"]["legacy_edge_rule"].is_null());
+        }
         assert!(
             out.values
                 .iter()
@@ -644,6 +762,44 @@ fn modification_count_must_match_and_v1_refuses_layers() {
             .kind(),
         "unsupported"
     );
+}
+
+#[test]
+fn level_zero_serial_export_order_uses_the_measured_id_and_disables_centering() {
+    let dir = scratch();
+    let g = grid(1000.0, 2000.0, 10.0, 20, 12);
+    write_source(&dir, "a.tif", g, vec![50.0; 20 * 12]);
+    write_mask(&dir, "a.u1", 20, 12, |_, _| true);
+    let sources = json!([{"path": "a.tif", "mask": mask("a.u1", 20, 12)}]);
+    for (version, type_id, coordinates) in [("6.6", 93, "AXYZM"), ("7.0.1", 95, "AX")] {
+        let mut req = request(
+            sources.clone(),
+            json!({"schema": effective_terrain::SCHEMA, "hecras_version": version,
+                   "serial_export_tin_hash_type_id": type_id}),
+        );
+        let output = effective_terrain::compute(&req, &dir).unwrap();
+        let tin = &output.report["export_tin"];
+        assert_eq!(
+            tin["serial_order_rule"],
+            "rasmapper-native-serial-segment-order/1"
+        );
+        assert_eq!(tin["hash_type_id"], type_id);
+        assert_eq!(tin["collect_workers"], 1);
+        assert_eq!(tin["segment_hash_coordinates"], coordinates);
+        assert_eq!(tin["edge_scan"], "visited_block_tiles");
+        assert!(tin["tie_rule"].is_null());
+        req.center_export_tin_ties = Some(true);
+        assert!(req.validate().is_err());
+        req.center_export_tin_ties = None;
+        req.basis = Some("stored_map".into());
+        assert!(req.validate().is_err());
+        req.basis = None;
+        req.schema = effective_terrain::SCHEMA_V1.into();
+        assert!(req.validate().is_err());
+        req.schema = effective_terrain::SCHEMA.into();
+        req.hecras_version = None;
+        assert!(req.validate().is_err());
+    }
 }
 
 /// Stored-map basis: the source's own cells, its last row and column
@@ -817,13 +973,14 @@ fn method_record_advertises_the_bases() {
     assert_eq!(r["stored_map"]["rule_id"], "rasmapper-stored-map-terrain/1");
     assert_eq!(
         r["stored_map"]["multi_source"]["composition_rule_id"],
-        "rasmapper-stored-map-composition/1"
+        "rasmapper-stored-map-composition/2"
     );
 }
 
 /// The composition rule, written independently: priority order, a lower
 /// source hidden under a higher source's 8-connected interior, and on a
-/// higher source's edge ring unless interior itself.
+/// higher source's edge ring unless interior itself. Clamp neighborhood
+/// coordinates at the union grid's exterior bounds.
 fn compose_reference(
     sources: &[(usize, usize, usize, usize, &[f32])],
     w: usize,
@@ -839,7 +996,10 @@ fn compose_reference(
             && v[lr as usize * sw + lc as usize] != NODATA
     };
     let interior = |s: &(usize, usize, usize, usize, &[f32]), r: isize, c: isize| {
-        (-1..=1).all(|dr| (-1..=1).all(|dc| valid_at(s, r + dr, c + dc)))
+        (-1..=1).all(|dr| {
+            let row = (r + dr).clamp(0, h as isize - 1);
+            (-1..=1).all(|dc| valid_at(s, row, (c + dc).clamp(0, w as isize - 1)))
+        })
     };
     let mut out = vec![NODATA; w * h];
     for (k, s) in sources.iter().enumerate() {
@@ -908,15 +1068,15 @@ fn stored_map_basis_composes_aligned_sources() {
     }
     assert_eq!(
         out.report["composition"]["rule_id"],
-        "rasmapper-stored-map-composition/1"
+        "rasmapper-stored-map-composition/2"
     );
-    // C shows through on the seam (A's last and B's first column) away from
-    // the raster's top and bottom rows, and on the hole's ring; never in A's
-    // or B's interior.
+    // The seam (A's last and B's first column) continues to the union's
+    // exterior. C also shows through on the hole's ring.
     let at = |r: usize, c: usize| out.values[r * 30 + c];
     assert_eq!(at(50, 14), vc[50 * 20 + 9]);
     assert_eq!(at(50, 15), vc[50 * 20 + 10]);
-    assert_eq!(at(0, 14), va[14]);
+    assert_eq!(at(0, 14), vc[9]);
+    assert_eq!(at(h - 1, 15), vc[(h - 1) * 20 + 10]);
     assert_eq!(at(105, 9), vc[105 * 20 + 4]);
     assert_eq!(at(99, 8), vc[99 * 20 + 3]);
     assert_eq!(at(98, 8), va[98 * 15 + 8]);
@@ -924,6 +1084,19 @@ fn stored_map_basis_composes_aligned_sources() {
     let sources = out.report["sources"].as_array().unwrap();
     assert_eq!(sources[0]["hidden_by_higher_priority"], 0);
     assert!(sources[2]["hidden_by_higher_priority"].as_u64().unwrap() > 0);
+    let legacy = effective_terrain::compute(
+        &request(
+            srcs.clone(),
+            json!({"basis": "stored_map", "hecras_version": "6.6"}),
+        ),
+        &dir,
+    )
+    .unwrap();
+    assert_eq!(legacy.values[14], va[14]);
+    assert_eq!(
+        legacy.report["composition"]["rule_id"],
+        "rasmapper-stored-map-composition/1"
+    );
     // Modifications on the composed lattice, unrounded.
     let ring = json!([[
         [1100.0, 4500.0],
