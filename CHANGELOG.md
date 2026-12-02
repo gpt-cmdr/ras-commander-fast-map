@@ -1,7 +1,11 @@
 # Changelog
 
-## 0.23.0 - Unreleased
+## 0.23.0 - 2026-12-01
 
+- Run release publication (GitHub Release, PyPI and crates.io) on CLB's
+  self-hosted Linux runner, so no release job uses GitHub-hosted compute.
+  SHA256SUMS now also lists the attached BUILD-*.json metadata. 0.22.0 was
+  not published; its changes first reach the registries in 0.23.0.
 - Define terrain export parity on the qualified single-worker HEC-RAS
   reference. The opt-in schema-2 serial export rule accepts the segment hash
   type ID measured in that native export context. It preserves the complete

@@ -30,6 +30,7 @@ jobs:
       - run: python scripts/verify_sources.py
       - run: python scripts/dependency_notices.py --check
       - run: python -m unittest discover -s scripts -p test_sanitize_wheel_sbom.py
+      - run: python -m unittest discover -s scripts -p test_github_release.py
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
       - run: cargo test --locked --all-targets

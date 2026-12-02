@@ -11,10 +11,10 @@ on:
 permissions:
   contents: read
 jobs:
-  # Tag pushes and dispatches only (no pull_request), so no fork guard is needed. Build jobs
-  # (version, ci.yml's rust and wheels, sdist) run on CLB's self-hosted runners; publication
-  # (github-release, pypi, crates) is still GitHub-hosted: the CLB Linux runner has no gh CLI
-  # and the PyPI publish action runs in Docker. Moving it is a separate maintainer decision.
+  # Tag pushes and dispatches only (no pull_request), so no fork guard is needed. Every job,
+  # including ci.yml's rust and wheels, runs on CLB's self-hosted runners; there is no
+  # GitHub-hosted job. The CLB Linux runner has no gh CLI or Docker, so publication uses
+  # scripts/github_release.py for the GitHub Release and twine for PyPI.
   version:
     runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     steps:
@@ -61,48 +61,56 @@ jobs:
   github-release:
     if: ${{ !inputs.publish_existing }}
     needs: [qualified, sdist]
-    runs-on: ubuntu-latest
+    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
           merge-multiple: true
           path: dist
       - name: Checksums
-        run: cd dist && sha256sum *.whl *.tar.gz *.crate > SHA256SUMS
+        run: cd dist && sha256sum *.whl *.tar.gz *.crate BUILD-*.json > SHA256SUMS
       - name: Attach release artifacts
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
-        run: gh release create "$RELEASE_TAG" dist/* --verify-tag --title "$RELEASE_TAG" --notes 'Standalone native Rust mapping engine. See CHANGELOG.md and the qualification documentation.'
+        run: python scripts/github_release.py create --tag "$RELEASE_TAG" --dir dist --notes 'Standalone native Rust mapping engine. See CHANGELOG.md and the qualification documentation.'
   pypi:
     if: ${{ always() && vars.PUBLISH_PYPI == 'true' && needs.version.result == 'success' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_existing)) }}
     needs: [version, github-release]
-    runs-on: ubuntu-latest
+    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     environment: pypi
     permissions:
-      id-token: write
       contents: read
     steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
       - name: Verify tagged release assets
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
+        run: python scripts/github_release.py download --tag "$RELEASE_TAG" --dir "$RUNNER_TEMP/artifacts"
+      - run: mkdir "$RUNNER_TEMP/pypi-dist" && cp "$RUNNER_TEMP"/artifacts/*.whl "$RUNNER_TEMP"/artifacts/*.tar.gz "$RUNNER_TEMP/pypi-dist/"
+      - name: Upload to PyPI
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
-          gh release download "$RELEASE_TAG" --dir artifacts
-          (cd artifacts && sha256sum --check SHA256SUMS)
-      - run: mkdir dist && cp artifacts/*.whl artifacts/*.tar.gz dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          python -m pip install --disable-pip-version-check twine==7.0.0
+          python -m twine check --strict "$RUNNER_TEMP"/pypi-dist/*
+          python -m twine upload --non-interactive "$RUNNER_TEMP"/pypi-dist/*
   crates:
     if: ${{ always() && vars.PUBLISH_CRATES == 'true' && needs.version.result == 'success' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_existing)) }}
     needs: [version, github-release]
-    runs-on: ubuntu-latest
+    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     environment: crates-io
     steps:
       - uses: actions/checkout@v5

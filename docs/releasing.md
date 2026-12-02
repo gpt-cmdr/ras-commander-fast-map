@@ -12,7 +12,10 @@ builds report the source revision through `ras2fim-batch method`.
    against Commander real-model masks/bits, timesteps, AOIs and concurrency.
 5. Tag that clean qualified main commit vX.Y.Z and push the tag. Release CI
    builds wheels and source distribution, verifies provenance, then attaches
-   artifacts and SHA256SUMS to a GitHub Release.
+   artifacts and SHA256SUMS to a GitHub Release. Every release job runs on
+   CLB's self-hosted runners; none uses GitHub-hosted compute. Publication uses
+   scripts/github_release.py and twine because the CLB Linux runner has no gh
+   CLI or Docker.
 6. Set PUBLISH_PYPI=true only after PyPI trusts this repository's release.yml
    workflow and pypi environment, or provide that environment's PYPI_API_TOKEN.
    PyPI pending trusted publishers can bootstrap a new project. No token should
