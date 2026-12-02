@@ -16,10 +16,10 @@ builds report the source revision through `ras2fim-batch method`.
    CLB's self-hosted runners; none uses GitHub-hosted compute. Publication uses
    scripts/github_release.py and twine because the CLB Linux runner has no gh
    CLI or Docker.
-6. Set PUBLISH_PYPI=true only after PyPI trusts this repository's release.yml
-   workflow and pypi environment, or provide that environment's PYPI_API_TOKEN.
-   PyPI pending trusted publishers can bootstrap a new project. No token should
-   appear in files, command output or repository history.
+6. Set PUBLISH_PYPI=true only after the pypi environment has a PYPI_API_TOKEN
+   scoped to this project. The self-hosted job uploads with twine and that
+   token; it does not use trusted publishing. No token should appear in files,
+   command output or repository history.
 7. Publish the crate from the qualified tag with cargo publish --locked, using
    the maintainer's configured Cargo credential provider. The workflow's
    optional crates job uses environment crates-io / CARGO_REGISTRY_TOKEN when

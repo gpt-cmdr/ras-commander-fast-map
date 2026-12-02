@@ -45,6 +45,12 @@ class VerifyDir(unittest.TestCase):
             _write(Path(tmp), {"a.whl": b"a", "BUILD-linux.json": b"{}"}, {"a.whl": b"a"})
             self.assertEqual(release.verify_dir(Path(tmp)), ["a.whl"])
 
+    def test_strict_rejects_unlisted_build_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(Path(tmp), {"a.whl": b"a", "BUILD-linux.json": b"{}"}, {"a.whl": b"a"})
+            with self.assertRaisesRegex(ValueError, "BUILD-linux.json"):
+                release.verify_dir(Path(tmp), strict=True)
+
     def test_accepts_binary_marker_and_rejects_paths(self):
         digest = hashlib.sha256(b"a").hexdigest()
         self.assertEqual(release.parse_sums(f"{digest} *a.whl\n"), {"a.whl": digest})

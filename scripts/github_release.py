@@ -73,15 +73,17 @@ def parse_sums(text):
     return sums
 
 
-def verify_dir(directory: Path):
+def verify_dir(directory: Path, *, strict: bool = False):
     """Every listed file is present and matches; only build metadata may be unlisted.
 
     Releases through 0.21.0 attached BUILD-*.json without listing it in
-    SHA256SUMS; later releases list it. Unlisted packages are rejected.
+    SHA256SUMS; later releases list it. Unlisted packages are rejected. With
+    strict (used before creating a release), every file must be listed.
     """
     sums = parse_sums((directory / "SHA256SUMS").read_text(encoding="utf-8"))
     present = {p.name for p in directory.iterdir() if p.is_file() and p.name != "SHA256SUMS"}
-    unlisted = {n for n in present - set(sums) if not (n.startswith("BUILD-") and n.endswith(".json"))}
+    unlisted = {n for n in present - set(sums)
+                if strict or not (n.startswith("BUILD-") and n.endswith(".json"))}
     if set(sums) - present or unlisted:
         raise ValueError(f"assets and SHA256SUMS differ: {sorted((set(sums) - present) | unlisted)}")
     for name, digest in sums.items():
@@ -91,20 +93,44 @@ def verify_dir(directory: Path):
     return sorted(sums)
 
 
+def _drafts_for(base, tag, token):
+    """Drafts are invisible to /releases/tags/{tag}; list them explicitly."""
+    found, page = [], 1
+    while True:
+        batch = _json("GET", f"{base}/releases?per_page=100&page={page}", token)
+        found += [r["id"] for r in batch if r.get("draft") and r.get("tag_name") == tag]
+        if len(batch) < 100:
+            return found
+        page += 1
+
+
 def create(repo, tag, directory: Path, notes, token):
     base = f"{API}/repos/{repo}"
     if not _exists(f"{base}/git/ref/tags/{urllib.parse.quote(tag)}", token):
         raise SystemExit(f"tag {tag} does not exist")
     if _exists(f"{base}/releases/tags/{urllib.parse.quote(tag)}", token):
         raise SystemExit(f"release {tag} already exists; published versions are not replaced")
-    files = verify_dir(directory)
+    drafts = _drafts_for(base, tag, token)
+    if drafts:
+        raise SystemExit(f"draft release(s) {drafts} for {tag} already exist; "
+                         "inspect and delete them before rerunning")
+    files = verify_dir(directory, strict=True)
     release = _json("POST", f"{base}/releases", token,
                     {"tag_name": tag, "name": tag, "body": notes, "draft": True})
-    upload = release["upload_url"].split("{", 1)[0]
-    for name in [*files, "SHA256SUMS"]:
-        _request("POST", f"{upload}?name={urllib.parse.quote(name)}", token,
-                 data=(directory / name).read_bytes(), content_type="application/octet-stream")
-        print(f"uploaded {name}", flush=True)
+    try:
+        upload = release["upload_url"].split("{", 1)[0]
+        for name in [*files, "SHA256SUMS"]:
+            _request("POST", f"{upload}?name={urllib.parse.quote(name)}", token,
+                     data=(directory / name).read_bytes(), content_type="application/octet-stream")
+            print(f"uploaded {name}", flush=True)
+    except BaseException:
+        # Leave nothing behind for a rerun to trip over; the draft was never public.
+        try:
+            _request("DELETE", f"{base}/releases/{release['id']}", token)
+            print(f"deleted incomplete draft {release['id']}", flush=True)
+        except Exception as cleanup:  # report, but keep the original failure
+            print(f"could not delete incomplete draft {release['id']}: {cleanup}", flush=True)
+        raise
     _json("PATCH", f"{base}/releases/{release['id']}", token, {"draft": False})
     print(f"published release {tag}", flush=True)
 
