@@ -38,7 +38,9 @@
 //!    the rest over the tile, overwriting sampled values (`export_tin`).
 //!    One-cell gaps between valid blocks and source seams are bridged. The
 //!    terrain HDF's stored `Stitch TIN` does not participate in the base
-//!    export. It is available to the experimental polygon perimeter sampler.
+//!    export. The request's `stitch_tin` is accepted and validated for schema
+//!    compatibility; only the terrain profiler of modifications that sample
+//!    the terrain (`terrain_profile`) or the explicit boundary sampler uses it.
 //!
 //! Values are held in binary32 through the export TIN and the terrain
 //! modifications, and rounded to the nearest 1/32 (ties to even) once at the
@@ -126,7 +128,10 @@ pub struct Source {
     pub mask: ArrayFile,
     /// Caller-verified CRS identity of this source when its stored WKT text
     /// differs from the first source's but the caller has proven the CRSs
-    /// equal. Default: the request's `crs_identity`.
+    /// equal, or has verified that RAS Mapper draws the source on the
+    /// session grid unchanged although its EPSG code differs (corpus L:
+    /// NAD83(2011) in a NAD83 terrain). Default: the request's
+    /// `crs_identity`.
     #[serde(default)]
     pub crs_identity: Option<CrsIdentity>,
     /// Optional materialized native overview for the export base. The original
@@ -299,6 +304,7 @@ pub fn method_record() -> Value {
         "hecras_versions": crate::terrain_mods::hecras_versions_record(),
         "receipt_method_id": "rasmapper-effective-terrain/2 for both request schemas: schema 1 (no modifications) is still accepted, but its values follow the /2 rule, which differs numerically from /1 engines",
         "modifications": crate::terrain_mods::method_record(),
+        "supported_forms": crate::terrain_mods::forms_record(),
         "export_base_overview": {"field": "base_overview", "scope": "single-source", "qualified": false},
         "export_downsampling": {"request_field": "downsample_factor", "factors": [2, 4, 8], "perimeter_field": "perimeter", "qualified": false},
         "lattice": "finest source by extent-derived cell size (ties: priority), union of source extents snapped outward; or a supplied grid. downsample_factor coarsens the source-derived grid, while the legacy base_overview form uses an explicit grid covering one level-0 extent. Pixel centres follow the export's 256-pixel tiles with recomputed tile pitch and pixel size",
@@ -306,7 +312,7 @@ pub fn method_record() -> Value {
         "source_test": "render block (quad between four source cell centres, 256-block tiles half a cell inside the source extent) located with recomputed tile geometry; the block answers when bit 0 of the mask byte at the sampled level is set (level 0 by default)",
         "interpolation": "four triangles on both block diagonals; binary32 fractions and corners, binary64 arithmetic, block-centre term held in binary32",
         "export_tin": "per 256-pixel output tile: edges of valid render blocks with off neighbours (mask bits 1-4) from every source the tile visits (two-block halo), each source's segments stable-sorted by a signed endpoint hash (type id 7 for the original order, or the recorded registered-overview order) with equal-hash order modelled as 8 range partitions per block tile; constrained Delaunay TIN (merge tolerance min(0.01, 0.1 x smallest cell)); triangles touching the super polygon, wider or taller than 2.0001 x largest cell, or on the data side of a segment are deleted; the rest rasterized over the tile (inclusive edge functions, binary64 stepping, later triangles win), then rounded like every value. One-cell gaps and source seams are bridged",
-        "stitch_tin": "the stored stitch TIN participates in experimental polygon boundary sampling when requested",
+        "stitch_tin": "the terrain HDF's stored stitch TIN: not used by the export mosaic; used by RAS Mapper's terrain profiler when a modification samples the unmodified terrain (boundary elevations without a stored profile or perimeter control point, ground lines without a profile) or when experimental boundary sampling is requested",
         "terrain_sampled_boundaries": {
             "request_field": "sample_terrain_boundaries",
             "schema": SCHEMA, "basis": BASIS_EXPORT, "qualified": false
@@ -340,7 +346,7 @@ pub fn method_record() -> Value {
             "BaldEagleCrkMulti2D Terrain50 (2 sources, 20 ft + 36.5 ft)": "not re-run since the render-block rule"
         },
         "known_differences": "inside export-TIN gap fills: the order of equally hashed segments comes from RAS Mapper's parallel collection and its hash seed varies by process. This can decide cocircular Delaunay ties. The modeled parallel path uses fixed type identities and 8 range partitions, including the measured registered-overview context for 6.6 and 7.0.1. The serial path uses the supplied measured type identity and one collection worker. On terrain A another seed order (type id 23) leaves 82 value differences in an independent prototype. RAS Mapper's own parallel exports disagree on some of these pixels",
-        "refused": "modification forms listed in modifications.refused, non-float32/rotated/non-square sources, sources in different CRSs",
+        "refused": "modification forms listed in modifications.refused, non-float32/rotated/non-square sources, sources in different CRSs (unless the caller pins a source's WKT hash with crs_identity caller_verified_wkt: RAS Mapper draws such a source on the session grid as it is)",
         "bases": [BASIS_EXPORT, BASIS_STORED_MAP],
         "default_basis": BASIS_EXPORT,
         "stored_map": {
@@ -656,6 +662,10 @@ struct SourceData {
     lattice: SourceLattice,
     /// Per block tile: some valid block has an off neighbour (export TIN).
     edges: Vec<bool>,
+    /// Level-0 mask tiles read by the terrain profiler.
+    masks: std::sync::Mutex<std::collections::HashMap<usize, Vec<u8>>>,
+    /// The first read failure of the terrain profiler.
+    read_error: std::sync::Mutex<Option<String>>,
 }
 
 impl SourceData {
@@ -705,6 +715,8 @@ impl SourceData {
             tiles_x,
             lattice,
             edges: Vec::new(),
+            masks: Default::default(),
+            read_error: Default::default(),
         })
     }
 
@@ -840,6 +852,74 @@ impl BlockSource for SourceData {
     }
 }
 
+/// Render-block corners for RAS Mapper's terrain profiler
+/// (`terrain_profile`): mask bit 0 and the four cells, read through the
+/// source's block cache.
+impl crate::terrain_profile::Blocks for SourceData {
+    fn tiles(&self) -> crate::terrain_profile::TileLattice {
+        let l = &self.lattice;
+        crate::terrain_profile::TileLattice {
+            min_x: l.min_x,
+            max_x: l.max_x,
+            min_y: l.min_y,
+            max_y: l.max_y,
+            tiles_x: l.tiles_x,
+            tiles_y: l.tiles_y,
+        }
+    }
+
+    fn corners(&self, row: i64, col: i64) -> Option<[f32; 4]> {
+        let t = &self.terrain;
+        if row < 0 || col < 0 || row as usize + 1 >= t.height || col as usize + 1 >= t.width {
+            return None;
+        }
+        let (row, col) = (row as usize, col as usize);
+        let tile = (row / TILE) * self.tiles_x + col / TILE;
+        // A read failure is recorded and reported by the caller, so it never
+        // passes for an invalid block.
+        let fail = |e: String| {
+            if let Ok(mut f) = self.read_error.lock() {
+                f.get_or_insert(e);
+            }
+        };
+        let mut masks = self.masks.lock().ok()?;
+        let mask = match masks.entry(tile) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut buf = vec![0_u8; TILE * TILE];
+                let read = File::open(&self.mask_path).and_then(|mut file| {
+                    file.seek(SeekFrom::Start((tile * TILE * TILE) as u64))?;
+                    file.read_exact(&mut buf)
+                });
+                if let Err(err) = read {
+                    fail(format!(
+                        "{}: mask tile {tile}: {err}",
+                        self.mask_path.display()
+                    ));
+                    return None;
+                }
+                e.insert(buf)
+            }
+        };
+        if mask[(row % TILE) * TILE + col % TILE] & 1 == 0 {
+            return None;
+        }
+        drop(masks);
+        let v = match self.values(row, 2, col, 2) {
+            Ok(v) => v,
+            Err(err) => {
+                fail(format!("{}: {err}", t.path));
+                return None;
+            }
+        };
+        let ok = |x: f32| matches!(t.classify(x), Some(c) if c.is_finite());
+        if !v.iter().all(|&x| ok(x)) {
+            return None;
+        }
+        Some([v[0], v[1], v[3], v[2]])
+    }
+}
+
 /// A source's render-block lattice. A render block is the quad between four
 /// adjacent source cell centres, so the block grid starts half a cell inside
 /// the source extent; blocks are grouped in 256 x 256 tiles. Sizes are
@@ -861,6 +941,9 @@ struct SourceLattice {
     q_row0: f64,
     /// Block width of a tile in block-tile column 0 (used for every row).
     q_col0: f64,
+    /// `min_x + tiles_x * 256 * cell` and `max_y - tiles_y * 256 * cell`.
+    max_x: f64,
+    min_y: f64,
 }
 
 impl SourceLattice {
@@ -889,6 +972,8 @@ impl SourceLattice {
             tiles_y,
             q_row0: (max_y - (max_y - pitch)) / TILE as f64,
             q_col0: ((min_x + pitch) - min_x) / TILE as f64,
+            max_x,
+            min_y,
         }
     }
 
@@ -1432,6 +1517,78 @@ fn sample_boundary(
     Ok(profile)
 }
 
+/// The stored stitch TIN of the request, read only when a modification
+/// samples the terrain (RAS Mapper's terrain profiler uses it; the export's
+/// own mosaic does not).
+fn read_stitch_tin(
+    req: &Request,
+    base: &Path,
+) -> Result<Option<crate::terrain_profile::StitchTin>, MapError> {
+    let Some(t) = &req.stitch_tin else {
+        return Ok(None);
+    };
+    let read = |a: &ArrayFile| std::fs::read(model::resolve(base, &a.path));
+    let (pb, tb) = (read(&t.points)?, read(&t.triangles)?);
+    let (n, m) = (t.points.shape[0], t.triangles.shape[0]);
+    if pb.len() != n * 32 || tb.len() != m * 12 {
+        return Err(invalid(
+            "stitch_tin array lengths do not match their shapes",
+        ));
+    }
+    let f8 = |b: &[u8]| f64::from_le_bytes(b.try_into().expect("8 bytes"));
+    let i4 = |b: &[u8]| i32::from_le_bytes(b.try_into().expect("4 bytes"));
+    let points: Vec<[f64; 4]> = pb
+        .as_chunks::<32>()
+        .0
+        .iter()
+        .map(|c| [f8(&c[0..8]), f8(&c[8..16]), f8(&c[16..24]), f8(&c[24..32])])
+        .collect();
+    let triangles: Vec<[i32; 3]> = tb
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .map(|c| [i4(&c[0..4]), i4(&c[4..8]), i4(&c[8..12])])
+        .collect();
+    match crate::terrain_profile::StitchTin::new(points, triangles) {
+        Some(tin) => Ok(Some(tin)),
+        None if t.triangles.shape[0] == 0 => Ok(None),
+        None => Err(invalid("stitch_tin triangle index out of range")),
+    }
+}
+
+/// The modifications, with the unmodified terrain (sources and stored
+/// stitch TIN) for the forms that RAS Mapper samples from it.
+fn apply_modifications(
+    req: &Request,
+    base: &Path,
+    sources: &[SourceData],
+    grid: &Grid,
+    values: &mut [f32],
+    version: crate::terrain_mods::RasVersion,
+) -> Result<Value, MapError> {
+    let layers = &req.modification_layers;
+    if !crate::terrain_mods::samples_terrain(layers) {
+        return crate::terrain_mods::apply_version(layers, grid, values, version);
+    }
+    let stitch = read_stitch_tin(req, base)?;
+    let sampler = crate::terrain_profile::TerrainSampler {
+        sources: sources
+            .iter()
+            .map(|s| s as &dyn crate::terrain_profile::Blocks)
+            .collect(),
+        stitch: stitch.as_ref(),
+    };
+    let report = crate::terrain_mods::apply_sampled(layers, grid, values, version, Some(&sampler))?;
+    for s in sources {
+        if let Some(err) = s.read_error.lock().ok().and_then(|mut e| e.take()) {
+            return Err(MapError::Internal(format!(
+                "terrain profiler read failed: {err}"
+            )));
+        }
+    }
+    Ok(report)
+}
+
 /// The computed effective terrain and its provenance.
 pub struct Effective {
     pub grid: Grid,
@@ -1716,9 +1873,9 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             .build()
             .map_err(|e| MapError::Internal(format!("thread pool: {e}")))?;
         if sources.len() > 1 {
-            return stored_map_multi(req, &sources, grid, values, &pool, started);
+            return stored_map_multi(req, base, &sources, grid, values, &pool, started);
         }
-        return stored_map(req, &sources, grid, values, &pool, started);
+        return stored_map(req, base, &sources, grid, values, &pool, started);
     }
     let threads = req.threads as u64;
     // Reserve actual cache ceilings (including the per-source floor), source
@@ -2038,6 +2195,29 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         .zip(&originals)
         .map(|(source, original)| original.as_ref().map_or(source, |(s, _, _)| s))
         .collect();
+    let profiler_stitch = if !req.sample_terrain_boundaries
+        && crate::terrain_mods::samples_terrain(&req.modification_layers)
+    {
+        read_stitch_tin(req, base)?
+    } else {
+        None
+    };
+    let profiler_sampler = if !req.sample_terrain_boundaries
+        && crate::terrain_mods::samples_terrain(&req.modification_layers)
+    {
+        if profiler_stitch.is_some() {
+            stitch_used = true;
+        }
+        Some(crate::terrain_profile::TerrainSampler {
+            sources: boundary_sources
+                .iter()
+                .map(|s| *s as &dyn crate::terrain_profile::Blocks)
+                .collect(),
+            stitch: profiler_stitch.as_ref(),
+        })
+    } else {
+        None
+    };
     let mut boundary = |ring: &[[f64; 2]], units| {
         let retained = req
             .stitch_tin
@@ -2096,7 +2276,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             version,
             crate::terrain_mods::RasVersion::V6_6 | crate::terrain_mods::RasVersion::V7_0_1
         );
-    let mods = crate::terrain_mods::apply_version_with_boundary(
+    let mods = crate::terrain_mods::apply_version_with_samplers(
         &req.modification_layers,
         &grid,
         &mut values,
@@ -2109,7 +2289,15 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         },
         sampler,
         line_sampler,
+        profiler_sampler.as_ref(),
     )?;
+    for s in &boundary_sources {
+        if let Some(err) = s.read_error.lock().ok().and_then(|mut e| e.take()) {
+            return Err(MapError::Internal(format!(
+                "terrain profiler read failed: {err}"
+            )));
+        }
+    }
     // The TIFF writer's rounding, once, after the modifications.
     for v in values.iter_mut() {
         if *v != NODATA {
@@ -2282,6 +2470,7 @@ fn lattice_offset(t: &NativeTerrain, grid: &Grid) -> Result<(usize, usize), Stri
 /// 6.87M-pixel experiments).
 fn stored_map_multi(
     req: &Request,
+    base: &Path,
     sources: &[SourceData],
     grid: Grid,
     mut values: Vec<f32>,
@@ -2391,8 +2580,7 @@ fn stored_map_multi(
     drop(drawn_by);
     let sample_seconds = started.elapsed().as_secs_f64();
     let mods_started = Instant::now();
-    let mods =
-        crate::terrain_mods::apply_version(&req.modification_layers, &grid, &mut values, version)?;
+    let mods = apply_modifications(req, base, sources, &grid, &mut values, version)?;
     let mods_seconds = mods_started.elapsed().as_secs_f64();
     let valid = values.iter().filter(|v| **v != NODATA).count() as u64;
     let report = json!({
@@ -2410,7 +2598,7 @@ fn stored_map_multi(
         "sources": records,
         "sample_seconds": sample_seconds,
         "export_tin": null,
-        "stitch_tin": {"supplied": req.stitch_tin.is_some(), "used": false},
+        "stitch_tin": {"supplied": req.stitch_tin.is_some(), "used": req.stitch_tin.is_some() && crate::terrain_mods::samples_terrain(&req.modification_layers)},
         "modifications": {"layers": mods, "seconds": mods_seconds,
                           "hecras_version": req.hecras_version, "hecras_rule": version.rule()},
         "rounding": "none",
@@ -2428,6 +2616,7 @@ fn stored_map_multi(
 /// on the export lattice, no rounding; written on the source's GeoTIFF grid.
 fn stored_map(
     req: &Request,
+    base: &Path,
     sources: &[SourceData],
     lattice: Grid,
     mut values: Vec<f32>,
@@ -2472,12 +2661,7 @@ fn stored_map(
     let sample_seconds = started.elapsed().as_secs_f64();
     let mods_started = Instant::now();
     let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
-    let mods = crate::terrain_mods::apply_version(
-        &req.modification_layers,
-        &lattice,
-        &mut values,
-        version,
-    )?;
+    let mods = apply_modifications(req, base, sources, &lattice, &mut values, version)?;
     let mods_seconds = mods_started.elapsed().as_secs_f64();
     let valid = values.iter().filter(|v| **v != NODATA).count() as u64;
     let grid = Grid {
@@ -2501,7 +2685,7 @@ fn stored_map(
         }],
         "sample_seconds": sample_seconds,
         "export_tin": null,
-        "stitch_tin": {"supplied": req.stitch_tin.is_some(), "used": false},
+        "stitch_tin": {"supplied": req.stitch_tin.is_some(), "used": req.stitch_tin.is_some() && crate::terrain_mods::samples_terrain(&req.modification_layers)},
         "modifications": {"layers": mods, "seconds": mods_seconds,
                           "hecras_version": req.hecras_version, "hecras_rule": version.rule()},
         "rounding": "none",

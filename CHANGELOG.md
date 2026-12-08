@@ -1,5 +1,88 @@
 # Changelog
 
+## Unreleased
+
+### Effective terrain: boundaries and ground-line ends sampled from the terrain
+
+Source: the prose interoperability study of RasMapperLib 7.0.1's terrain
+modifications (preprocessor and export paths; no vendor code used or copied),
+checked against HEC-RAS 7.0.1 exports. The terrain profiler is ported from
+ras-commander-fast-preprocess's Stage 1 port (MIT). Request schemas and method
+IDs are unchanged; output bytes change only through the arithmetic corrections
+listed under "profile arithmetic" below.
+
+New forms supported (7.0.1 rule only; refused under `hecras_version` 6.6 and
+6.7 unless explicit compatibility options apply):
+- **Boundary elevations sampled from the terrain** (Generate Boundary
+  Elevations on, no stored perimeter profile, no perimeter control point): the
+  unmodified terrain along the closed ring through RAS Mapper's terrain
+  profiler (each source's render blocks in priority order, then the request's
+  stored `stitch_tin`; Douglas-Peucker 0.01), then the stored-profile rule.
+- **Ground lines without a profile** in a layer without control points: RAS
+  Mapper's default profile, the unmodified terrain at the two end vertices,
+  not densified. Named features without a profile and ends on no data are
+  refused.
+
+The engine now reads `stitch_tin` when a layer samples the terrain (the export
+mosaic still does not use it).
+
+### Effective terrain: machine-readable supported forms
+
+`ras2fim-batch method` now lists the modification and source forms the engine
+draws, as `effective_terrain.supported_forms` (schema
+`rasmapper-effective-terrain-forms/1`): `forms` maps a stable identifier to
+`kind` (`modification` or `source`), a `summary` and, for modifications,
+`hecras_rules` (the `hecras_version` rules under which the form is drawn and
+qualified). New in this release: `terrain_sampled_boundary`,
+`default_ground_line_profile`, `repeated_ground_line_vertices` (each 7.0.1
+only) and `pinned_nad83_realization_source`; the forms 0.22.0 already drew are
+listed too. A caller lifts its own refusal of a form only when it is listed
+with the request's rule; an engine without the field predates it. Method IDs,
+request schemas and output bytes are unchanged. See
+`feature_dev_notes/effective_terrain_modifications/modification_rules.md`.
+
+### Effective terrain: profile arithmetic closer to RAS Mapper
+
+- **Profile filters:** the 0.01 Douglas-Peucker filter of polygon perimeter
+  profiles and of the terrain profiler takes its cross product in binary64.
+- **Profile queries:** the linear query of every profile (ground-line centre,
+  ridge and toe vertices, densified stations, perimeter points) is RAS
+  Mapper's binary32 form, slope first (`slope = (y2 - y1)/(x2 - x1)`,
+  `y1 + slope (x - x1)`).
+- **Stored ground-line stations just beyond the line** are no longer clamped:
+  a station moves onto the length only when it is more than 0.01 beyond it
+  (corpus L keeps one 0.00045 ft beyond; clamping it flipped 3 ties).
+- **Control points sharing a ground-line or polygon station:** the points are
+  visited in the order of RAS Mapper's control-point quadtree query (ported
+  from ras-commander-fast-preprocess, MIT).
+- **Polygons in RAS Mapper's spatial-index order** per output tile (layers of
+  48 or more polygons), and polygon TINs built when a tile first draws them.
+- **Repeated ground-line vertices** are dropped, as RAS Mapper draws them, and a
+  source pinned by `crs_identity` `caller_verified_wkt` may carry another EPSG
+  code (another NAD83 realization of the same projection and units).
+
+These change output bytes only where the earlier arithmetic differed from RAS
+Mapper's: every case below that matched before still matches.
+
+Qualification (HEC-RAS 7.0.1 exports, two repeats, pixels where they disagree
+excluded; `feature_dev_notes/effective_terrain_modifications/2026-11-native-parity.md`,
+rounds 1-6):
+- Terrain E, all 6 layers (its boundary-elevation polygon layer was the one
+  refused), whole terrain (1.14G px, 507,146 modified px): 0 mask and 2 value
+  differences, each one 1/32 ft step on a levee side slope at an inner bend
+  (documented known difference; see the notes, round 6); 952 px where the two
+  exports differ excluded.
+- Corpus L, all nine layers, five windows (484,261 modified px), three
+  repeated-vertex windows and a NAD83(2011)-source window: 0 differences.
+- Real terrain K (130 of 806 channels without a profile): seven windows,
+  0 differences.
+- Bald Eagle sampled-boundary and stored-profile polygons: 0 differences.
+- RAS Mapper's own export is not repeatable for polygon layers holding several
+  control-point polygons (repeat exports differ; some fail in its
+  control-point quadtree): a native defect, not an engine difference.
+- Not re-qualified (corpora on an unreachable host): A, B1-B4, C, D and the
+  synthetic T-series references.
+
 ## 0.23.0 - 2026-12-01
 
 - Run release publication (GitHub Release, PyPI and crates.io) on CLB's
