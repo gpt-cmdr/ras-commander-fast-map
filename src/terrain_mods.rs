@@ -219,10 +219,21 @@ pub struct GroundLine {
     /// features join only with equal tolerances.
     #[serde(default, deserialize_with = "nan_if_null")]
     pub elev_pt_tolerance: f64,
-    /// Set by [`apply_sampled`] when the profile is RAS Mapper's default
-    /// (the terrain at the two end vertices), which is not densified.
-    #[serde(skip)]
-    pub default_profile: bool,
+}
+
+/// Elevations sampled for a ground line without a stored profile. They are
+/// carried beside the public [`GroundLine`], never in it, so a caller cannot
+/// mark a stored profile as sampled.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SampledEnds {
+    /// The stored profile is used.
+    Stored,
+    /// The single-source short-profile sampler's end elevations: a stored
+    /// two-station profile, densified as any other.
+    Short([f64; 2]),
+    /// RAS Mapper's default profile (the terrain at the two end vertices,
+    /// 7.0.1 terrain profiler), which is not densified.
+    Default([f32; 2]),
 }
 
 fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
@@ -481,7 +492,7 @@ pub fn method_record() -> Value {
                                                         "requires": "unnamed features without layer controls; the stored elevation is constant and does not require a terrain sampler"},
                              "short_profiles": {"basis": "export", "sources": 1, "downsample_factor": 1,
                                                 "length_units": "feet", "rules": ["6.6", "7.0.1"],
-                                                "requires": "unnamed features and no layer controls; one stored station is constant, an empty profile samples both ends from level zero"},
+                                                "requires": "unnamed features and no layer controls; one stored station is constant, an empty profile samples both ends from level zero (6.6 rule; the 7.0.1 rule takes the terrain profiler's default profile, also with sample_terrain_boundaries); never reads the stitch TIN"},
                              "control_points": "layer control_points within the feature's elev_pt_tolerance of an unnamed centerline set the profile",
                              "named_system_6_6": {"release": "6.6", "measured_beta_releases": ["6.7 Beta 4", "6.7 Beta 5"],
                                                   "basis": "export", "sources": 1, "downsample_factor": 1,
@@ -524,7 +535,7 @@ pub fn method_record() -> Value {
         "polygon_rule": "constant: pixel centre inside (even-odd). TIN: perimeter profile from control points within Elev Pt Tolerance of the perimeter (boundary elevations on; the layer quadtree's query order over the polygon extent + 2 x tolerance, first per station wins), else the stored profile (on), else the terrain-sampled profile (7.0.1 rule or explicit sample_terrain_boundaries), vertex elevations at perimeter stations for shape Z (boundary elevations off), or the constant Elevation Value; Douglas-Peucker filtered at 0.01 ft (binary32); perimeter points with z from the profile (wrapping across the ring start); Delaunay factory of the export TIN at 0.1 ft (binary32 widened), extent of perimeter and mass points (10 x tolerance, 1:8) widened to 3 x the perimeter's, perimeter then interior control points inserted, perimeter enforced, triangles touching the super polygon deleted and the deletion flooded across non-perimeter edges; rasterized per output tile in RAS Mapper's spatial-index order over the cells holding the polygon's extent",
         "ellipse_rule": "per output-tile pixel centre: circle (equal radii) distance <= radius; otherwise (c dx + s dy)^2/rx^2 + (s dx - c dy)^2/ry^2 <= 1 with c, s = cos, sin(-rotation degrees), so a positive rotation turns the RadiusX axis clockwise in map view (y up), as in HEC-RAS 6.6 and 7.0.1 exports",
         "rectangle_triangle_pier_rule": "constant elevation at output-tile pixel centers after clockwise rotation in map view. Angles must lie in [-360, 360] degrees. Full single-source 4-ft EPSG:2275 exports under the 6.6 and 7.0.1 rules rotate geometry in binary32. Rectangles and nose-free piers use the eight-vertex footprint, and triangles use inclusive barycentric weights from -1e-6 through 1+1e-6. Other affine paths refuse samples near an edge",
-        "combine": "binary32 on the unrounded terrain (the mosaic and export TIN hold binary32 values; 1/32 rounding once after all modifications): a nodata terrain pixel takes the modification value; SetValue replaces; Add adds; SetIfHigher/SetIfLower replace when strictly higher/lower; layers stable-sorted by ascending Priority and applied in reverse (Priority 0 last, so it wins), features in stored order",
+        "combine": "binary32 on the unrounded terrain (the mosaic and export TIN hold binary32 values; 1/32 rounding once after all modifications): a nodata terrain pixel takes the modification value; SetValue replaces; Add adds; SetIfHigher/SetIfLower replace when strictly higher/lower; layers stable-sorted by ascending Priority and applied in reverse (Priority 0 last, so it wins); within a layer, features in stored order, except polygon layers, whose features are drawn per output tile in the layer spatial index's order (see polygon_rule), so a lower feature ID can overwrite a higher one",
         "rounding": "binary32 throughout, then nearest 1/32 (ties to even) once at the end",
         "hecras_version": "a HEC-RAS release label from effective_terrain.hecras_versions (omitted: the 7.0.1 rule); any other label is refused before any read. Rules: 7.0.1 (7.0, 7.0.0, 7.0.1, 7.0.2); 6.6 (measured on HEC-RAS 6.6 exports): ground lines with Max Reach not wider than one output-tile cell are not drawn, the qualified two-member named levee system uses the nominal station for its shortened downstream section; boundary elevations without perimeter control points require terrain sampling, all else as 7.0.1; 6.7 (6.7, 6.7 Beta 4, 6.7 Beta 5): the exact Beta 4 and Beta 5 labels enable the same qualified named system as 6.6, and a generic 6.7 label refuses it; otherwise the 6.6 rule, except that boundary elevations without perimeter control points come from the stored profile as under 7.0.1 (a polygon with neither is still refused). Releases before 6.6 and after 7.0.2 are not qualified",
         "qualified": {
@@ -583,9 +594,11 @@ pub(crate) fn validate_with_short_ground_profiles(
                     // Without control points an empty profile is RAS Mapper's
                     // default profile (the terrain at the end vertices), and a
                     // single-station profile is allowed for unnamed features in
-                    // feet without control points.
+                    // feet without control points. Named features always need
+                    // a stored profile of two or more stations: the system path
+                    // reads it even when the layer has control points.
                     let named = !f.system_name.trim().is_empty();
-                    if !with_cps && f.profile.is_empty() && named {
+                    if f.profile.is_empty() && named {
                         return Err(MapError::Unsupported(format!(
                             "ground line layer {name:?}: named ground lines without a stored profile are not qualified"
                         )));
@@ -594,7 +607,7 @@ pub(crate) fn validate_with_short_ground_profiles(
                         && !named
                         && !with_cps
                         && f.profile.len() == 1;
-                    let empty_ok = with_cps || f.profile.is_empty();
+                    let empty_ok = !named && (with_cps || f.profile.is_empty());
                     if f.points.len() < 2 || (f.profile.len() < 2 && !one_station && !empty_ok) {
                         return Err(invalid(format!(
                             "ground line layer {name:?}: needs >= 2 points and 0 or >= 2 profile stations"
@@ -1403,7 +1416,7 @@ pub(crate) fn ground_line_tin(
     subtype: GroundLineSubtype,
     units: LengthUnits,
     cps: &[ControlPoint],
-    sampled_ends: Option<[f64; 2]>,
+    sampled_ends: SampledEnds,
 ) -> Option<CleanTin> {
     let reach = f.max_reach as f32;
     let top = f.top_width as f32;
@@ -1412,8 +1425,10 @@ pub(crate) fn ground_line_tin(
     }
     let line: Vec<Pm> = f.points.iter().map(|p| Pm::xy(p[0], p[1])).collect();
     let total = length(&line);
-    let end_profile =
-        sampled_ends.map(|[start, end]| [[0.0, start], [f64::from(total as f32), end]]);
+    let end_profile = match sampled_ends {
+        SampledEnds::Short([start, end]) => Some([[0.0, start], [f64::from(total as f32), end]]),
+        SampledEnds::Stored | SampledEnds::Default(_) => None,
+    };
     let stored = end_profile
         .as_ref()
         .map_or(f.profile.as_slice(), |p| p.as_slice());
@@ -1422,8 +1437,8 @@ pub(crate) fn ground_line_tin(
     } else {
         Some((cps, f.elev_pt_tolerance as f32))
     };
-    let prof = if f.default_profile {
-        default_levee_profile(f.profile[0][1] as f32, f.profile[1][1] as f32, total)
+    let prof = if let SampledEnds::Default([z0, z1]) = sampled_ends {
+        default_levee_profile(z0, z1, total)
     } else {
         levee_profile(stored, &line, total, units.profile_spacing(), cp)
     };
@@ -2750,8 +2765,13 @@ fn control_point_tree(cps: &[ControlPoint]) -> crate::cp_quadtree::QuadTree {
 
 /// `SpatialQueryFIDs` on a feature extent `[x0, y0, x1, y1]` grown by
 /// 2 x Elev Pt Tolerance on every side, in the quadtree's query order.
+///
+/// A NaN or negative tolerance never shrinks the box below the extent: the
+/// distance tests reject every perimeter or line point then, but points inside
+/// a polygon remain mass points (as before the quadtree order was ported).
 fn query_grown(tree: &crate::cp_quadtree::QuadTree, b: [f64; 4], tol: f32) -> Vec<u32> {
-    let g = 2.0 * tol as f64;
+    // `f64::max` returns 0 for a NaN growth.
+    let g = (2.0 * tol as f64).max(0.0);
     tree.query(b[0] - g, b[2] + g, b[1] - g, b[3] + g)
 }
 
@@ -2834,6 +2854,107 @@ fn perimeter_points(ring: &[Pm], prof: &Profile) -> Option<Vec<Pm>> {
     Some(out)
 }
 
+fn multi_part_polygon(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: multi-part polygons with boundary elevations, shape Z or control points are not qualified"
+    ))
+}
+
+fn v66_samples_boundaries(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: HEC-RAS 6.6 samples boundary elevations from the terrain (not qualified)"
+    ))
+}
+
+fn sampled_boundaries_v7_only(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: boundary elevations sampled from the terrain (no stored profile, no perimeter control point) are qualified for the 7.0.1 rule only"
+    ))
+}
+
+fn sampled_boundaries_need_sources(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: boundary elevations sampled from the terrain need the terrain sources"
+    ))
+}
+
+/// Whether a control point lies within Elev Pt Tolerance of the perimeter,
+/// outside the polygon (the perimeter-profile test of [`polygon_tin`]).
+fn has_perimeter_control(
+    f: &Polygon,
+    cps: &[ControlPoint],
+    cp_tree: &crate::cp_quadtree::QuadTree,
+) -> bool {
+    if !f.generate_boundary || f.use_shape_z {
+        return false;
+    }
+    let mut ring: Vec<Pm> = f.rings[0].iter().map(|p| Pm::xy(p[0], p[1])).collect();
+    let (a, b) = (ring[0], ring[ring.len() - 1]);
+    if !(a.x == b.x && a.y == b.y) {
+        ring.push(a);
+    }
+    let tol = f.elev_pt_tolerance as f32;
+    let extent = bbox_of(f.rings.iter().flatten().map(|p| (p[0], p[1])));
+    query_grown(cp_tree, extent, tol)
+        .into_iter()
+        .map(|i| &cps[i as usize])
+        .any(|c| {
+            !c.elevation.is_nan()
+                && !point_in_rings(&f.rings, c.x, c.y, false)
+                && nearest_on(&ring, Pm::xy(c.x, c.y)).1 <= tol as f64
+        })
+}
+
+/// The release refusals of [`polygon_tin`], checked for every polygon that
+/// needs a TIN whether or not it reaches the output grid, so that a request
+/// is refused (or not) independently of its crop.
+#[allow(clippy::too_many_arguments)]
+fn polygon_release_check(
+    f: &Polygon,
+    cps: &[ControlPoint],
+    cp_tree: &std::cell::OnceCell<crate::cp_quadtree::QuadTree>,
+    name: &str,
+    samples_boundaries: bool,
+    has_boundary_sampler: bool,
+    has_terrain_sampler: bool,
+    v7: bool,
+) -> Result<(), MapError> {
+    if f.rings.len() != 1 {
+        return Err(multi_part_polygon(name));
+    }
+    if !f.generate_boundary {
+        return Ok(());
+    }
+    let refusal = if samples_boundaries {
+        (!has_boundary_sampler).then(|| v66_samples_boundaries(name))
+    } else if f.profile.is_empty() && !has_boundary_sampler {
+        if !v7 {
+            Some(sampled_boundaries_v7_only(name))
+        } else if !has_terrain_sampler {
+            Some(sampled_boundaries_need_sources(name))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    match refusal {
+        Some(error)
+            if !has_perimeter_control(f, cps, cp_tree.get_or_init(|| control_point_tree(cps))) =>
+        {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Bytes a cached polygon TIN holds.
+fn tin_bytes(tin: &CleanTin) -> u64 {
+    (tin.points.capacity() as u64)
+        .saturating_mul(size_of::<[f64; 3]>() as u64)
+        .saturating_add((tin.triangles.capacity() as u64).saturating_mul(12))
+}
+
 /// Whether a polygon needs RAS Mapper's perimeter TIN rather than the
 /// constant fill: boundary elevations, shape Z, or a control point inside.
 fn polygon_needs_tin(f: &Polygon, cps: &[ControlPoint]) -> bool {
@@ -2856,11 +2977,10 @@ fn polygon_tin(
     boundary_sampler: &mut Option<&mut BoundarySampler<'_>>,
     terrain_sampler: Option<&TerrainSampler>,
     v7: bool,
+    retained: u64,
 ) -> Result<Option<CleanTin>, MapError> {
     if f.rings.len() != 1 {
-        return Err(MapError::Unsupported(format!(
-            "polygon layer {name:?}: multi-part polygons with boundary elevations, shape Z or control points are not qualified"
-        )));
+        return Err(multi_part_polygon(name));
     }
     let mut ring: Vec<Pm> = f.rings[0].iter().map(|p| Pm::xy(p[0], p[1])).collect();
     if f.use_shape_z {
@@ -2920,9 +3040,7 @@ fn polygon_tin(
     } else if f.generate_boundary && on_perimeter == 0 {
         if samples_boundaries {
             let Some(sample) = boundary_sampler.as_deref_mut() else {
-                return Err(MapError::Unsupported(format!(
-                    "polygon layer {name:?}: HEC-RAS 6.6 samples boundary elevations from the terrain (not qualified)"
-                )));
+                return Err(v66_samples_boundaries(name));
             };
             if !total.is_finite() || total > f32::MAX as f64 {
                 return Err(MapError::Unsupported(format!(
@@ -2938,7 +3056,11 @@ fn polygon_tin(
             }
             const BYTES_PER_TIN_POINT: u64 = 1024;
             let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
-            let limit = (budget.saturating_sub(profile_bytes) / BYTES_PER_TIN_POINT)
+            // Cached TINs of the layer stay alive while this one is built.
+            let limit = (budget
+                .saturating_sub(profile_bytes)
+                .saturating_sub(retained)
+                / BYTES_PER_TIN_POINT)
                 .min(i32::MAX as u64 / 4) as usize;
             let planned = ring
                 .len()
@@ -2965,7 +3087,11 @@ fn polygon_tin(
                 }
                 const BYTES_PER_TIN_POINT: u64 = 1024;
                 let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
-                let limit = (budget.saturating_sub(profile_bytes) / BYTES_PER_TIN_POINT)
+                // Cached TINs of the layer stay alive while this one is built.
+                let limit = (budget
+                    .saturating_sub(profile_bytes)
+                    .saturating_sub(retained)
+                    / BYTES_PER_TIN_POINT)
                     .min(i32::MAX as u64 / 4) as usize;
                 let planned = ring
                     .len()
@@ -2981,17 +3107,13 @@ fn polygon_tin(
                 // (its terrain profiler, filter tolerance 0.01 in any units),
                 // then sorts and filters the profile as any other.
                 if !v7 {
-                    return Err(MapError::Unsupported(format!(
-                        "polygon layer {name:?}: boundary elevations sampled from the terrain (no stored profile, no perimeter control point) are qualified for the 7.0.1 rule only"
-                    )));
+                    return Err(sampled_boundaries_v7_only(name));
                 }
                 let Some(sampler) = terrain_sampler else {
-                    return Err(MapError::Unsupported(format!(
-                        "polygon layer {name:?}: boundary elevations sampled from the terrain need the terrain sources"
-                    )));
+                    return Err(sampled_boundaries_need_sources(name));
                 };
                 let line: Vec<[f64; 2]> = ring.iter().map(|p| [p.x, p.y]).collect();
-                let sampled = sampler.profile(&line, 0.01);
+                let sampled = sampler.profile(&line, 0.01, retained)?;
                 if sampled.len() < 2 {
                     return Err(MapError::Unsupported(format!(
                         "polygon layer {name:?}: boundary elevations sampled from the terrain: the perimeter has no terrain data"
@@ -3481,6 +3603,39 @@ impl Tiles {
         }
         out
     }
+
+    /// The tile rows `l0..=l1` and columns `m0..=m1` whose grids overlap
+    /// `[xmin, ymin, xmax, ymax]` (the test of [`Tiles::over`]), if any.
+    /// Tile edges are monotone in the tile index, so each bound is a binary
+    /// search; a NaN box overlaps every tile, as in `TileGrid::overlaps`.
+    fn span(&self, b: [f64; 4]) -> Option<(usize, usize, usize, usize)> {
+        if self.tx == 0 || self.ty == 0 {
+            return None;
+        }
+        if b.iter().any(|v| v.is_nan()) {
+            return Some((0, self.ty - 1, 0, self.tx - 1));
+        }
+        // The first index in `0..n` where `pred` turns false.
+        fn split(n: usize, pred: impl Fn(usize) -> bool) -> usize {
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pred(mid) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+        let [left, bottom, right, top] = b;
+        let g = |l: usize, m: usize| self.lattice.tile_grid(l, m);
+        let m0 = split(self.tx, |m| g(0, m).max_x < left);
+        let m1 = split(self.tx, |m| g(0, m).min_x <= right);
+        let l0 = split(self.ty, |l| g(l, 0).min_y > top);
+        let l1 = split(self.ty, |l| g(l, 0).max_y >= bottom);
+        (m0 < m1 && l0 < l1).then(|| (l0, l1 - 1, m0, m1 - 1))
+    }
 }
 
 /// A polygon layer's spatial index as RAS Mapper builds it for feature
@@ -3491,13 +3646,19 @@ impl Tiles {
 /// every bin it touches, so a bin lists IDs ascending. A query visits the
 /// extent's bins row by row and keeps each feature's first appearance. Under
 /// 48 features there is one bin: ascending ID order.
+///
+/// The bin lists are not materialized: a feature's first appearance in a
+/// query is the first bin (row, then column) of the overlap of its bin
+/// rectangle with the query's, so sorting by that bin and then by ID gives
+/// the same order from one rectangle per feature.
 struct PolygonBins {
     min_x: f64,
     max_y: f64,
     cell: f64,
     rows: i64,
     cols: i64,
-    bins: Vec<Vec<u32>>,
+    /// Per feature: its bin rows and columns `(r0, r1, c0, c1)`.
+    spans: Vec<(i64, i64, i64, i64)>,
 }
 
 impl PolygonBins {
@@ -3546,16 +3707,9 @@ impl PolygonBins {
             cell,
             rows,
             cols,
-            bins: vec![Vec::new(); (rows * cols) as usize],
+            spans: Vec::new(),
         };
-        for (i, b) in boxes.iter().enumerate() {
-            let (r0, r1, c0, c1) = idx.range(b);
-            for r in r0..=r1 {
-                for c in c0..=c1 {
-                    idx.bins[(r * idx.cols + c) as usize].push(i as u32);
-                }
-            }
-        }
+        idx.spans = boxes.iter().map(|b| idx.range(b)).collect();
         idx
     }
 
@@ -3569,24 +3723,18 @@ impl PolygonBins {
         (row(b[3]), row(b[1]), col(b[0]), col(b[2]))
     }
 
-    /// Feature indices for a tile, in RAS Mapper's drawing order.
-    fn query(&self, tg: &TileGrid, seen: &mut [bool]) -> Vec<usize> {
+    /// Orders a tile's candidate features as RAS Mapper's query of the tile
+    /// extent returns them; candidates outside the queried bins are dropped.
+    fn order(&self, tg: &TileGrid, candidates: &mut Vec<u32>) {
         let (r0, r1, c0, c1) = self.range(&[tg.min_x, tg.min_y, tg.max_x, tg.max_y]);
-        let mut out = Vec::new();
-        for r in r0..=r1 {
-            for c in c0..=c1 {
-                for &i in &self.bins[(r * self.cols + c) as usize] {
-                    if !seen[i as usize] {
-                        seen[i as usize] = true;
-                        out.push(i as usize);
-                    }
-                }
-            }
-        }
-        for &i in &out {
-            seen[i] = false;
-        }
-        out
+        candidates.retain(|&i| {
+            let (fr0, fr1, fc0, fc1) = self.spans[i as usize];
+            fr0 <= r1 && fr1 >= r0 && fc0 <= c1 && fc1 >= c0
+        });
+        candidates.sort_unstable_by_key(|&i| {
+            let (fr0, _, fc0, _) = self.spans[i as usize];
+            (fr0.max(r0), fc0.max(c0), i)
+        });
     }
 }
 
@@ -3723,6 +3871,17 @@ pub(crate) fn samples_terrain(layers: &[Layer]) -> bool {
     })
 }
 
+/// Whether a ground-line layer may take its profile from the unmodified
+/// terrain (a ground line without a profile in a layer without control
+/// points): the part of [`samples_terrain`] the terrain profiler serves when
+/// polygon boundaries are sampled explicitly.
+pub(crate) fn samples_terrain_ground_lines(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| {
+        matches!(l, Layer::GroundLine { features, control_points, .. }
+            if control_points.is_empty() && features.iter().any(|f| f.profile.is_empty()))
+    })
+}
+
 /// Per-layer counts of changed pixels under `version`'s rules, without the
 /// terrain sources: forms that sample the terrain are refused.
 pub fn apply_version(
@@ -3825,6 +3984,8 @@ pub(crate) fn apply_version_with_samplers(
     // Default ground-line profiles: the terrain at the end vertices, sampled
     // from the unmodified terrain before any modification is drawn.
     let mut owned: Vec<Option<Vec<GroundLine>>> = vec![None; layers.len()];
+    // Per layer and feature: RAS Mapper's default profile ends, when sampled.
+    let mut default_ends: Vec<Vec<Option<[f32; 2]>>> = vec![Vec::new(); layers.len()];
     for (li, l) in layers.iter().enumerate() {
         let Layer::GroundLine {
             features,
@@ -3851,8 +4012,11 @@ pub(crate) fn apply_version_with_samplers(
         if version == RasVersion::V7_0_1
             && let Some(sampler) = terrain_sampler
         {
-            let mut fs = features.clone();
-            for f in fs.iter_mut().filter(|f| f.profile.is_empty() && drawn(f)) {
+            let mut ends = vec![None; features.len()];
+            for (fi, f) in features.iter().enumerate() {
+                if !(f.profile.is_empty() && drawn(f)) {
+                    continue;
+                }
                 let (a, b) = (f.points[0], f.points[f.points.len() - 1]);
                 let (Some(z0), Some(z1)) = (sampler.point(a[0], a[1]), sampler.point(b[0], b[1]))
                 else {
@@ -3860,10 +4024,9 @@ pub(crate) fn apply_version_with_samplers(
                         "ground line layer {name:?}: a ground line without a profile ends on no-data terrain"
                     )));
                 };
-                f.profile = vec![[0.0, z0 as f64], [0.0, z1 as f64]];
-                f.default_profile = true;
+                ends[fi] = Some([z0, z1]);
             }
-            owned[li] = Some(fs);
+            default_ends[li] = ends;
             continue;
         }
         if ground_line_sampler.is_some()
@@ -3982,14 +4145,18 @@ pub(crate) fn apply_version_with_samplers(
                     let tin = match system_of[fi] {
                         None if !draws_unnamed_ground_line(f) => continue,
                         None => {
-                            let sampled_ends = if control_points.is_empty() && f.profile.is_empty()
-                            {
+                            let sampled_ends = if let Some(Some(ends)) = default_ends[li].get(fi) {
+                                SampledEnds::Default(*ends)
+                            } else if control_points.is_empty() && f.profile.is_empty() {
                                 let sample = ground_line_sampler
                                     .as_mut()
                                     .expect("sampled profile was validated");
-                                Some(sample([f.points[0], f.points[f.points.len() - 1]])?)
+                                SampledEnds::Short(sample([
+                                    f.points[0],
+                                    f.points[f.points.len() - 1],
+                                ])?)
                             } else {
-                                None
+                                SampledEnds::Stored
                             };
                             ground_line_tin(
                                 f,
@@ -4067,17 +4234,55 @@ pub(crate) fn apply_version_with_samplers(
                 // RAS Mapper draws each output tile's polygons in the order
                 // its spatial index returns them for the tile's extent.
                 let bins = PolygonBins::new(&boxes);
-                let mut seen = vec![false; features.len()];
+                // Release refusals hold for every feature, drawn or not.
+                for (fi, f) in features.iter().enumerate() {
+                    if needs[fi] {
+                        polygon_release_check(
+                            f,
+                            control_points,
+                            &cp_tree,
+                            name,
+                            version.samples_boundaries(),
+                            boundary_sampler.is_some(),
+                            terrain_sampler.is_some(),
+                            version == RasVersion::V7_0_1,
+                        )?;
+                    }
+                }
+                // The output tiles each feature overlaps. Features off the
+                // output grid are never indexed, and the sweep below keeps
+                // only the features of the current tile row.
+                let spans: Vec<Option<(usize, usize, usize, usize)>> =
+                    boxes.iter().map(|b| tiles.span(*b)).collect();
+                let span = |i: u32| spans[i as usize].expect("indexed features overlap");
+                let mut by_row: Vec<u32> = (0..features.len() as u32)
+                    .filter(|&i| spans[i as usize].is_some())
+                    .collect();
+                by_row.sort_by_key(|&i| span(i).0);
+                let mut next = 0;
+                let mut active: Vec<u32> = Vec::new();
+                let mut candidates: Vec<u32> = Vec::new();
+                // Bytes of the cached TINs, charged against each new build.
+                let mut retained = 0_u64;
                 for l in 0..tiles.ty {
+                    while next < by_row.len() && span(by_row[next]).0 <= l {
+                        active.push(by_row[next]);
+                        next += 1;
+                    }
+                    active.retain(|&i| span(i).1 >= l);
                     for m in 0..tiles.tx {
                         let tg = tiles.lattice.tile_grid(l, m);
                         let rows = TILE.min(tiles.height - l * TILE);
                         let cols = TILE.min(tiles.width - m * TILE);
-                        for fi in bins.query(&tg, &mut seen) {
+                        candidates.clear();
+                        candidates.extend(active.iter().copied().filter(|&i| {
+                            let (_, _, m0, m1) = span(i);
+                            m0 <= m && m <= m1
+                        }));
+                        bins.order(&tg, &mut candidates);
+                        for &fi in &candidates {
+                            let fi = fi as usize;
                             let (f, b) = (&features[fi], boxes[fi]);
-                            if !tg.overlaps(&[b[0], b[2], b[1], b[3]]) {
-                                continue;
-                            }
                             if needs[fi] && tins[fi].is_none() {
                                 let tin = polygon_tin(
                                     f,
@@ -4089,9 +4294,11 @@ pub(crate) fn apply_version_with_samplers(
                                     &mut boundary_sampler,
                                     terrain_sampler,
                                     version == RasVersion::V7_0_1,
+                                    retained,
                                 )?;
-                                if tin.is_none() {
-                                    skipped += 1;
+                                match &tin {
+                                    None => skipped += 1,
+                                    Some(t) => retained = retained.saturating_add(tin_bytes(t)),
                                 }
                                 tins[fi] = Some(tin);
                             }
@@ -4138,6 +4345,13 @@ pub(crate) fn apply_version_with_samplers(
                                         }
                                     }
                                 }
+                            }
+                            // Release a TIN after the last tile it overlaps.
+                            let (_, l1, _, m1) = span(fi as u32);
+                            if (l, m) == (l1, m1)
+                                && let Some(Some(tin)) = tins[fi].replace(None)
+                            {
+                                retained = retained.saturating_sub(tin_bytes(&tin));
                             }
                         }
                     }
@@ -4349,7 +4563,6 @@ mod tests {
             system_name: String::new(),
             transition_percent: 0.0,
             elev_pt_tolerance: 0.0,
-            default_profile: false,
         }
     }
 
@@ -4604,8 +4817,14 @@ mod tests {
             vec![[0.0, 0.0], [80.0, 0.0]],
         );
         f.elevation_type = ElevationType::SetIfLower;
-        let tin =
-            ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[], None).unwrap();
+        let tin = ground_line_tin(
+            &f,
+            GroundLineSubtype::Channel,
+            LengthUnits::Feet,
+            &[],
+            SampledEnds::Stored,
+        )
+        .unwrap();
         // Left toe: 15 / 2 above; right toe: 15 / 4 above; centre and ridges 0.
         let zs: Vec<f64> = tin.points.iter().map(|p| p[2]).collect();
         assert!(zs.contains(&7.5) && zs.contains(&3.75));
@@ -4676,7 +4895,6 @@ mod tests {
             system_name: String::new(),
             transition_percent: 0.0,
             elev_pt_tolerance: 0.0,
-            default_profile: false,
         };
         let g = grid();
         let mut v = vec![0.0_f32; 100 * 100];
@@ -4743,7 +4961,6 @@ mod tests {
             system_name: String::new(),
             transition_percent: 0.0,
             elev_pt_tolerance: 0.0,
-            default_profile: false,
         };
         let g = grid();
         let draw = |f: GroundLine| {
@@ -5380,10 +5597,7 @@ mod tests {
     }
 
     fn plane_sampler(src: &terrain_profile::Plane) -> TerrainSampler<'_> {
-        TerrainSampler {
-            sources: vec![src as &dyn terrain_profile::Blocks],
-            stitch: None,
-        }
+        TerrainSampler::new(vec![src as &dyn terrain_profile::Blocks], None, u64::MAX)
     }
 
     #[test]
@@ -5728,8 +5942,14 @@ mod tests {
         );
         f.elevation_type = ElevationType::SetIfLower;
         f.left_slope = -2.0;
-        let tin =
-            ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[], None).unwrap();
+        let tin = ground_line_tin(
+            &f,
+            GroundLineSubtype::Channel,
+            LengthUnits::Feet,
+            &[],
+            SampledEnds::Stored,
+        )
+        .unwrap();
         assert!(tin.points.iter().any(|p| p[2] == -7.5));
     }
 
@@ -5964,6 +6184,7 @@ mod tests {
             &mut None,
             None,
             true,
+            0,
         )
         .unwrap()
         .unwrap();
@@ -5996,5 +6217,301 @@ mod tests {
         assert!(
             matches!(err, MapError::Unsupported(ref message) if message.contains("system endpoint"))
         );
+    }
+
+    #[test]
+    fn named_ground_lines_need_a_stored_profile_even_with_layer_controls() {
+        // A layer control point used to let a named feature with an empty
+        // (or one-station) profile through validation; the system path then
+        // indexed the empty profile and panicked.
+        let line = vec![[10.0, 50.0], [90.0, 50.0]];
+        for (profile, unsupported) in [(Vec::new(), true), (vec![[0.0, 5.0]], false)] {
+            let mut f = levee(line.clone(), profile);
+            f.system_name = "system".into();
+            f.elev_pt_tolerance = 1.0;
+            let layers = [gl_layer_cp(
+                GroundLineSubtype::Levee,
+                vec![f],
+                vec![cp(50.0, 50.0, 7.0)],
+            )];
+            let mut v = vec![0.0_f32; 100 * 100];
+            let r = apply(&layers, &grid(), &mut v);
+            if unsupported {
+                assert!(matches!(r, Err(MapError::Unsupported(_))), "{r:?}");
+            } else {
+                assert!(matches!(r, Err(MapError::Invalid(_))), "{r:?}");
+            }
+            assert!(v.iter().all(|z| *z == 0.0));
+        }
+        // An unnamed feature may still take its profile from the controls.
+        let f = levee(line, Vec::new());
+        let layers = [gl_layer_cp(
+            GroundLineSubtype::Levee,
+            vec![f],
+            vec![cp(50.0, 50.0, 7.0)],
+        )];
+        let mut v = vec![0.0_f32; 100 * 100];
+        apply(&layers, &grid(), &mut v).unwrap();
+    }
+
+    #[test]
+    fn interior_polygon_controls_survive_a_null_or_negative_tolerance() {
+        // The perimeter-distance test rejects every point when Elev Pt
+        // Tolerance is NaN or negative, but interior controls remain mass
+        // points, as with a zero tolerance.
+        let ring = vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]];
+        let draw = |tol: f64| {
+            let mut p = poly(ring.clone(), ElevationType::SetValue, 10.0);
+            p.elev_pt_tolerance = tol;
+            let mut v = vec![0.0_f32; 100 * 100];
+            apply(
+                &[poly_layer(vec![p], vec![cp(50.0, 50.0, 50.0)])],
+                &grid(),
+                &mut v,
+            )
+            .unwrap();
+            v
+        };
+        let zero = draw(0.0);
+        // The interior control raises the TIN well above the perimeter.
+        assert!(zero[49 * 100 + 50] > 40.0, "{}", zero[49 * 100 + 50]);
+        for tol in [f64::NAN, -5.0] {
+            let v = draw(tol);
+            assert!(
+                v.iter().zip(&zero).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "tolerance {tol}"
+            );
+        }
+    }
+
+    /// The previous materialized bins: every feature listed in every bin its
+    /// box touches; a query visits the tile's bins row by row and keeps each
+    /// feature's first appearance; features off the tile are dropped.
+    fn materialized_order(boxes: &[[f64; 4]], tg: &TileGrid) -> Vec<u32> {
+        let idx = PolygonBins::new(boxes);
+        let mut bins = vec![Vec::new(); (idx.rows * idx.cols) as usize];
+        for (i, b) in boxes.iter().enumerate() {
+            let (r0, r1, c0, c1) = idx.range(b);
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    bins[(r * idx.cols + c) as usize].push(i as u32);
+                }
+            }
+        }
+        let (r0, r1, c0, c1) = idx.range(&[tg.min_x, tg.min_y, tg.max_x, tg.max_y]);
+        let mut seen = vec![false; boxes.len()];
+        let mut out = Vec::new();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                for &i in &bins[(r * idx.cols + c) as usize] {
+                    if !seen[i as usize] {
+                        seen[i as usize] = true;
+                        out.push(i);
+                    }
+                }
+            }
+        }
+        out.retain(|&i| {
+            let b = boxes[i as usize];
+            tg.overlaps(&[b[0], b[2], b[1], b[3]])
+        });
+        out
+    }
+
+    #[test]
+    fn polygon_index_order_matches_materialized_bins_without_off_grid_members() {
+        // Pseudo-random boxes, most off a 3 x 2 tile output grid: the sweep
+        // indexes only features that reach a tile, and orders each tile's
+        // features exactly as the materialized bins did.
+        let g = Grid {
+            origin_x: 0.0,
+            origin_y: 512.0,
+            cell_size: 1.0,
+            width: 700,
+            height: 400,
+        };
+        let tiles = Tiles::new(&g);
+        let mut seed = 12345_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let boxes: Vec<[f64; 4]> = (0..3000)
+            .map(|_| {
+                let (x, y) = (next() * 4000.0 - 1500.0, next() * 4000.0 - 1500.0);
+                let (w, h) = (next() * 300.0, next() * 300.0);
+                [x, y, x + w, y + h]
+            })
+            .collect();
+        let bins = PolygonBins::new(&boxes);
+        assert!(bins.rows * bins.cols > 64);
+        let mut indexed = 0;
+        for l in 0..tiles.ty {
+            for m in 0..tiles.tx {
+                let tg = tiles.lattice.tile_grid(l, m);
+                let mut candidates: Vec<u32> = (0..boxes.len() as u32)
+                    .filter(|&i| {
+                        tiles
+                            .span(boxes[i as usize])
+                            .is_some_and(|(l0, l1, m0, m1)| {
+                                (l0..=l1).contains(&l) && (m0..=m1).contains(&m)
+                            })
+                    })
+                    .collect();
+                indexed += candidates.len();
+                bins.order(&tg, &mut candidates);
+                assert_eq!(candidates, materialized_order(&boxes, &tg), "tile {l}, {m}");
+            }
+        }
+        assert!(indexed > 0 && indexed < boxes.len());
+        // `span` agrees with the per-tile overlap test.
+        for b in &boxes {
+            let over: Vec<(usize, usize)> =
+                tiles.over(*b).into_iter().map(|t| (t.0, t.1)).collect();
+            let span: Vec<(usize, usize)> = tiles
+                .span(*b)
+                .map(|(l0, l1, m0, m1)| {
+                    (l0..=l1)
+                        .flat_map(|l| (m0..=m1).map(move |m| (l, m)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(over, span);
+        }
+    }
+
+    #[test]
+    fn many_off_grid_polygons_with_shared_bounds_need_no_bin_memberships() {
+        // 131,072 constant polygons sharing square bounds off a cropped grid
+        // used to fill 4,096 bins with every ID (2 GiB). They are no longer
+        // indexed; the one polygon on the grid is still drawn.
+        let mut features = vec![
+            poly(
+                vec![
+                    [5000.0, 5000.0],
+                    [6000.0, 5000.0],
+                    [6000.0, 6000.0],
+                    [5000.0, 6000.0]
+                ],
+                ElevationType::SetValue,
+                1.0,
+            );
+            131_072
+        ];
+        features.push(poly(
+            vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]],
+            ElevationType::SetValue,
+            9.0,
+        ));
+        let mut v = vec![0.0_f32; 100 * 100];
+        apply(&[poly_layer(features, Vec::new())], &grid(), &mut v).unwrap();
+        assert_eq!(v[50 * 100 + 50], 9.0);
+        assert_eq!(v.iter().filter(|z| **z == 9.0).count(), 60 * 60);
+    }
+
+    #[test]
+    fn release_refusals_do_not_depend_on_the_crop() {
+        // A boundary-elevation polygon without a stored profile or perimeter
+        // control point needs terrain sampling. Under the 6.6 rule without
+        // explicit sampling, and under 7.0.1 without the terrain sources, it
+        // is refused whether or not it reaches the output grid.
+        for ring in [
+            vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]],
+            vec![
+                [1020.0, 20.0],
+                [1080.0, 20.0],
+                [1080.0, 80.0],
+                [1020.0, 80.0],
+            ],
+        ] {
+            let mut p = poly(ring, ElevationType::SetValue, 10.0);
+            p.generate_boundary = true;
+            for version in [RasVersion::V6_6, RasVersion::V6_7, RasVersion::V7_0_1] {
+                let mut v = vec![0.0_f32; 100 * 100];
+                let r = apply_version(
+                    &[poly_layer(vec![p.clone()], Vec::new())],
+                    &grid(),
+                    &mut v,
+                    version,
+                );
+                assert!(
+                    matches!(r, Err(MapError::Unsupported(_))),
+                    "{version:?}: {r:?}"
+                );
+            }
+            // A perimeter control point supplies the boundary elevations.
+            let mut v = vec![0.0_f32; 100 * 100];
+            let c = cp(p.rings[0][0][0] - 1.0, p.rings[0][0][1], 12.0);
+            apply_version(
+                &[poly_layer(vec![p.clone()], vec![c])],
+                &grid(),
+                &mut v,
+                RasVersion::V6_6,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn cached_polygon_tins_count_against_the_boundary_budget() {
+        // Two tiles across. Polygon A is built in tile (0, 0); when it also
+        // reaches tile (0, 1) its TIN stays cached while B is built, and the
+        // cached bytes come out of B's allowance. A polygon within tile (0, 0)
+        // is released after that tile's draw, before B is built.
+        let g = Grid {
+            origin_x: 0.0,
+            origin_y: 100.0,
+            cell_size: 1.0,
+            width: 512,
+            height: 100,
+        };
+        let sampled = |x0: f64, x1: f64| {
+            let mut p = poly(
+                vec![[x0, 20.0], [x1, 20.0], [x1, 80.0], [x0, 80.0]],
+                ElevationType::SetValue,
+                0.0,
+            );
+            p.generate_boundary = true;
+            p
+        };
+        let (spanning, local, b) = (
+            sampled(200.0, 300.0),
+            sampled(20.0, 80.0),
+            sampled(100.0, 180.0),
+        );
+        let run = |features: Vec<Polygon>, budget: u64| {
+            let mut sampler = |_: &[[f64; 2]], _: LengthUnits| {
+                Ok((vec![(0.0_f32, 5.0_f32), (10.0, 6.0)], budget))
+            };
+            let mut v = vec![0.0_f32; 512 * 100];
+            apply_version_with_boundary(
+                &[poly_layer(features, Vec::new())],
+                &g,
+                &mut v,
+                RasVersion::V6_6,
+                ModificationScope::default(),
+                Some(&mut sampler),
+                None,
+            )
+        };
+        // The smallest allowance that builds B alone.
+        let (mut lo, mut hi) = (0_u64, 1 << 30);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if run(vec![b.clone()], mid).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let need = lo;
+        assert!(run(vec![b.clone()], need).is_ok());
+        assert!(run(vec![local, b.clone()], need).is_ok());
+        assert!(matches!(
+            run(vec![spanning, b], need),
+            Err(MapError::Budget(_))
+        ));
     }
 }

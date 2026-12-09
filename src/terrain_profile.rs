@@ -689,17 +689,39 @@ fn barycentric(p0: [f64; 4], p1: [f64; 4], p2: [f64; 4], x: f64, y: f64) -> Opti
         .then_some([l0, l1, l2])
 }
 
+/// Why a stored stitch TIN was not indexed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StitchBuild {
+    /// No points or no triangles: nothing to sample.
+    Empty,
+    /// A triangle index outside the points.
+    BadIndex,
+    /// The triangle index would exceed the allowance.
+    Budget,
+}
+
 impl StitchTin {
+    #[cfg(test)]
     pub(crate) fn new(points: Vec<[f64; 4]>, triangles: Vec<[i32; 3]>) -> Option<Self> {
+        Self::build(points, triangles, u64::MAX).ok()
+    }
+
+    /// Indexes the TIN, refusing when the bin lists (counted before any is
+    /// allocated) need more than `budget` bytes.
+    pub(crate) fn build(
+        points: Vec<[f64; 4]>,
+        triangles: Vec<[i32; 3]>,
+        budget: u64,
+    ) -> Result<Self, StitchBuild> {
         if points.is_empty() || triangles.is_empty() {
-            return None;
+            return Err(StitchBuild::Empty);
         }
         if triangles
             .iter()
             .flatten()
             .any(|&i| i < 0 || i as usize >= points.len())
         {
-            return None;
+            return Err(StitchBuild::BadIndex);
         }
         let mut e = [f64::MAX, f64::MIN, f64::MAX, f64::MIN];
         for p in &points {
@@ -710,8 +732,8 @@ impl StitchTin {
         }
         let n = ((triangles.len() as f64 / 32.0).round_ties_even() as i64).clamp(1, 4096) as i32;
         let index = RGrid::fit(n, e[1], e[0], e[3], e[2]);
-        let mut bins = vec![Vec::new(); index.cell_count()];
-        for (t, tri) in triangles.iter().enumerate() {
+        // The bin rows and columns of each triangle's box.
+        let span = |tri: &[i32; 3]| {
             let xs = tri.map(|i| points[i as usize][0]);
             let ys = tri.map(|i| points[i as usize][1]);
             let (mnx, mxx) = (xs[0].min(xs[1]).min(xs[2]), xs[0].max(xs[1]).max(xs[2]));
@@ -736,19 +758,45 @@ impl StitchTin {
             } else {
                 index.row(mxy)
             };
+            (r0, r1, c0, c1)
+        };
+        let mut members = 0_u64;
+        for tri in &triangles {
+            let (r0, r1, c0, c1) = span(tri);
+            let count = (r1 - r0 + 1).max(0) as u64 * (c1 - c0 + 1).max(0) as u64;
+            members = members.saturating_add(count);
+        }
+        let bytes = (index.cell_count() as u64)
+            .saturating_mul(size_of::<Vec<u32>>() as u64)
+            .saturating_add(members.saturating_mul(4));
+        if bytes > budget {
+            return Err(StitchBuild::Budget);
+        }
+        let mut bins = vec![Vec::new(); index.cell_count()];
+        for (t, tri) in triangles.iter().enumerate() {
+            let (r0, r1, c0, c1) = span(tri);
             for r in r0..=r1 {
                 for c in c0..=c1 {
                     bins[(c + r * index.cols) as usize].push(t as u32);
                 }
             }
         }
-        Some(StitchTin {
+        Ok(StitchTin {
             points,
             triangles,
             extent: e,
             index,
             bins,
         })
+    }
+
+    /// Bytes the TIN holds: its arrays and the triangle index.
+    pub(crate) fn bytes(&self) -> u64 {
+        let lists: u64 = self.bins.iter().map(|b| b.capacity() as u64 * 4).sum();
+        (self.points.capacity() as u64 * size_of::<[f64; 4]>() as u64)
+            .saturating_add(self.triangles.capacity() as u64 * size_of::<[i32; 3]>() as u64)
+            .saturating_add(self.bins.capacity() as u64 * size_of::<Vec<u32>>() as u64)
+            .saturating_add(lists)
     }
 
     fn z(&self, t: usize, x: f64, y: f64) -> Option<f64> {
@@ -821,6 +869,24 @@ impl StitchTin {
 pub(crate) struct TerrainSampler<'a> {
     pub sources: Vec<&'a dyn Blocks>,
     pub stitch: Option<&'a StitchTin>,
+    /// Bytes a profile may hold while it is collected (segment lists per
+    /// source tile and samples). The whole line is profiled: samples outside
+    /// an output crop can still decide elevations inside it.
+    pub budget: u64,
+    /// Whether the stitch TIN supplied any elevation.
+    pub stitch_hit: std::sync::atomic::AtomicBool,
+}
+
+/// Bytes of one profile point, one segment, one (segment, start) entry of a
+/// source tile's list, and one tile slot.
+const PT_BYTES: u64 = size_of::<Pt>() as u64;
+const SEG_BYTES: u64 = (size_of::<Seg>() + size_of::<f64>()) as u64;
+const ENTRY_BYTES: u64 = size_of::<(usize, f64)>() as u64;
+const SLOT_BYTES: u64 =
+    (size_of::<(i32, Vec<(usize, f64)>)>() + 2 * size_of::<(i32, usize)>()) as u64;
+
+fn profile_budget() -> crate::MapError {
+    crate::MapError::Budget("terrain profiles exceed max_working_bytes".into())
 }
 
 fn tile_grid(l: &TileLattice) -> RGrid {
@@ -834,9 +900,38 @@ fn tile_grid(l: &TileLattice) -> RGrid {
     )
 }
 
-impl TerrainSampler<'_> {
-    /// `TerrainLayer.ComputeProfiles([line], tol, doObstructions = false)`.
-    pub(crate) fn profile(&self, line: &[[f64; 2]], tol: f32) -> Vec<Pt> {
+impl<'a> TerrainSampler<'a> {
+    pub(crate) fn new(
+        sources: Vec<&'a dyn Blocks>,
+        stitch: Option<&'a StitchTin>,
+        budget: u64,
+    ) -> Self {
+        TerrainSampler {
+            sources,
+            stitch,
+            budget,
+            stitch_hit: Default::default(),
+        }
+    }
+
+    /// Whether any elevation came from the stitch TIN.
+    pub(crate) fn stitch_used(&self) -> bool {
+        self.stitch_hit.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `TerrainLayer.ComputeProfiles([line], tol, doObstructions = false)`,
+    /// within the sampler's allowance less `reserved` bytes held elsewhere.
+    pub(crate) fn profile(
+        &self,
+        line: &[[f64; 2]],
+        tol: f32,
+        reserved: u64,
+    ) -> Result<Vec<Pt>, crate::MapError> {
+        let budget = self.budget.saturating_sub(reserved);
+        let segments = (line.len() as u64).saturating_mul(SEG_BYTES);
+        if segments > budget {
+            return Err(profile_budget());
+        }
         let segs: Vec<Seg> = line
             .windows(2)
             .map(|w| Seg {
@@ -851,10 +946,19 @@ impl TerrainSampler<'_> {
         let mut prof: Vec<Pt> = Vec::new();
         let mut cap = 0;
         let thin = !tol.is_nan() && tol > 0.0;
+        // Bytes held: segments, the profile so far, and per source its tile
+        // lists and new samples.
+        let held = |prof: usize, lists: u64, add: usize| {
+            segments
+                .saturating_add((prof as u64).saturating_mul(PT_BYTES))
+                .saturating_add(lists)
+                .saturating_add((add as u64).saturating_mul(PT_BYTES))
+        };
         for src in &self.sources {
             let tiles = tile_grid(&src.tiles());
             let mut slot: std::collections::HashMap<i32, usize> = Default::default();
             let mut lists: Vec<(i32, Vec<(usize, f64)>)> = Vec::new();
+            let mut entries = 0_u64;
             let max_index = tiles.cell_count() as i64 - 1;
             let mut start = 0.0;
             for (i, seg) in segs.iter().enumerate() {
@@ -870,10 +974,20 @@ impl TerrainSampler<'_> {
                             lists.len() - 1
                         });
                         lists[k].1.push((i, start));
+                        entries += 1;
                     });
                 }
                 start += lens[i];
+                let list_bytes = (lists.len() as u64)
+                    .saturating_mul(SLOT_BYTES)
+                    .saturating_add(entries.saturating_mul(ENTRY_BYTES));
+                if held(cap.max(prof.len()), list_bytes, 0) > budget {
+                    return Err(profile_budget());
+                }
             }
+            let list_bytes = (lists.len() as u64)
+                .saturating_mul(SLOT_BYTES)
+                .saturating_add(entries.saturating_mul(ENTRY_BYTES));
             let mut add: Vec<Pt> = Vec::new();
             for (n, list) in &lists {
                 let (r, c) = (n / tiles.cols, n % tiles.cols);
@@ -895,6 +1009,9 @@ impl TerrainSampler<'_> {
                         piece = filter(&piece, tol);
                     }
                     add.extend(piece);
+                    if held(cap.max(prof.len()), list_bytes, add.capacity()) > budget {
+                        return Err(profile_budget());
+                    }
                 }
             }
             if !add.is_empty() {
@@ -905,7 +1022,12 @@ impl TerrainSampler<'_> {
         if let Some(tin) = self.stitch {
             let add = tin.profile(&segs, &lens);
             if !add.is_empty() {
+                self.stitch_hit
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 cap = add_range_capacity(cap, prof.len(), add.len());
+                if held(cap.max(prof.len() + add.len()), 0, 0) > budget {
+                    return Err(profile_budget());
+                }
                 prof.extend(add);
                 sort_by_station(&mut prof, cap);
             }
@@ -926,7 +1048,7 @@ impl TerrainSampler<'_> {
             cap = if cap == 0 { 4 } else { cap * 2 };
         }
         sort_by_station(&mut prof, cap);
-        if thin { filter(&prof, tol) } else { prof }
+        Ok(if thin { filter(&prof, tol) } else { prof })
     }
 
     /// `ComputePointElevations(useObstructions = false)` at one point.
@@ -950,7 +1072,12 @@ impl TerrainSampler<'_> {
                 return Some(z);
             }
         }
-        self.stitch.and_then(|t| t.point(x, y))
+        let z = self.stitch.and_then(|t| t.point(x, y));
+        if z.is_some() {
+            self.stitch_hit
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        z
     }
 }
 
@@ -1000,18 +1127,63 @@ mod tests {
             f: |x, y| (x + 2.0 * y) as f32,
             n: 100,
         };
-        let s = TerrainSampler {
-            sources: vec![&src],
-            stitch: None,
-        };
+        let s = TerrainSampler::new(vec![&src], None, u64::MAX);
         let line = [[10.0, 10.0], [40.0, 10.0], [40.0, 50.0]];
-        let p = s.profile(&line, 0.01);
+        let p = s.profile(&line, 0.01, 0).unwrap();
         // A plane: the thinned profile keeps the ends and the bend only.
         assert_eq!(p.len(), 3, "{p:?}");
         assert_eq!(p[0], (0.0, 30.0));
         assert_eq!(p[1], (30.0, 60.0));
         assert_eq!(p[2], (70.0, 140.0));
         assert_eq!(s.point(20.25, 30.5), Some(81.25));
+        assert!(!s.stitch_used());
+    }
+
+    #[test]
+    fn profile_collection_is_bounded_by_the_allowance() {
+        let src = Plane {
+            f: |x, y| (x + 2.0 * y) as f32,
+            n: 100,
+        };
+        let line = [[10.0, 10.0], [40.0, 10.0], [40.0, 50.0]];
+        let full = TerrainSampler::new(vec![&src], None, u64::MAX)
+            .profile(&line, 0.01, 0)
+            .unwrap();
+        // The segments alone exceed a 64-byte allowance.
+        let tight = TerrainSampler::new(vec![&src], None, 64);
+        assert!(matches!(
+            tight.profile(&line, 0.01, 0),
+            Err(crate::MapError::Budget(_))
+        ));
+        // Bytes reserved elsewhere count against the allowance.
+        let roomy = TerrainSampler::new(vec![&src], None, 1 << 20);
+        assert_eq!(roomy.profile(&line, 0.01, 0).unwrap(), full);
+        assert!(matches!(
+            roomy.profile(&line, 0.01, (1 << 20) - 64),
+            Err(crate::MapError::Budget(_))
+        ));
+    }
+
+    #[test]
+    fn stitch_index_is_refused_over_its_allowance() {
+        let points = vec![
+            [100.0, 0.0, 1.0, 1.0],
+            [200.0, 0.0, 3.0, 1.0],
+            [100.0, 100.0, 1.0, 1.0],
+        ];
+        assert_eq!(
+            StitchTin::build(points.clone(), vec![[0, 1, 2]], 8).err(),
+            Some(StitchBuild::Budget)
+        );
+        assert!(StitchTin::build(points.clone(), vec![[0, 1, 2]], 1 << 10).is_ok());
+        assert_eq!(
+            StitchTin::build(points.clone(), Vec::new(), 1 << 10).err(),
+            Some(StitchBuild::Empty)
+        );
+        assert_eq!(
+            StitchTin::build(points, vec![[0, 1, 3]], 1 << 10).err(),
+            Some(StitchBuild::BadIndex)
+        );
     }
 
     #[test]
@@ -1029,14 +1201,17 @@ mod tests {
             vec![[0, 1, 2]],
         )
         .unwrap();
-        let s = TerrainSampler {
-            sources: vec![&src],
-            stitch: Some(&tin),
-        };
+        let s = TerrainSampler::new(vec![&src], Some(&tin), u64::MAX);
         assert_eq!(s.point(5.0, 5.0), Some(5.0));
-        assert_eq!(s.point(150.0, 10.0), Some(2.0));
+        // The source covered the point: the stitch TIN was not consulted.
+        assert!(!s.stitch_used());
         assert_eq!(s.point(500.0, 500.0), None);
-        let p = s.profile(&[[110.0, 10.0], [150.0, 10.0]], 0.01);
+        assert!(!s.stitch_used());
+        assert_eq!(s.point(150.0, 10.0), Some(2.0));
+        assert!(s.stitch_used());
+        let s = TerrainSampler::new(vec![&src], Some(&tin), u64::MAX);
+        let p = s.profile(&[[110.0, 10.0], [150.0, 10.0]], 0.01, 0).unwrap();
+        assert!(s.stitch_used());
         assert_eq!(p.first(), Some(&(0.0, 1.2)));
         assert_eq!(p.last(), Some(&(40.0, 2.0)));
     }

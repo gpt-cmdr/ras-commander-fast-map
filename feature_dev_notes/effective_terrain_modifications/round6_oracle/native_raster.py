@@ -12,4 +12,6 @@ tl = RasMapperLib.TerrainLayer("t", hdf, False); tl.Modifications.LoadModificati
 ras = RasMapperLib.RasterM(rows, cols, mxx, mnx, mxy, mny)
 ok, vals = tl.Resample(ras, None, True)
 cs = ras.CellSize; c = int((x - mnx) // cs); r = int((mxy - y) // cs)
+if not (0 <= r < rows and 0 <= c < cols):
+    sys.exit(f'location ({x}, {y}) is outside the {rows} x {cols} raster (pixel {r}, {c})')
 print('cellsize', repr(cs), 'pixel', r, c, 'value', repr(float(vals[r * cols + c])))

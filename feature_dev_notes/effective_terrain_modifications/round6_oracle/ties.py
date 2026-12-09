@@ -1,5 +1,7 @@
-"""ties.py <ties.stderr> <engine.tif> <mod_a.tif> <mod_b.tif>: classify tie writes against the export."""
+"""ties.py <ties.stderr> <engine.tif> <mod_a.tif> <mod_b.tif> <base.tif>: classify tie writes against the export."""
 import sys, math, collections
+if len(sys.argv) != 6:
+    sys.exit('usage: ties.py <ties.stderr> <engine.tif> <mod_a.tif> <mod_b.tif> <base.tif>')
 import rasterio
 from rasterio.windows import Window
 ties = []

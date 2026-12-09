@@ -4,6 +4,9 @@
 //! ras-commander-fast-preprocess (workstream R, MIT), which implemented the study's prose.
 //!
 //! - Root grid: about 1024 square bins over the points' bounding box (row 0 at the bottom).
+//!   Only occupied root bins are stored (keyed by row, then column), so a resize that grows
+//!   the grid by many empty bins (two points 0.001 apart grow it past a billion) allocates
+//!   nothing for them; traversal visits the occupied bins in the same row-major order.
 //! - Insertion in feature-ID order. A point within 1e-4 of the grid's max edge (in practice the
 //!   extreme point of the limiting axis) grows the grid, rebuilds the root and re-inserts every
 //!   earlier point in traversal order, then the triggering point.
@@ -11,6 +14,8 @@
 //!   min(1 % of the side, 0.1); children are upper-left, upper-right, lower-left, lower-right.
 //! - The query returns the items of fully covered leaves first, then the box-filtered items of
 //!   partly covered leaves, each in traversal order and leaf insertion order.
+
+use std::collections::BTreeMap;
 
 const NUM_BINS: f64 = 1024.0;
 const BIN_SIZE: usize = 100;
@@ -152,7 +157,8 @@ pub struct QuadTree {
     rows: usize,
     cols: usize,
     side: f64,
-    bins: Vec<Node>,
+    /// Occupied root bins by `(row, column)`: iteration is row-major traversal order.
+    bins: BTreeMap<(usize, usize), Node>,
 }
 
 impl QuadTree {
@@ -201,7 +207,7 @@ impl QuadTree {
             rows,
             cols,
             side,
-            bins: vec![leaf(); rows * cols],
+            bins: BTreeMap::new(),
         };
         for id in 0..t.pts.len() as u32 {
             t.insert(id);
@@ -227,7 +233,7 @@ impl QuadTree {
 
     fn order(&self) -> Vec<u32> {
         let mut out = Vec::new();
-        for n in &self.bins {
+        for n in self.bins.values() {
             traverse(n, &mut out);
         }
         out
@@ -236,6 +242,7 @@ impl QuadTree {
     /// Bins added past the max edge: `ceil(1 / side)`, plus one when it divides exactly (the
     /// overshoot is the hard-coded 1.0 for a point within 1e-4 of the edge).
     fn grow(&self) -> usize {
+        // `as` saturates; the grid only grows by counts, never allocates per bin.
         let k = (1.0 / self.side).ceil() as usize;
         if 1.0 % self.side == 0.0 {
             k + 1
@@ -253,12 +260,12 @@ impl QuadTree {
             let order = self.order();
             if gx {
                 let k = self.grow();
-                self.cols += k;
+                self.cols = self.cols.saturating_add(k);
                 self.max_x += k as f64 * self.side;
             }
             if gy {
                 let k = self.grow();
-                self.rows += k;
+                self.rows = self.rows.saturating_add(k);
                 self.max_y += k as f64 * self.side;
             }
             let (sx, sy) = (self.size_x(), self.size_y());
@@ -267,7 +274,7 @@ impl QuadTree {
             } else {
                 sx / self.cols as f64
             };
-            self.bins = vec![leaf(); self.rows * self.cols];
+            self.bins.clear();
             for i in order {
                 self.insert(i);
             }
@@ -278,7 +285,7 @@ impl QuadTree {
         let c = ((dx / self.side).floor() as usize).min(self.cols - 1);
         let b = self.bounds(r, c);
         let pts = std::mem::take(&mut self.pts);
-        insert(&mut self.bins[r * self.cols + c], &b, &pts, id);
+        insert(self.bins.entry((r, c)).or_insert_with(leaf), &b, &pts, id);
         self.pts = pts;
     }
 
@@ -306,16 +313,10 @@ impl QuadTree {
             }
         }
         let q = [x0, x1, y0, y1];
-        for r in 0..self.rows {
-            for c in 0..self.cols {
-                walk(
-                    &self.bins[r * self.cols + c],
-                    &self.bounds(r, c),
-                    q,
-                    &mut full,
-                    &mut part,
-                );
-            }
+        // Empty bins hold no items, so visiting only the occupied ones in row-major order
+        // gives the same result as walking every bin.
+        for (&(r, c), node) in &self.bins {
+            walk(node, &self.bounds(r, c), q, &mut full, &mut part);
         }
         // Fully covered leaves first (over all bins), then the box-filtered partly covered
         // ones. Splitting per root bin instead fails p_cpend_t feature 9 (workstream R).
@@ -351,15 +352,34 @@ mod tests {
 
     #[test]
     fn extreme_point_resize_reinserts_in_traversal_order() {
-        // Points 0 and 1 share a root bin only after the resize triggered by point 2 (the max-x
-        // point, inserted last); before it they lie in bins whose traversal puts 1 first.
-        let pts = vec![[10.0, 9.0], [10.0, 1.0], [100.0, 0.0], [0.0, 10.0]];
+        // Extent (0, 0)-(100, 10): 10 x 101 bins of side 1. Points 0 and 1 share the leaf of
+        // bin (9, 10) in ID order; point 2 lies in bin (1, 10), which traversal visits first.
+        // Point 3 is the max-y point (dy = 10 >= size_y - 1e-4): it grows the grid by two rows
+        // and replays 2, 0, 1 in traversal order before inserting itself in row 10. Point 4,
+        // the max-x point, does not trigger a resize (dx = 100 < 101 - 1e-4).
+        let pts = vec![
+            [10.5, 9.5],
+            [10.25, 9.25],
+            [10.5, 1.5],
+            [0.0, 10.0],
+            [100.0, 0.0],
+        ];
         let t = QuadTree::new(pts);
-        let q = t.query(-1.0, 101.0, -1.0, 11.0);
-        assert_eq!(q.len(), 4);
-        let mut sorted = q.clone();
-        sorted.sort();
-        assert_eq!(sorted, vec![0, 1, 2, 3]);
+        assert_eq!((t.rows, t.cols), (12, 101));
+        assert_eq!(t.order(), vec![4, 2, 0, 1, 3]);
+        // Every bin is fully covered: the unsorted query is the traversal order.
+        assert_eq!(t.query(-1.0, 102.0, -1.0, 13.0), vec![4, 2, 0, 1, 3]);
+    }
+
+    #[test]
+    fn tiny_extent_growth_allocates_only_occupied_bins() {
+        // 32 x 32 bins of side 0.001 / 32: the max point grows both axes by ceil(1 / side)
+        // bins, past a billion root bins, of which only two are occupied.
+        let t = QuadTree::new(vec![[0.0, 0.0], [0.001, 0.001]]);
+        assert!(t.rows.saturating_mul(t.cols) > 1_000_000_000);
+        assert_eq!(t.bins.len(), 2);
+        assert_eq!(t.query(-1.0, 1.0, -1.0, 1.0), vec![0, 1]);
+        assert_eq!(t.query(0.0005, 1.0, 0.0005, 1.0), vec![1]);
     }
 
     #[test]

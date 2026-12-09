@@ -25,10 +25,19 @@ at high elevations; D's polygons (perimeter control points) do filter one.
 | A | all | 0 | 322 | 0.53 ft | export-TIN cocircular ties (hash order); 39 on modified pixels |
 | C | 13 of 13 | 0 | 4 | 1/32 ft | |
 | D | 228 of 229 (2026-11-11) | 0 | 3 | 1/32 ft | the 229th (boundary from the terrain) is now drawn but not re-qualified |
-| **E** | **6 of 6** (2026-11-27, round 2) | 0 | 3 | 1/32 ft | 1.14G px, 507,146 modified (was 12 value differences; the 9 in the SetIfHigher polygons are gone); 952 px where the two exports differ excluded (RAS Mapper's control-point polygon race) |
+| **E** | **6 of 6** (whole terrain, round 6) | 0 | 2 | 0.03125 ft | an envelope (<= 0.03125 ft), not exact: 2 of 507,146 modified px (763,151,308 valid), the two inner-bend ties; 952 px where the two exports differ excluded (RAS Mapper's control-point polygon race) |
 | K (806 channels, 130 without a profile) | 1 of 1, seven windows, 1.9M px | 0 | 0 | 0 | |
 | L (9 layers, 8 sources) | windows (2026-11-27), the caller's two refusals lifted: five with all 9 layers, three with the repeated-vertex layer, one base | 0 | 3 | 1/32 ft | 1.61M px, 485,429 modified; the 3 in one long channel's window |
 | Bald Eagle synthetic polygons | 4 cases | 0 | 0 | 0 | were 27-372 px, up to 5.06 ft |
+
+Known gaps (not parity):
+- **`E_ab78`** (terrain E, features 7 and 8 drawn together): 123 of 123
+  modified px differ, by up to 5.5 ft, from a reference pair that agrees with
+  itself. Three further native repeats disagree with that pair on the same
+  pixels (`2026-11-native-parity.md`, "Known gaps"). Not counted toward
+  parity.
+- **E whole terrain:** an envelope of <= 0.03125 ft (2 inner-bend ties), not
+  exact parity.
 
 Done: the base rule, control points, boundary-elevation polygons (control
 points, stored profiles, and now profiles sampled from the terrain), named and

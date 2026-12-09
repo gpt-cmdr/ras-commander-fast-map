@@ -48,7 +48,7 @@ which was derived from native outputs.
 | E, 2 boundary-elevation polygons | sampled boundary, SetIfHigher | 3,748 | 0 | 9 | 1/32 ft |
 | E, 4 boundary-elevation polygons with control points, one polygon per layer (4, 7, 8, 12) | perimeter + interior control points (existing rule) | 1,056 | 0 | 0 | 0 |
 | E, polygons 12 and 13 together as stored | control points | 622 | 0 | 0 | 0 |
-| E, polygons 4 / 7 / 8-9 together as stored | control points | 774 / 123 / 168 | 0 | 0 after excluding 774 / — / 61 unstable px; 7: repeats differ on all 123 px | — |
+| E, polygons 4 / 7 / 8-9 together as stored | control points | 774 / 123 / 168 | 0 | 0 after excluding 774 / — / 61 unstable px; 7 (`E_ab78`): known gap, not parity (see Known gaps) | — |
 | E writer polygon, 3 perimeter points (stored profile / deleted / plus an interior point / without the group `Type` attribute or `Elevations` dataset) | existing rule | 1,316 each | 0 | 0 | 0 |
 | K, six windows around profile-less channels | default ground-line profile | 278 | 0 | 0 | 0 |
 | K, 1.86M px window (profiled, bent and profile-less channels) | all | 122 | 0 | 0 | 0 |
@@ -225,7 +225,7 @@ disagree excluded). Worked from the interoperability study's section F
 | Bald Eagle, the sampled profile stored | stored profile | 610 | 0 | 0 (was 162) | 0 |
 | E, SetIfHigher boundary polygons | sampled boundary | 3,748 | 0 | 0 (was 9) | 0 |
 | E, other polygon windows and one-polygon layers (11 cases) | all polygon forms | 3,487 | 0 | 0 | 0 (E 4 and 8-9: 774 and 61 unstable px excluded) |
-| E, features 7-8 together | control points | 123 | 0 | 123 | 5.5 ft: the native race (repeats c and e equal the engine on all 123 px) |
+| E, features 7-8 together (`E_ab78`) | control points | 123 | 0 | 123 | 5.5 ft: known gap, not parity (see Known gaps) |
 | Writer polygons (6 variants) | existing rule | 1,316 each | 0 | 0 | 0 |
 | K, seven windows | default and stored ground-line profiles | 400 | 0 | 0 | 0 |
 | O1, O2 synthetic order layers | constant SetValue, 64 / 96 polygons | 299 / 192 | 0 | 0 (O1 was 28 under ID order) | 0 |
@@ -304,7 +304,7 @@ sampled and stored boundaries, the writer polygons, the O1 and O2 order
 layers, K's seven windows (staged with full masks: sparse masks blank the
 channel ends outside the window), L's other windows, three repeated-vertex
 windows and the NAD83(2011) window. Each case keeps its round-2 result (E
-features 7-8 together keep the native race). E whole terrain: 3 differences
+features 7-8 together, `E_ab78`, stay a known gap). E whole terrain: 3 differences
 with every variant (below).
 
 The engine now evaluates the query on the binary32 stations and values in
@@ -350,7 +350,7 @@ engine is unchanged.
 | L, all layers (5 windows) | 484,261 | 0 | 0 (was 3) | 0 |
 | L, repeated-vertex windows (3) and the NAD83(2011) window | 1,168 / 0 of 71,824 | 0 | 0 | 0 |
 | K, seven windows | 400 | 0 | 0 | 0 |
-| E, windows and one-polygon layers (14 cases) | 7,358 | 0 | 0 (excluding the features 7-8 native race, 123 px) | 0 |
+| E, windows and one-polygon layers (13 cases; `E_ab78` is a known gap, not counted) | 7,235 | 0 | 0 | 0 |
 | Bald Eagle sampled and stored boundaries (5 cases) | 2,441 | 0 | 0 | 0 |
 | Writer polygons (6 variants) | 1,316 each | 0 | 0 | 0 |
 | O1, O2 synthetic order layers | 299 / 192 | 0 | 0 | 0 |
@@ -501,7 +501,7 @@ unchanged, and the two pixels stay a known difference (question 3 below).
 | Case | Modified px | Mask | Value | Max |
 |---|---:|---:|---:|---|
 | E, whole terrain (1.14G px, all 6 layers) | 507,146 | 0 | 2 (was 3) | 1/32 ft (952 unstable px excluded) |
-| E, windows and one-polygon layers (14 cases) | 7,358 | 0 | 0 (excluding the features 7-8 native race, 123 px) | 0 |
+| E, windows and one-polygon layers (13 cases; `E_ab78` is a known gap, not counted) | 7,235 | 0 | 0 | 0 |
 | L, all layers (5 windows), 3 repeated-vertex windows, the NAD83(2011) window | 484,261 / 1,168 / 0 of 71,824 | 0 | 0 | 0 |
 | K, seven windows | 400 | 0 | 0 | 0 |
 | Bald Eagle sampled and stored boundaries (5 cases) | 2,441 | 0 | 0 | 0 |
@@ -634,7 +634,7 @@ uses `src/cp_quadtree.rs`, with one tree per layer built on first use.
 - On the perimeter, the first point in that order wins a station.
 
 A unit test pins the order: the stored-order winner loses. No retained case
-changed. E's features 7-8 keep the native race (123 px, native defect N-1);
+changed. E's features 7-8 (`E_ab78`, 123 px) stay a known gap, not parity;
 the engine's answer is the deterministic single-tree order.
 
 ### Results (round 5 build)
@@ -642,7 +642,7 @@ the engine's answer is the deterministic single-tree order.
 | Case | Modified px | Mask | Value | Max |
 |---|---:|---:|---:|---|
 | E, whole terrain (1.14G px, all 6 layers) | 507,146 | 0 | 2 | 1/32 ft (952 unstable px excluded) |
-| E, windows and one-polygon layers (14 cases) | 7,358 | 0 | 0 (excluding the features 7-8 native race, 123 px) | 0 |
+| E, windows and one-polygon layers (13 cases; `E_ab78` is a known gap, not counted) | 7,235 | 0 | 0 | 0 |
 | L, all layers (5 windows), 3 repeated-vertex windows, the NAD83(2011) window | 484,261 / 1,168 / 0 of 71,824 | 0 | 0 | 0 |
 | K, seven windows | 400 | 0 | 0 | 0 |
 | Bald Eagle sampled and stored boundaries (5 cases) | 2,441 | 0 | 0 | 0 |
@@ -656,7 +656,7 @@ Tests: `cargo test --release` gives 469 passed, 0 failed, 19 ignored;
 
 | Corpus | Status |
 |---|---|
-| E (whole) | 2 px at 1/32 ft: the two inner-bend ties (unresolved; L.2's rules are already in place) |
+| E (whole) | envelope <= 0.03125 ft: 2 of 507,146 modified px, the two inner-bend ties (unresolved; L.2's rules are already in place) |
 | K | exact (7 windows) |
 | L | exact (needs the 0.01 clamp tolerance; the strict test gives 3 px) |
 | Bald Eagle copy | exact |
@@ -804,3 +804,46 @@ the writer's 1/32 rounding the engine's value is within about 2e-7 ft of that
 tie. The `known_differences` text in `src/terrain_mods.rs` records the
 acceptance. Round 6's interoperability questions stay open for information
 only.
+
+## Known gaps (2026-12-08 review)
+
+Neither case below counts toward parity, here or in any other note.
+
+### `E_ab78`: terrain E, features 7 and 8 drawn together
+
+- **Difference.** All 123 of 123 modified px differ from the reference export
+  pair (`ref/E_ab78/mod_a.tif`, `mod_b.tif`), by up to 5.5 ft; 0 mask
+  differences (`sweep_r6.log`, label `E_ab78:r6`). The pair agree, so the
+  repeat-export rule excludes nothing (`unstable_excluded: 0`).
+- **Native repeat receipts.** Five retained HEC-RAS 7.0.1 exports of the same
+  window, each with its `.receipt.json`, under `ref/E_ab78/` in the parity
+  workspace (SHA-256 of the TIFFs):
+
+  | Export | SHA-256 | Pixels differing from `mod_a` (of 123 modified) | Max |
+  |---|---|---:|---:|
+  | `mod_a.tif` | `0758fd76533b521007fc4d95c1b4d30f0594869bd4161017a444567205166e40` | — | — |
+  | `mod_b.tif` | `0758fd76533b521007fc4d95c1b4d30f0594869bd4161017a444567205166e40` | 0 | 0 |
+  | `mod_c.tif` | `87f52a7e9a19820c4e4ce1e76ce3505a2446419a53fbc9ea8ddc536254ebe515` | 123 | 5.5 ft |
+  | `mod_d.tif` | `0f230888d803d6614276ddebdb4ae1f8a6584febf72704201c13edeb5cb7938a` | 123 | 4.96875 ft |
+  | `mod_e.tif` | `87f52a7e9a19820c4e4ce1e76ce3505a2446419a53fbc9ea8ddc536254ebe515` | 123 | 5.5 ft |
+
+  The base exports `base_a.tif` and `base_b.tif` are identical
+  (`8995daeb3994a5d8d2329cda7437c0a4b85526416145b53868b01b5df4d9b12e`).
+  Identical inputs gave three different native answers on exactly the
+  modified pixels. The engine output of this branch (2026-12-08 build) equals `mod_c` and `mod_e` on every pixel of the window, differs from `mod_d` on 56 px (max 0.71875 ft), and from `mod_a`/`mod_b` on the 123 modified px.
+- **Cause.** The repeats measure native non-repeatability on this window,
+  consistent with the control-point polygon race (native defect N-1). The
+  repeats do not identify which native answer is correct, and the parity
+  harness compares against the `mod_a`/`mod_b` pair only. The case therefore
+  stays a known gap, not parity, until a deterministic native reference (or a
+  harness that scores every retained repeat) exists.
+
+### Terrain E whole terrain (`E_full`): an envelope, not exact
+
+- **Bound: <= 0.03125 ft** (one 1/32 ft step). 0 mask differences and 2 value
+  differences out of 507,146 modified and 763,151,308 valid px
+  (1,138,828,365 px; 952 px where the two reference exports differ
+  excluded; `sweep_r6.log`, label `E_full:r6`).
+- Both differences are the inner-bend ties on levee side slopes (pixels
+  24127, 11789 and 24756, 12433), accepted on 2026-11-28 as a documented
+  known difference. They are reported as an envelope, not as exact parity.
