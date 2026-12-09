@@ -129,8 +129,10 @@ Known gaps (not parity):
 ### Effective terrain: review hardening
 
 - **Memory.** The stored stitch TIN's file lengths are checked against its
-  shapes, and its arrays and triangle index against `max_working_bytes`,
-  before anything is read; the arrays stream in without whole-file buffers.
+  shapes and its array sizes against `max_working_bytes` before anything is
+  read; the arrays stream in without whole-file buffers, and the triangle
+  index is built and checked against the remaining budget once both arrays
+  are read.
   The terrain profiler keeps at most 8 level-0 mask tiles per source and
   profiles whole perimeters within a working-memory allowance (it still never
   clips a profile to the output crop). Cached polygon TINs are released after

@@ -10,8 +10,13 @@
 //! - Insertion in feature-ID order. A point within 1e-4 of the grid's max edge (in practice the
 //!   extreme point of the limiting axis) grows the grid, rebuilds the root and re-inserts every
 //!   earlier point in traversal order, then the triggering point.
+//!   When the growth cannot advance a max edge (a step below half an ulp of the coordinate,
+//!   e.g. near 2^56), the grid stays as it is, the point joins its clamped edge bin, and the
+//!   tree is marked stalled: its queries then box-filter every item in traversal order, so
+//!   membership holds where the native resize would recurse without end.
 //! - Leaves split above 100 items when the spread (population SD, either axis) exceeds
 //!   min(1 % of the side, 0.1); children are upper-left, upper-right, lower-left, lower-right.
+//!   A leaf whose half side advances neither corner coordinate is not split.
 //! - The query returns the items of fully covered leaves first, then the box-filtered items of
 //!   partly covered leaves, each in traversal order and leaf insertion order.
 
@@ -121,7 +126,12 @@ fn insert(node: &mut Node, b: &Bounds, pts: &[[f64; 2]], id: u32) {
             let p = pts[id as usize];
             stats.add(p[0] - b.x0, p[1] - b.y0);
             let lim = (0.01 * b.side).min(0.1);
-            if items.len() + 1 > BIN_SIZE
+            let h = b.side * 0.5;
+            // Children that shrink on neither axis (a half side below half an ulp of both
+            // corner coordinates) could never separate the items: splitting would not end.
+            let divisible = b.x0 + h > b.x0 || b.y0 + h > b.y0;
+            if divisible
+                && items.len() + 1 > BIN_SIZE
                 && (Stats::sd(stats.sx, stats.sxx, stats.n) > lim
                     || Stats::sd(stats.sy, stats.syy, stats.n) > lim)
             {
@@ -159,6 +169,8 @@ pub struct QuadTree {
     side: f64,
     /// Occupied root bins by `(row, column)`: iteration is row-major traversal order.
     bins: BTreeMap<(usize, usize), Node>,
+    /// A resize could not advance a max edge: some item may lie outside its bin.
+    stalled: bool,
 }
 
 impl QuadTree {
@@ -208,6 +220,7 @@ impl QuadTree {
             cols,
             side,
             bins: BTreeMap::new(),
+            stalled: false,
         };
         for id in 0..t.pts.len() as u32 {
             t.insert(id);
@@ -257,16 +270,22 @@ impl QuadTree {
         let gx = dx < 0.0 || dx >= self.size_x() - 1e-4;
         let gy = dy < 0.0 || dy >= self.size_y() - 1e-4;
         if gx || gy {
+            let k = self.grow();
+            let step = k as f64 * self.side;
+            // A growth step below half an ulp of the edge leaves it where it is: replaying
+            // would meet the same point at the same edge again, without end.
+            if (gx && self.max_x + step <= self.max_x) || (gy && self.max_y + step <= self.max_y) {
+                self.stalled = true;
+                return self.insert_in_bin(id, dx, dy);
+            }
             let order = self.order();
             if gx {
-                let k = self.grow();
                 self.cols = self.cols.saturating_add(k);
-                self.max_x += k as f64 * self.side;
+                self.max_x += step;
             }
             if gy {
-                let k = self.grow();
                 self.rows = self.rows.saturating_add(k);
-                self.max_y += k as f64 * self.side;
+                self.max_y += step;
             }
             let (sx, sy) = (self.size_x(), self.size_y());
             self.side = if self.cols < self.rows {
@@ -281,6 +300,12 @@ impl QuadTree {
             self.insert(id);
             return;
         }
+        self.insert_in_bin(id, dx, dy);
+    }
+
+    /// Insert into the root bin at offset `(dx, dy)`, clamped to the grid (a stalled point
+    /// on or past the max edge joins the edge bin).
+    fn insert_in_bin(&mut self, id: u32, dx: f64, dy: f64) {
         let r = ((dy / self.side).floor() as usize).min(self.rows - 1);
         let c = ((dx / self.side).floor() as usize).min(self.cols - 1);
         let b = self.bounds(r, c);
@@ -291,6 +316,16 @@ impl QuadTree {
 
     /// Feature indices in the box `[x0, x1] x [y0, y1]`, in native query order.
     pub fn query(&self, x0: f64, x1: f64, y0: f64, y1: f64) -> Vec<u32> {
+        let inside = |i: &u32| {
+            let p = self.pts[*i as usize];
+            p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1
+        };
+        if self.stalled {
+            // Bin bounds no longer enclose every item: filter all of them.
+            let mut all = self.order();
+            all.retain(inside);
+            return all;
+        }
         let (mut full, mut part) = (Vec::new(), Vec::new());
         fn walk(n: &Node, b: &Bounds, q: [f64; 4], full: &mut Vec<u32>, part: &mut Vec<u32>) {
             let (bx1, by1) = (b.x0 + b.side, b.y0 + b.side);
@@ -320,10 +355,7 @@ impl QuadTree {
         }
         // Fully covered leaves first (over all bins), then the box-filtered partly covered
         // ones. Splitting per root bin instead fails p_cpend_t feature 9 (workstream R).
-        part.retain(|&i| {
-            let p = self.pts[i as usize];
-            p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1
-        });
+        part.retain(inside);
         full.extend(part);
         full
     }
@@ -380,6 +412,86 @@ mod tests {
         assert_eq!(t.bins.len(), 2);
         assert_eq!(t.query(-1.0, 1.0, -1.0, 1.0), vec![0, 1]);
         assert_eq!(t.query(0.0005, 1.0, 0.0005, 1.0), vec![1]);
+    }
+
+    #[test]
+    fn resize_that_cannot_advance_the_edge_stalls_instead_of_recursing() {
+        // 32 x 32 bins of side 1 at x = 2^56, where the ulp is 16: point 1 sits on both max
+        // edges; growing x by 2 bins rounds back to the same max_x, so the native replay
+        // would meet it again forever. The tree stalls and still answers every query.
+        let x = 2f64.powi(56);
+        let pts = vec![[x, 0.0], [x + 32.0, 32.0], [x + 16.0, 16.0]];
+        let t = QuadTree::new(pts.clone());
+        assert!(t.stalled);
+        assert_eq!(t.max_x, x + 32.0);
+        assert_eq!(t.query(x - 64.0, x + 64.0, -1.0, 64.0), vec![0, 2, 1]);
+        assert_eq!(t.query(x + 16.0, x + 64.0, 20.0, 64.0), vec![1]);
+        assert_eq!(t.query(x + 16.0, x + 16.0, 16.0, 16.0), vec![2]);
+        assert!(t.query(x + 48.0, x + 64.0, -1.0, 64.0).is_empty());
+        // 181 x 5 bins of side 0.2 over x .. x + 32 (max_x rounds to x + 32), y 0 .. 1.
+        // Point 1 grows y by 5 rows (it advances: side 32 / 181). Points 2..=201 sit on the
+        // max-x edge, whose growth (6 bins, about 1.06) cannot advance: they stall into bin
+        // (0, 180). Past 100 items that leaf splits on y alone (x no longer advances), twice:
+        // the 0.06 items (odd IDs) land in the upper-right grandchild, before the y = 0 items
+        // (even IDs). A stalled query box-filters the traversal order unsorted.
+        let mut many = vec![[x, 0.0], [x, 1.0]];
+        many.extend((0..200).map(|i| [x + 32.0, (i % 2) as f64 * 0.06]));
+        let t = QuadTree::new(many);
+        assert!(t.stalled);
+        assert_eq!((t.rows, t.cols), (10, 181));
+        let mut want = vec![0];
+        want.extend((3..=201).step_by(2));
+        want.extend((2..=200).step_by(2));
+        want.push(1);
+        assert_eq!(t.order(), want);
+        assert_eq!(t.query(x - 64.0, x + 64.0, -1.0, 64.0), want);
+        let upper: Vec<u32> = (3..=201).step_by(2).collect();
+        assert_eq!(t.query(x + 16.0, x + 64.0, 0.03, 0.5), upper);
+    }
+
+    #[test]
+    fn resize_on_each_axis_keeps_exact_query_order() {
+        // 32 x 32 bins of side 1 over (0, 0)-(32, 32). Points 0 and 1 share the leaf of bin
+        // (20, 5), in ID order; point 2 is in bin (3, 30), which traversal visits first.
+        // Point 3, the max-x point, grows x by two columns (side stays 34 / 34) and replays
+        // 2, 0, 1 before taking bin (0, 32). Point 4, the max-y point, grows y by two rows
+        // and replays 3, 2, 0, 1 before taking bin (32, 0).
+        let pts = vec![
+            [5.5, 20.5],
+            [5.25, 20.25],
+            [30.5, 3.5],
+            [32.0, 0.0],
+            [0.0, 32.0],
+        ];
+        let t = QuadTree::new(pts);
+        assert!(!t.stalled);
+        assert_eq!((t.rows, t.cols, t.side), (34, 34, 1.0));
+        assert_eq!(t.order(), vec![3, 2, 0, 1, 4]);
+        // Every bin fully covered: traversal order.
+        assert_eq!(t.query(-1.0, 35.0, -1.0, 35.0), vec![3, 2, 0, 1, 4]);
+        // Bin (3, 30) is fully covered; bins (0, 32) (x past 32.5) and (20, 5) (x before
+        // 5.3, y past 20.5) are partly covered: the full leaf comes first, then the partial
+        // ones in traversal order, box-filtered (point 1, x = 5.25, drops out).
+        assert_eq!(t.query(5.3, 32.5, -1.0, 20.5), vec![2, 3, 0]);
+        // A partly covered bin earlier in traversal follows a fully covered later one.
+        assert_eq!(t.query(5.0, 31.0, 3.2, 21.0), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn near_coincident_pair_with_far_outlier_allocates_only_occupied_bins() {
+        // The outlier (ID 0) sets a 45 x 22 grid of side 490 / 22 and, on the max-y edge,
+        // grows it by one row. The pair 0.001 apart shares bin (0, 0), before the
+        // outlier's bin in traversal: two occupied bins over a small grid.
+        let t = QuadTree::new(vec![[990.0, 490.0], [0.0, 0.0], [0.001, 0.001]]);
+        assert_eq!((t.rows, t.cols), (23, 45));
+        assert!(t.bins.len() <= 3);
+        assert_eq!(t.bins.len(), 2);
+        assert_eq!(t.order(), vec![1, 2, 0]);
+        assert_eq!(t.query(-1.0, 2000.0, -1.0, 2000.0), vec![1, 2, 0]);
+        // Bin (0, 0) is cut at x = 0.0005: the outlier's fully covered bin comes first,
+        // then the pair's bin box-filtered to point 2.
+        assert_eq!(t.query(0.0005, 2000.0, -1.0, 2000.0), vec![0, 2]);
+        assert_eq!(t.query(-1.0, 0.0005, -1.0, 0.0005), vec![1]);
     }
 
     #[test]

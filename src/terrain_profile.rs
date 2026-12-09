@@ -313,12 +313,17 @@ fn intersect(s: &Seg, e: &Seg, eps: f64) -> Option<(f64, f64, f64, f64)> {
 }
 
 /// `RasterizeSegment.ComputeCells`: the cells a segment passes, A to B.
-fn rasterize_segment(g: &RGrid, seg: &Seg, tol: f64, mut visit: impl FnMut(i32, i32)) {
+fn try_rasterize_segment(
+    g: &RGrid,
+    seg: &Seg,
+    tol: f64,
+    mut visit: impl FnMut(i32, i32) -> Result<(), crate::MapError>,
+) -> Result<(), crate::MapError> {
     let mut s = *seg;
     if (!g.roughly_contains(s.ax, s.ay, tol) || !g.roughly_contains(s.bx, s.by, tol))
         && !s.clip(g.min_x, g.max_x, g.min_y, g.max_y)
     {
-        return;
+        return Ok(());
     }
     let clamp = |v: i32, n: i32| {
         if v < 0 {
@@ -334,15 +339,14 @@ fn rasterize_segment(g: &RGrid, seg: &Seg, tol: f64, mut visit: impl FnMut(i32, 
     let (dc, dr) = (c1 - c0, r1 - r0);
     let (dx, dy) = (s.bx - s.ax, s.by - s.ay);
     if dc == 0 && dr == 0 {
-        visit(r0, c0);
-        return;
+        return visit(r0, c0);
     }
     if dc == 0 {
         let mut i = r0;
         loop {
-            visit(i, c0);
+            visit(i, c0)?;
             if i == r1 {
-                return;
+                return Ok(());
             }
             i += dr.signum();
         }
@@ -350,15 +354,15 @@ fn rasterize_segment(g: &RGrid, seg: &Seg, tol: f64, mut visit: impl FnMut(i32, 
     if dr == 0 {
         let mut j = c0;
         loop {
-            visit(r0, j);
+            visit(r0, j)?;
             if j == c1 {
-                return;
+                return Ok(());
             }
             j += dc.signum();
         }
     }
     let (mut c, mut r) = (c0, r0);
-    visit(r, c);
+    visit(r, c)?;
     while !(c == c1 && r == r1) {
         let ty = if dr > 0 {
             (g.cell_min_y(r) - s.ay) / dy
@@ -376,8 +380,9 @@ fn rasterize_segment(g: &RGrid, seg: &Seg, tol: f64, mut visit: impl FnMut(i32, 
         } else {
             c += dc.signum();
         }
-        visit(r, c);
+        visit(r, c)?;
     }
+    Ok(())
 }
 
 /// `RenderBlock.Interpolate` in binary32; `e2` = (a + b + c + d) * 0.5.
@@ -419,22 +424,32 @@ impl TileRef<'_> {
     }
 
     /// `ComputeProfilesOnTile` for one segment, unsorted, native order.
-    fn sample(&self, seg: &Seg, len: f64, start: f64, out: &mut Vec<Pt>) {
+    #[allow(clippy::too_many_arguments)]
+    fn sample(
+        &self,
+        seg: &Seg,
+        len: f64,
+        start: f64,
+        out: &mut Vec<Pt>,
+        used: u64,
+        budget: u64,
+        with_filter: bool,
+    ) -> Result<(), crate::MapError> {
         const TOL: f64 = 1e-7;
         let g = &self.grid;
         if g.roughly_contains(seg.ax, seg.ay, TOL)
             && let Some(z) = self.point(seg.ax, seg.ay)
         {
-            out.push((start as f32, z));
+            try_push_pt(out, (start as f32, z), used, budget, with_filter)?;
         }
         if g.roughly_contains(seg.bx, seg.by, TOL)
             && let Some(z) = self.point(seg.bx, seg.by)
         {
-            out.push(((start + len) as f32, z));
+            try_push_pt(out, ((start + len) as f32, z), used, budget, with_filter)?;
         }
-        rasterize_segment(g, seg, TOL, |r, c| {
+        try_rasterize_segment(g, seg, TOL, |r, c| {
             let Some((k, e2)) = self.corners(r, c) else {
-                return;
+                return Ok(());
             };
             let (x0, x1) = (g.cell_min_x(c), g.cell_max_x(c));
             let (y1, y0) = (g.cell_max_y(r), g.cell_min_y(r));
@@ -460,10 +475,17 @@ impl TileRef<'_> {
                     by: q.1,
                 };
                 if let Some((t1, t2, _, _)) = intersect(seg, &e, 1e-6) {
-                    out.push(((start + len * t1) as f32, (p.2 + (q.2 - p.2) * t2) as f32));
+                    try_push_pt(
+                        out,
+                        ((start + len * t1) as f32, (p.2 + (q.2 - p.2) * t2) as f32),
+                        used,
+                        budget,
+                        with_filter,
+                    )?;
                 }
             }
-        });
+            Ok(())
+        })
     }
 }
 
@@ -818,21 +840,28 @@ impl StitchTin {
             .map(|z| z as f32)
     }
 
-    /// `Tin.ComputeProfiles` with tolerance 0 along one polyline.
-    fn profile(&self, segs: &[Seg], lens: &[f64]) -> Vec<Pt> {
+    /// `Tin.ComputeProfiles` with tolerance 0 along one polyline, bounded by
+    /// `budget` (including space for the thinning buffers).
+    fn profile(&self, segs: &[Seg], lens: &[f64], budget: u64) -> Result<Vec<Pt>, crate::MapError> {
         let [emnx, emxx, emny, emxy] = self.extent;
         let mut out = Vec::new();
         let mut start = 0.0;
         for (seg, &len) in segs.iter().zip(lens) {
             if seg.mbr_overlaps(emnx, emxx, emny, emxy) {
-                rasterize_segment(&self.index, seg, 0.0, |r, c| {
+                try_rasterize_segment(&self.index, seg, 0.0, |r, c| {
                     for &t in &self.bins[(c + r * self.index.cols) as usize] {
                         let t = t as usize;
                         if let Some(z) = self.z(t, seg.ax, seg.ay) {
-                            out.push((start as f32, z as f32));
+                            try_push_pt(&mut out, (start as f32, z as f32), 0, budget, true)?;
                         }
                         if let Some(z) = self.z(t, seg.bx, seg.by) {
-                            out.push(((start + len) as f32, z as f32));
+                            try_push_pt(
+                                &mut out,
+                                ((start + len) as f32, z as f32),
+                                0,
+                                budget,
+                                true,
+                            )?;
                         }
                         let tri = self.triangles[t];
                         for (i0, i1) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
@@ -845,20 +874,27 @@ impl StitchTin {
                             };
                             if let Some((_, t2, x, y)) = intersect(seg, &e, 1e-6) {
                                 let d = ((seg.ax - x).powf(2.0) + (seg.ay - y).powf(2.0)).sqrt();
-                                out.push(((start + d) as f32, (p[2] + t2 * (q[2] - p[2])) as f32));
+                                try_push_pt(
+                                    &mut out,
+                                    ((start + d) as f32, (p[2] + t2 * (q[2] - p[2])) as f32),
+                                    0,
+                                    budget,
+                                    true,
+                                )?;
                             }
                         }
                     }
-                });
+                    Ok(())
+                })?;
             }
             start += len;
         }
         if out.is_empty() {
-            return out;
+            return Ok(out);
         }
         let cap = grown_capacity(out.len());
         sort_by_station(&mut out, cap);
-        filter(&out, 0.0)
+        Ok(filter(&out, 0.0))
     }
 }
 
@@ -887,6 +923,91 @@ const SLOT_BYTES: u64 =
 
 fn profile_budget() -> crate::MapError {
     crate::MapError::Budget("terrain profiles exceed max_working_bytes".into())
+}
+
+fn next_vec_cap(len: usize) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        (len as u64).next_power_of_two().max(4)
+    }
+}
+
+fn vec_grow_cap(old_cap: usize, new_len: usize) -> u64 {
+    if new_len <= old_cap {
+        old_cap as u64
+    } else {
+        (old_cap as u64)
+            .saturating_mul(2)
+            .max(new_len as u64)
+            .max(4)
+    }
+}
+
+/// Worst-case extra bytes held simultaneously during `filter(p, tol)`
+/// (`keep: Vec<usize>` plus the collected output `Vec<Pt>`), on top of `p`.
+fn filter_peak_bytes(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    next_vec_cap(len)
+        .saturating_mul(size_of::<usize>() as u64)
+        .saturating_add((len as u64).saturating_mul(PT_BYTES))
+}
+
+/// Check buffer growth (and optional `filter` peak) against `budget - used`
+/// before appending one point.
+fn try_push_pt(
+    out: &mut Vec<Pt>,
+    pt: Pt,
+    used: u64,
+    budget: u64,
+    with_filter: bool,
+) -> Result<(), crate::MapError> {
+    let new_len = out.len() + 1;
+    let growing = new_len > out.capacity();
+    let new_cap = vec_grow_cap(out.capacity(), new_len);
+    let after = new_cap.saturating_mul(PT_BYTES);
+    let peak_growth = if growing {
+        after.saturating_add((out.capacity() as u64).saturating_mul(PT_BYTES))
+    } else {
+        after
+    };
+    let peak_filter = if with_filter {
+        after.saturating_add(filter_peak_bytes(new_len))
+    } else {
+        after
+    };
+    if used.saturating_add(peak_growth.max(peak_filter)) > budget {
+        return Err(profile_budget());
+    }
+    out.push(pt);
+    Ok(())
+}
+
+/// Check peak bytes while `dst.extend(src)` runs (old + new `dst` allocation
+/// on growth, plus `src` still live) against `budget - used`.
+fn check_extend_pts(
+    dst: &[Pt],
+    dst_cap: usize,
+    src_len: usize,
+    src_cap: usize,
+    used: u64,
+    budget: u64,
+) -> Result<(), crate::MapError> {
+    let new_len = dst.len().saturating_add(src_len);
+    let growing = new_len > dst_cap;
+    let new_cap = vec_grow_cap(dst_cap, new_len);
+    let dst_peak = new_cap.saturating_mul(PT_BYTES).saturating_add(if growing {
+        (dst_cap as u64).saturating_mul(PT_BYTES)
+    } else {
+        0
+    });
+    let src_bytes = (src_cap as u64).saturating_mul(PT_BYTES);
+    if used.saturating_add(dst_peak).saturating_add(src_bytes) > budget {
+        return Err(profile_budget());
+    }
+    Ok(())
 }
 
 fn tile_grid(l: &TileLattice) -> RGrid {
@@ -928,7 +1049,8 @@ impl<'a> TerrainSampler<'a> {
         reserved: u64,
     ) -> Result<Vec<Pt>, crate::MapError> {
         let budget = self.budget.saturating_sub(reserved);
-        let segments = (line.len() as u64).saturating_mul(SEG_BYTES);
+        let n_segs = line.len().saturating_sub(1);
+        let segments = (n_segs as u64).saturating_mul(SEG_BYTES);
         if segments > budget {
             return Err(profile_budget());
         }
@@ -946,48 +1068,75 @@ impl<'a> TerrainSampler<'a> {
         let mut prof: Vec<Pt> = Vec::new();
         let mut cap = 0;
         let thin = !tol.is_nan() && tol > 0.0;
-        // Bytes held: segments, the profile so far, and per source its tile
-        // lists and new samples.
-        let held = |prof: usize, lists: u64, add: usize| {
-            segments
-                .saturating_add((prof as u64).saturating_mul(PT_BYTES))
-                .saturating_add(lists)
-                .saturating_add((add as u64).saturating_mul(PT_BYTES))
-        };
         for src in &self.sources {
             let tiles = tile_grid(&src.tiles());
             let mut slot: std::collections::HashMap<i32, usize> = Default::default();
             let mut lists: Vec<(i32, Vec<(usize, f64)>)> = Vec::new();
-            let mut entries = 0_u64;
+            let mut entry_cap_bytes = 0_u64;
+            let prof_bytes = (prof.capacity() as u64).saturating_mul(PT_BYTES);
             let max_index = tiles.cell_count() as i64 - 1;
             let mut start = 0.0;
             for (i, seg) in segs.iter().enumerate() {
                 let mut s = *seg;
                 if s.clip(tiles.min_x, tiles.max_x, tiles.min_y, tiles.max_y) {
-                    rasterize_segment(&tiles, &s, 0.0, |r, c| {
+                    try_rasterize_segment(&tiles, &s, 0.0, |r, c| {
                         let n = c + r * tiles.cols;
                         if n < 0 || n as i64 > max_index {
-                            return;
+                            return Ok(());
                         }
-                        let k = *slot.entry(n).or_insert_with(|| {
-                            lists.push((n, Vec::new()));
-                            lists.len() - 1
-                        });
+                        let existing = slot.get(&n).copied();
+                        let new_lists_cap = if existing.is_none() {
+                            vec_grow_cap(lists.capacity(), lists.len() + 1)
+                        } else {
+                            lists.capacity() as u64
+                        };
+                        let (old_inner_cap, new_inner_cap) = match existing {
+                            Some(k) => (
+                                lists[k].1.capacity() as u64,
+                                vec_grow_cap(lists[k].1.capacity(), lists[k].1.len() + 1),
+                            ),
+                            None => (0, 4),
+                        };
+                        let next_entry_cap_bytes = entry_cap_bytes
+                            .saturating_sub(old_inner_cap.saturating_mul(ENTRY_BYTES))
+                            .saturating_add(new_inner_cap.saturating_mul(ENTRY_BYTES));
+                        let list_peak = new_lists_cap
+                            .saturating_mul(SLOT_BYTES)
+                            .saturating_add(next_entry_cap_bytes);
+                        if segments
+                            .saturating_add(prof_bytes)
+                            .saturating_add(list_peak)
+                            > budget
+                        {
+                            return Err(profile_budget());
+                        }
+                        let k = match existing {
+                            Some(k) => k,
+                            None => {
+                                let k = lists.len();
+                                slot.insert(n, k);
+                                lists.push((n, Vec::new()));
+                                k
+                            }
+                        };
+                        let before_cap = lists[k].1.capacity() as u64;
                         lists[k].1.push((i, start));
-                        entries += 1;
-                    });
+                        let after_cap = lists[k].1.capacity() as u64;
+                        entry_cap_bytes = entry_cap_bytes
+                            .saturating_sub(before_cap.saturating_mul(ENTRY_BYTES))
+                            .saturating_add(after_cap.saturating_mul(ENTRY_BYTES));
+                        Ok(())
+                    })?;
                 }
                 start += lens[i];
-                let list_bytes = (lists.len() as u64)
-                    .saturating_mul(SLOT_BYTES)
-                    .saturating_add(entries.saturating_mul(ENTRY_BYTES));
-                if held(cap.max(prof.len()), list_bytes, 0) > budget {
-                    return Err(profile_budget());
-                }
             }
-            let list_bytes = (lists.len() as u64)
-                .saturating_mul(SLOT_BYTES)
-                .saturating_add(entries.saturating_mul(ENTRY_BYTES));
+            drop(slot);
+            let list_bytes = (lists.capacity() as u64)
+                .saturating_mul(size_of::<(i32, Vec<(usize, f64)>)>() as u64)
+                .saturating_add(entry_cap_bytes);
+            let base_used = segments
+                .saturating_add(prof_bytes)
+                .saturating_add(list_bytes);
             let mut add: Vec<Pt> = Vec::new();
             for (n, list) in &lists {
                 let (r, c) = (n / tiles.cols, n % tiles.cols);
@@ -999,7 +1148,17 @@ impl<'a> TerrainSampler<'a> {
                 };
                 for &(i, st) in list {
                     let mut piece = Vec::new();
-                    tile.sample(&segs[i], lens[i], st, &mut piece);
+                    let used_for_piece =
+                        base_used.saturating_add((add.capacity() as u64).saturating_mul(PT_BYTES));
+                    tile.sample(
+                        &segs[i],
+                        lens[i],
+                        st,
+                        &mut piece,
+                        used_for_piece,
+                        budget,
+                        thin,
+                    )?;
                     if piece.is_empty() {
                         continue;
                     }
@@ -1008,47 +1167,80 @@ impl<'a> TerrainSampler<'a> {
                     if thin {
                         piece = filter(&piece, tol);
                     }
+                    check_extend_pts(
+                        &add,
+                        add.capacity(),
+                        piece.len(),
+                        piece.capacity(),
+                        base_used,
+                        budget,
+                    )?;
                     add.extend(piece);
-                    if held(cap.max(prof.len()), list_bytes, add.capacity()) > budget {
-                        return Err(profile_budget());
-                    }
                 }
             }
+            drop(lists);
             if !add.is_empty() {
                 cap = add_range_capacity(cap, prof.len(), add.len());
+                check_extend_pts(
+                    &prof,
+                    prof.capacity(),
+                    add.len(),
+                    add.capacity(),
+                    segments,
+                    budget,
+                )?;
                 prof.extend(add);
             }
         }
         if let Some(tin) = self.stitch {
-            let add = tin.profile(&segs, &lens);
+            let prof_bytes = (prof.capacity() as u64).saturating_mul(PT_BYTES);
+            let stitch_budget = budget.saturating_sub(segments.saturating_add(prof_bytes));
+            let add = tin.profile(&segs, &lens, stitch_budget)?;
             if !add.is_empty() {
                 self.stitch_hit
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 cap = add_range_capacity(cap, prof.len(), add.len());
-                if held(cap.max(prof.len() + add.len()), 0, 0) > budget {
-                    return Err(profile_budget());
-                }
+                check_extend_pts(
+                    &prof,
+                    prof.capacity(),
+                    add.len(),
+                    add.capacity(),
+                    segments,
+                    budget,
+                )?;
                 prof.extend(add);
                 sort_by_station(&mut prof, cap);
             }
         }
+        drop(segs);
+        drop(lens);
         // End stations, sort, thin.
         let mut cap = cap.max(prof.len());
         sort_by_station(&mut prof, cap);
         if !prof.is_empty() {
             let (first, last) = (prof[0], prof[prof.len() - 1]);
             if (last.0 as f64 - total).abs() > 0.001 {
-                prof.push((total as f32, last.1));
+                try_push_pt(&mut prof, (total as f32, last.1), 0, budget, thin)?;
             }
             if (first.0 as f64).abs() > 0.001 {
-                prof.push((0.0, first.1));
+                try_push_pt(&mut prof, (0.0, first.1), 0, budget, thin)?;
             }
         }
         while cap < prof.len() {
             cap = if cap == 0 { 4 } else { cap * 2 };
         }
         sort_by_station(&mut prof, cap);
-        Ok(if thin { filter(&prof, tol) } else { prof })
+        if thin {
+            let peak = (prof.capacity() as u64)
+                .saturating_mul(PT_BYTES)
+                .saturating_add(filter_peak_bytes(prof.len()));
+            if peak > budget {
+                return Err(profile_budget());
+            }
+            Ok(filter(&prof, tol))
+        } else {
+            Ok(prof)
+        }
     }
 
     /// `ComputePointElevations(useObstructions = false)` at one point.
@@ -1221,5 +1413,79 @@ mod tests {
         let mut v: Vec<Pt> = vec![(1.0, 0.0), (0.0, 1.0), (1.0, 2.0), (0.0, 3.0)];
         sort_by_station(&mut v, 4);
         assert_eq!(v, vec![(0.0, 1.0), (0.0, 3.0), (1.0, 0.0), (1.0, 2.0)]);
+    }
+
+    #[test]
+    fn raster_profile_peak_budget_covers_live_buffers_and_thinning() {
+        // Wavy terrain so Douglas-Peucker keeps many points: the final
+        // thinned profile alone is smaller than the peak held while `prof`,
+        // `add`, and the thinning buffers coexist.
+        let src = Plane {
+            f: |x, y| ((x * 0.7).sin() * 5.0 + (y * 0.5).cos() * 3.0) as f32,
+            n: 200,
+        };
+        let line = [[10.0, 10.0], [190.0, 10.0], [190.0, 190.0]];
+        let full = TerrainSampler::new(vec![&src], None, u64::MAX)
+            .profile(&line, 0.01, 0)
+            .unwrap();
+        assert!(full.len() > 100);
+        // Enough for the final output vector alone, but not for simultaneous
+        // piece/add/prof growth and thinning buffers.
+        let output_only = (full.len() as u64) * PT_BYTES + 2 * SEG_BYTES + 256;
+        assert!(matches!(
+            TerrainSampler::new(vec![&src], None, output_only).profile(&line, 0.01, 0),
+            Err(crate::MapError::Budget(_))
+        ));
+        // Find the exact passing threshold and verify the output is bit-exact.
+        let (mut lo, mut hi) = (output_only, 1 << 20);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if TerrainSampler::new(vec![&src], None, mid)
+                .profile(&line, 0.01, 0)
+                .is_ok()
+            {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        assert!(lo > output_only);
+        assert_eq!(
+            TerrainSampler::new(vec![&src], None, lo)
+                .profile(&line, 0.01, 0)
+                .unwrap(),
+            full
+        );
+        assert!(matches!(
+            TerrainSampler::new(vec![&src], None, lo - 1).profile(&line, 0.01, 0),
+            Err(crate::MapError::Budget(_))
+        ));
+    }
+
+    #[test]
+    fn stitch_profile_enforces_budget_before_raw_sample_growth() {
+        // 256 coplanar overlapping triangles over [0, 100] x [0, 100] at z = 5.
+        // Thinning collapses the profile to 2 points (16 bytes), while the
+        // raw sample pass pushes hundreds of duplicate points per bin.
+        let pts = vec![
+            [0.0, 0.0, 5.0, 1.0],
+            [100.0, 0.0, 5.0, 1.0],
+            [0.0, 100.0, 5.0, 1.0],
+        ];
+        let tris = vec![[0, 1, 2]; 256];
+        let tin = StitchTin::new(pts, tris).unwrap();
+        let line = [[10.0, 10.0], [50.0, 10.0], [50.0, 50.0], [10.0, 10.0]];
+        let full_sampler = TerrainSampler::new(Vec::new(), Some(&tin), u64::MAX);
+        let full = full_sampler.profile(&line, 0.01, 0).unwrap();
+        assert!(full_sampler.stitch_used());
+        assert_eq!(full.len(), 2);
+        // Far larger than the 2-point thinned result, yet below the raw sample
+        // peak: must return Budget before collecting all raw samples.
+        let tight = TerrainSampler::new(Vec::new(), Some(&tin), 2048);
+        assert!(matches!(
+            tight.profile(&line, 0.01, 0),
+            Err(crate::MapError::Budget(_))
+        ));
+        assert!(!tight.stitch_used());
     }
 }

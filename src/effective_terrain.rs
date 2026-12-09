@@ -1640,6 +1640,7 @@ fn apply_modifications(
     grid: &Grid,
     values: &mut [f32],
     version: crate::terrain_mods::RasVersion,
+    budget: u64,
 ) -> Result<(Value, bool), MapError> {
     let layers = &req.modification_layers;
     if version != crate::terrain_mods::RasVersion::V7_0_1
@@ -1650,9 +1651,6 @@ fn apply_modifications(
             false,
         ));
     }
-    let budget = req
-        .max_working_bytes
-        .saturating_sub((values.len() as u64).saturating_mul(4));
     let stitch = read_stitch_tin(
         req.stitch_tin.as_ref(),
         base,
@@ -1952,14 +1950,25 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             )));
         }
         let values = vec![NODATA; grid.width * grid.height];
+        // Both the output grid and the live source block caches stay resident
+        // while stored-map modifications run; composition flags are dropped
+        // before `apply_modifications`.
+        let mod_budget = req
+            .max_working_bytes
+            .saturating_sub(out_bytes)
+            .saturating_sub(caches);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(req.threads)
             .build()
             .map_err(|e| MapError::Internal(format!("thread pool: {e}")))?;
         if sources.len() > 1 {
-            return stored_map_multi(req, base, &sources, grid, values, &pool, started);
+            return stored_map_multi(
+                req, base, &sources, grid, values, mod_budget, &pool, started,
+            );
         }
-        return stored_map(req, base, &sources, grid, values, &pool, started);
+        return stored_map(
+            req, base, &sources, grid, values, mod_budget, &pool, started,
+        );
     }
     let threads = req.threads as u64;
     // Reserve actual cache ceilings (including the per-source floor), source
@@ -2322,14 +2331,15 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
     } else {
         0
     };
-    let mut boundary = |ring: &[[f64; 2]], units| {
+    let mut boundary = |ring: &[[f64; 2]], units, cached_tins: u64| {
         let retained = req
             .stitch_tin
             .as_ref()
             .map(BoundaryStitch::memory)
             .transpose()?
             .unwrap_or(0)
-            .saturating_add(profiler_reserved);
+            .saturating_add(profiler_reserved)
+            .saturating_add(cached_tins);
         let scratch = boundary_budget_bytes
             .checked_sub(retained)
             .and_then(|bytes| bytes.checked_sub(8 * 1024 + (TILE * TILE * 4) as u64))
@@ -2573,12 +2583,14 @@ fn lattice_offset(t: &NativeTerrain, grid: &Grid) -> Result<(usize, usize), Stri
 /// source's depth. One terrain cannot hold both; this composition gives the
 /// lower source's terrain there (measured: 92 of 95 residual pixels in two
 /// 6.87M-pixel experiments).
+#[allow(clippy::too_many_arguments)]
 fn stored_map_multi(
     req: &Request,
     base: &Path,
     sources: &[SourceData],
     grid: Grid,
     mut values: Vec<f32>,
+    mod_budget: u64,
     pool: &rayon::ThreadPool,
     started: Instant,
 ) -> Result<Effective, MapError> {
@@ -2685,7 +2697,8 @@ fn stored_map_multi(
     drop(drawn_by);
     let sample_seconds = started.elapsed().as_secs_f64();
     let mods_started = Instant::now();
-    let (mods, stitch_used) = apply_modifications(req, base, sources, &grid, &mut values, version)?;
+    let (mods, stitch_used) =
+        apply_modifications(req, base, sources, &grid, &mut values, version, mod_budget)?;
     let mods_seconds = mods_started.elapsed().as_secs_f64();
     let valid = values.iter().filter(|v| **v != NODATA).count() as u64;
     let report = json!({
@@ -2719,12 +2732,14 @@ fn stored_map_multi(
 
 /// The stored-map basis (module docs): the source's cells, the modifications
 /// on the export lattice, no rounding; written on the source's GeoTIFF grid.
+#[allow(clippy::too_many_arguments)]
 fn stored_map(
     req: &Request,
     base: &Path,
     sources: &[SourceData],
     lattice: Grid,
     mut values: Vec<f32>,
+    mod_budget: u64,
     pool: &rayon::ThreadPool,
     started: Instant,
 ) -> Result<Effective, MapError> {
@@ -2766,8 +2781,15 @@ fn stored_map(
     let sample_seconds = started.elapsed().as_secs_f64();
     let mods_started = Instant::now();
     let version = crate::terrain_mods::RasVersion::parse(req.hecras_version.as_deref())?;
-    let (mods, stitch_used) =
-        apply_modifications(req, base, sources, &lattice, &mut values, version)?;
+    let (mods, stitch_used) = apply_modifications(
+        req,
+        base,
+        sources,
+        &lattice,
+        &mut values,
+        version,
+        mod_budget,
+    )?;
     let mods_seconds = mods_started.elapsed().as_secs_f64();
     let valid = values.iter().filter(|v| **v != NODATA).count() as u64;
     let grid = Grid {
@@ -3188,6 +3210,68 @@ mod tests {
             t
         });
         assert!(compute(&req, &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stored_map_profiler_deducts_live_source_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "effective-terrain-stored-cache-budget-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 512 x 512 stored map: 1 MiB output plus a 1 MiB source block cache
+        // floor and 512 KiB of profiler mask cache. Under a 3 MiB request limit,
+        // only 512 KiB remain for the stitch TIN; a ~781 KiB point array must
+        // be refused, and must succeed once the limit rises to 4 MiB.
+        write_geotiff(
+            &dir.join("src.tif"),
+            Effective {
+                grid: Grid {
+                    origin_x: 0.0,
+                    origin_y: 512.0,
+                    cell_size: 1.0,
+                    width: 512,
+                    height: 512,
+                },
+                values: vec![100.0; 512 * 512],
+                report: Value::Null,
+            },
+            2277,
+        )
+        .unwrap();
+        let mask = vec![1_u8; 4 * TILE * TILE];
+        std::fs::write(dir.join("src.mask"), mask).unwrap();
+        let mut pts = vec![[0.0, 0.0, 10.0, 1.0]; 25_000];
+        pts[0] = [-50.0, -50.0, 7.0, 1.0];
+        pts[1] = [600.0, -50.0, 7.0, 1.0];
+        pts[2] = [-50.0, 600.0, 7.0, 1.0];
+        let stitch = stitch_files(&dir, "stitch", &pts, &[[0, 1, 2]]);
+        let request = |max_working_bytes: u64| -> Request {
+            let mut req: Request = serde_json::from_value(json!({
+                "schema": SCHEMA,
+                "basis": BASIS_STORED_MAP,
+                "epsg": 2277,
+                "crs_identity": {"kind": "epsg"},
+                "sources": [{"path": "src.tif", "mask": {"path": "src.mask", "dtype": "|u1", "shape": [4, 65536]}}],
+                "threads": 1,
+                "max_working_bytes": max_working_bytes,
+                "modifications": 1,
+                "modification_layers": [{
+                    "kind": "ground_line", "name": "g", "priority": 0, "subtype": "levee",
+                    "features": [{"elevation_type": "SetValue", "top_width": 2.0, "left_slope": 1.0,
+                                  "right_slope": 1.0, "max_reach": 4.0,
+                                  "points": [[10.0, 100.0], [50.0, 100.0]], "profile": []}]
+                }]
+            }))
+            .unwrap();
+            req.stitch_tin = Some(stitch.clone());
+            req
+        };
+        let err = compute(&request(3 << 20), &dir).err().unwrap();
+        assert!(matches!(err, MapError::Budget(_)), "{err}");
+        let ok = compute(&request(4 << 20), &dir).unwrap();
+        assert_eq!(ok.report["basis"], BASIS_STORED_MAP);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

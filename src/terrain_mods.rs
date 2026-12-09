@@ -492,7 +492,7 @@ pub fn method_record() -> Value {
                                                         "requires": "unnamed features without layer controls; the stored elevation is constant and does not require a terrain sampler"},
                              "short_profiles": {"basis": "export", "sources": 1, "downsample_factor": 1,
                                                 "length_units": "feet", "rules": ["6.6", "7.0.1"],
-                                                "requires": "unnamed features and no layer controls; one stored station is constant, an empty profile samples both ends from level zero (6.6 rule; the 7.0.1 rule takes the terrain profiler's default profile, also with sample_terrain_boundaries); never reads the stitch TIN"},
+                                                "requires": "unnamed features and no layer controls; one stored station is constant; an empty profile samples both ends from level zero without reading the stitch TIN under the 6.6 rule, and takes the terrain profiler's default profile (opening supplied stitch files and consulting them outside valid source blocks, also with sample_terrain_boundaries) under the 7.0.1 rule"},
                              "control_points": "layer control_points within the feature's elev_pt_tolerance of an unnamed centerline set the profile",
                              "named_system_6_6": {"release": "6.6", "measured_beta_releases": ["6.7 Beta 4", "6.7 Beta 5"],
                                                   "basis": "export", "sources": 1, "downsample_factor": 1,
@@ -2905,6 +2905,34 @@ fn has_perimeter_control(
         })
 }
 
+/// Whether a polygon's stored perimeter profile spans more than its perimeter
+/// (the refusal of [`perimeter_points`]).
+fn stored_profile_longer_than_perimeter(f: &Polygon) -> bool {
+    if f.profile.len() < 2 {
+        return false;
+    }
+    let mut ring: Vec<Pm> = f.rings[0].iter().map(|p| Pm::xy(p[0], p[1])).collect();
+    let (a, b) = (ring[0], ring[ring.len() - 1]);
+    if !(a.x == b.x && a.y == b.y) {
+        ring.push(a);
+    }
+    let len0 = length(&ring);
+    let mut min_s = f32::INFINITY;
+    let mut max_s = f32::NEG_INFINITY;
+    for p in &f.profile {
+        let s = p[0] as f32;
+        if s.is_finite() {
+            min_s = min_s.min(s);
+            max_s = max_s.max(s);
+        }
+    }
+    if !min_s.is_finite() || !max_s.is_finite() || min_s >= max_s {
+        return false;
+    }
+    let plen = (max_s - min_s) as f64;
+    (len0 - plen).abs() > 0.01 && plen > len0
+}
+
 /// The release refusals of [`polygon_tin`], checked for every polygon that
 /// needs a TIN whether or not it reaches the output grid, so that a request
 /// is refused (or not) independently of its crop.
@@ -2935,6 +2963,10 @@ fn polygon_release_check(
         } else {
             None
         }
+    } else if !f.profile.is_empty() && stored_profile_longer_than_perimeter(f) {
+        Some(MapError::Unsupported(format!(
+            "polygon layer {name:?}: a perimeter profile longer than the perimeter is not qualified"
+        )))
     } else {
         None
     };
@@ -2998,6 +3030,7 @@ fn polygon_tin(
     let cum = cumulative(&ring);
     let mut pf: Profile = Vec::new();
     let mut point_limit = None;
+    let mut explicit_boundary = false;
     let mut stations: Vec<f64> = Vec::new();
     let mut mass: Vec<[f64; 3]> = Vec::new();
     let mut on_perimeter = 0;
@@ -3047,7 +3080,7 @@ fn polygon_tin(
                     "polygon layer {name:?}: perimeter exceeds Float32 station range"
                 )));
             }
-            let (profile, budget) = sample(&f.rings[0], units)?;
+            let (profile, budget) = sample(&f.rings[0], units, retained)?;
             pf = profile;
             if pf.is_empty() {
                 return Err(MapError::Unsupported(format!(
@@ -3056,11 +3089,8 @@ fn polygon_tin(
             }
             const BYTES_PER_TIN_POINT: u64 = 1024;
             let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
-            // Cached TINs of the layer stay alive while this one is built.
-            let limit = (budget
-                .saturating_sub(profile_bytes)
-                .saturating_sub(retained)
-                / BYTES_PER_TIN_POINT)
+            // `budget` is already net of `retained` (deducted before sampling).
+            let limit = (budget.saturating_sub(profile_bytes) / BYTES_PER_TIN_POINT)
                 .min(i32::MAX as u64 / 4) as usize;
             let planned = ring
                 .len()
@@ -3071,6 +3101,7 @@ fn polygon_tin(
                 return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
             }
             point_limit = Some(limit);
+            explicit_boundary = true;
         } else if f.profile.is_empty() {
             if !total.is_finite() || total > f32::MAX as f64 {
                 return Err(MapError::Unsupported(format!(
@@ -3078,7 +3109,7 @@ fn polygon_tin(
                 )));
             }
             if let Some(sample) = boundary_sampler.as_deref_mut() {
-                let (profile, budget) = sample(&f.rings[0], units)?;
+                let (profile, budget) = sample(&f.rings[0], units, retained)?;
                 pf = profile;
                 if pf.is_empty() {
                     return Err(MapError::Unsupported(format!(
@@ -3087,11 +3118,8 @@ fn polygon_tin(
                 }
                 const BYTES_PER_TIN_POINT: u64 = 1024;
                 let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
-                // Cached TINs of the layer stay alive while this one is built.
-                let limit = (budget
-                    .saturating_sub(profile_bytes)
-                    .saturating_sub(retained)
-                    / BYTES_PER_TIN_POINT)
+                // `budget` is already net of `retained` (deducted before sampling).
+                let limit = (budget.saturating_sub(profile_bytes) / BYTES_PER_TIN_POINT)
                     .min(i32::MAX as u64 / 4) as usize;
                 let planned = ring
                     .len()
@@ -3102,6 +3130,7 @@ fn polygon_tin(
                     return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
                 }
                 point_limit = Some(limit);
+                explicit_boundary = true;
             } else {
                 // RAS Mapper samples the unmodified terrain along the perimeter
                 // (its terrain profiler, filter tolerance 0.01 in any units),
@@ -3114,11 +3143,29 @@ fn polygon_tin(
                 };
                 let line: Vec<[f64; 2]> = ring.iter().map(|p| [p.x, p.y]).collect();
                 let sampled = sampler.profile(&line, 0.01, retained)?;
+                drop(line);
                 if sampled.len() < 2 {
                     return Err(MapError::Unsupported(format!(
                         "polygon layer {name:?}: boundary elevations sampled from the terrain: the perimeter has no terrain data"
                     )));
                 }
+                const BYTES_PER_TIN_POINT: u64 = 1024;
+                let profile_bytes = (sampled.capacity() as u64).saturating_mul(8);
+                let limit = (sampler
+                    .budget
+                    .saturating_sub(retained)
+                    .saturating_sub(profile_bytes)
+                    / BYTES_PER_TIN_POINT)
+                    .min(i32::MAX as u64 / 4) as usize;
+                let planned = ring
+                    .len()
+                    .saturating_add(sampled.len())
+                    .saturating_add(mass.len())
+                    .saturating_add(8);
+                if planned > limit {
+                    return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
+                }
+                point_limit = Some(limit);
                 sampled_profile = Some(sampled);
             }
         } else {
@@ -3143,7 +3190,7 @@ fn polygon_tin(
     }
     sort_stations(&mut pf);
     let ftol = if si { 0.01_f32 * 0.3048 } else { 0.01_f32 };
-    let pf = if point_limit.is_some() {
+    let pf = if explicit_boundary {
         pf
     } else {
         profile_filter(&pf, ftol)
@@ -3160,7 +3207,7 @@ fn polygon_tin(
         Err(error) if error.0 == export_tin::PERIMETER_POINT_BUDGET => {
             Err(MapError::Budget(error.0.into()))
         }
-        Err(error) if point_limit.is_some() => Err(MapError::Unsupported(format!(
+        Err(error) if explicit_boundary => Err(MapError::Unsupported(format!(
             "polygon layer {name:?}: sampled perimeter TIN: {}",
             error.0
         ))),
@@ -3926,7 +3973,7 @@ pub(crate) fn apply_sampled(
 }
 
 pub(crate) type BoundarySampler<'a> =
-    dyn FnMut(&[[f64; 2]], LengthUnits) -> Result<(Profile, u64), MapError> + 'a;
+    dyn FnMut(&[[f64; 2]], LengthUnits, u64) -> Result<(Profile, u64), MapError> + 'a;
 
 pub(crate) type GroundLineSampler<'a> = dyn FnMut([[f64; 2]; 2]) -> Result<[f64; 2], MapError> + 'a;
 
@@ -4261,6 +4308,7 @@ pub(crate) fn apply_version_with_samplers(
                 by_row.sort_by_key(|&i| span(i).0);
                 let mut next = 0;
                 let mut active: Vec<u32> = Vec::new();
+                let mut col_active: Vec<u32> = Vec::new();
                 let mut candidates: Vec<u32> = Vec::new();
                 // Bytes of the cached TINs, charged against each new build.
                 let mut retained = 0_u64;
@@ -4270,15 +4318,20 @@ pub(crate) fn apply_version_with_samplers(
                         next += 1;
                     }
                     active.retain(|&i| span(i).1 >= l);
+                    active.sort_unstable_by_key(|&i| span(i).2);
+                    let mut col_next = 0;
+                    col_active.clear();
                     for m in 0..tiles.tx {
                         let tg = tiles.lattice.tile_grid(l, m);
                         let rows = TILE.min(tiles.height - l * TILE);
                         let cols = TILE.min(tiles.width - m * TILE);
+                        while col_next < active.len() && span(active[col_next]).2 <= m {
+                            col_active.push(active[col_next]);
+                            col_next += 1;
+                        }
+                        col_active.retain(|&i| span(i).3 >= m);
                         candidates.clear();
-                        candidates.extend(active.iter().copied().filter(|&i| {
-                            let (_, _, m0, m1) = span(i);
-                            m0 <= m && m <= m1
-                        }));
+                        candidates.extend_from_slice(&col_active);
                         bins.order(&tg, &mut candidates);
                         for &fi in &candidates {
                             let fi = fi as usize;
@@ -6452,14 +6505,54 @@ mod tests {
             )
             .unwrap();
         }
+        // A stored perimeter profile longer than the perimeter (160-unit ring,
+        // 200-unit profile) is refused even when the polygon lies outside the
+        // output crop, while a valid off-grid polygon still passes without
+        // constructing a TIN.
+        let off_grid = vec![
+            [1020.0, 20.0],
+            [1060.0, 20.0],
+            [1060.0, 60.0],
+            [1020.0, 60.0],
+        ];
+        let mut overlong = poly(off_grid.clone(), ElevationType::SetValue, 10.0);
+        overlong.generate_boundary = true;
+        overlong.profile = vec![[0.0, 10.0], [200.0, 12.0]];
+        for version in [RasVersion::V6_7, RasVersion::V7_0_1] {
+            let mut v = vec![0.0_f32; 100 * 100];
+            let err = apply_version(
+                &[poly_layer(vec![overlong.clone()], Vec::new())],
+                &grid(),
+                &mut v,
+                version,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, MapError::Unsupported(_))
+                    && err.to_string().contains("longer than the perimeter"),
+                "{version:?}: {err}"
+            );
+        }
+        let mut valid_off_grid = poly(off_grid, ElevationType::SetValue, 10.0);
+        valid_off_grid.generate_boundary = true;
+        valid_off_grid.profile = vec![[0.0, 10.0], [160.0, 12.0]];
+        let mut v = vec![0.0_f32; 100 * 100];
+        apply_version(
+            &[poly_layer(vec![valid_off_grid], Vec::new())],
+            &grid(),
+            &mut v,
+            RasVersion::V6_7,
+        )
+        .unwrap();
     }
 
     #[test]
     fn cached_polygon_tins_count_against_the_boundary_budget() {
         // Two tiles across. Polygon A is built in tile (0, 0); when it also
         // reaches tile (0, 1) its TIN stays cached while B is built, and the
-        // cached bytes come out of B's allowance. A polygon within tile (0, 0)
-        // is released after that tile's draw, before B is built.
+        // cached bytes are passed into B's boundary callback before sampling
+        // allocates. A polygon within tile (0, 0) is released after that tile's
+        // draw, so B still receives zero cached bytes and the full allowance.
         let g = Grid {
             origin_x: 0.0,
             origin_y: 100.0,
@@ -6481,9 +6574,14 @@ mod tests {
             sampled(20.0, 80.0),
             sampled(100.0, 180.0),
         );
-        let run = |features: Vec<Polygon>, budget: u64| {
-            let mut sampler = |_: &[[f64; 2]], _: LengthUnits| {
-                Ok((vec![(0.0_f32, 5.0_f32), (10.0, 6.0)], budget))
+        let run = |features: Vec<Polygon>, budget: u64| -> Result<Vec<u64>, MapError> {
+            let mut seen_cached = Vec::new();
+            let mut sampler = |_: &[[f64; 2]], _: LengthUnits, cached: u64| {
+                seen_cached.push(cached);
+                let rem = budget
+                    .checked_sub(cached)
+                    .ok_or_else(|| MapError::Budget("boundary budget".into()))?;
+                Ok((vec![(0.0_f32, 5.0_f32), (10.0, 6.0)], rem))
             };
             let mut v = vec![0.0_f32; 512 * 100];
             apply_version_with_boundary(
@@ -6494,7 +6592,8 @@ mod tests {
                 ModificationScope::default(),
                 Some(&mut sampler),
                 None,
-            )
+            )?;
+            Ok(seen_cached)
         };
         // The smallest allowance that builds B alone.
         let (mut lo, mut hi) = (0_u64, 1 << 30);
@@ -6507,11 +6606,56 @@ mod tests {
             }
         }
         let need = lo;
-        assert!(run(vec![b.clone()], need).is_ok());
-        assert!(run(vec![local, b.clone()], need).is_ok());
+        assert_eq!(run(vec![b.clone()], need).unwrap(), vec![0]);
+        assert_eq!(run(vec![local, b.clone()], need).unwrap(), vec![0, 0]);
         assert!(matches!(
-            run(vec![spanning, b], need),
+            run(vec![spanning.clone(), b.clone()], need),
             Err(MapError::Budget(_))
         ));
+        let roomy = run(vec![spanning, b], need + (1 << 20)).unwrap();
+        assert_eq!(roomy.len(), 2);
+        assert_eq!(roomy[0], 0);
+        assert!(roomy[1] > 0);
+    }
+
+    #[test]
+    fn default_terrain_sampled_polygon_enforces_tin_point_budget() {
+        // Default 7.0.1 terrain-sampled polygon on a flat plane: the thinned
+        // profile has only a few points, yet many interior control points push
+        // the TIN construction over a small allowance and must return Budget.
+        let src = crate::terrain_profile::Plane {
+            f: |_, _| 10.0,
+            n: 100,
+        };
+        let mut p = poly(
+            vec![[10.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]],
+            ElevationType::SetValue,
+            0.0,
+        );
+        p.generate_boundary = true;
+        let cps: Vec<ControlPoint> = (0..100)
+            .map(|i| {
+                cp(
+                    15.0 + (i % 10) as f64 * 7.0,
+                    15.0 + (i / 10) as f64 * 7.0,
+                    12.0,
+                )
+            })
+            .collect();
+        let layer = poly_layer(vec![p], cps);
+        let tight = crate::terrain_profile::TerrainSampler::new(vec![&src], None, 64 * 1024);
+        let mut v = vec![0.0_f32; 100 * 100];
+        let err = apply_sampled(
+            std::slice::from_ref(&layer),
+            &grid(),
+            &mut v,
+            RasVersion::V7_0_1,
+            Some(&tight),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MapError::Budget(_)), "{err}");
+        let roomy = crate::terrain_profile::TerrainSampler::new(vec![&src], None, 1 << 20);
+        apply_sampled(&[layer], &grid(), &mut v, RasVersion::V7_0_1, Some(&roomy)).unwrap();
+        assert!(v[50 * 100 + 50] >= 10.0);
     }
 }
