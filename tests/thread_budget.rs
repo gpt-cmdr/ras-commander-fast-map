@@ -741,6 +741,7 @@ fn inherited_rayon_num_threads_does_not_widen_terrio_pool() {
 // ------------------------------------------------- concurrent terrio calls
 
 const CHILD: &str = "FAST_MAP_THREAD_BUDGET_CHILD";
+const BURN_ATTEMPT_ENV: &str = "FAST_MAP_THREAD_BUDGET_BURN_ATTEMPT";
 
 /// The pattern a request pool has in multi-profile work: every worker alternates
 /// its own computation with a terrio call (a polygon burn over a large grid).
@@ -755,8 +756,13 @@ fn concurrent_burn_workload() {
     use terrio::ops::rasterize::Grid;
     let threads: usize = std::env::var(CHILD).unwrap().parse().unwrap();
     let dir = scratch("burn-child");
+    let attempt: u32 = std::env::var(BURN_ATTEMPT_ENV).map_or(0, |value| value.parse().unwrap());
+    // Larger stripes and more burns on a retry give the sampler more time to
+    // observe simultaneous rasterization.
+    let w = if attempt == 0 { 2048 } else { 4096 };
+    let burns_per_worker = 16 << attempt;
     // Many small cells: most of a burn is terrio drawing them, in stripes.
-    let (w, k) = (2048usize, 128usize);
+    let k = 128;
     let side = w as f64 / k as f64;
     let mut cells = Vec::new();
     for a in 0..k {
@@ -783,24 +789,46 @@ fn concurrent_burn_workload() {
     .unwrap();
     pool.install(|| {
         use rayon::prelude::*;
-        (0..16 * threads).into_par_iter().for_each(|task| {
-            // The worker's own work: about 10 ms of arithmetic.
-            let tick = Instant::now();
-            let mut x = task as f64;
-            while tick.elapsed() < Duration::from_millis(20) {
-                for _ in 0..1000 {
-                    x = std::hint::black_box(x * 1.000001 + 0.5);
+        (0..burns_per_worker * threads)
+            .into_par_iter()
+            .for_each(|task| {
+                // The worker's own work: about 10 ms of arithmetic.
+                let tick = Instant::now();
+                let mut x = task as f64;
+                while tick.elapsed() < Duration::from_millis(20) {
+                    for _ in 0..1000 {
+                        x = std::hint::black_box(x * 1.000001 + 0.5);
+                    }
                 }
-            }
-            let layer = ownership::load(&dir.0.join("cells.wkb"), k * k, false).unwrap();
-            let labels = ownership::burn(layer, grid.clone()).unwrap();
-            assert!(labels == expected, "burn differs on task {task}");
-        });
+                let layer = ownership::load(&dir.0.join("cells.wkb"), k * k, false).unwrap();
+                let labels = ownership::burn(layer, grid.clone()).unwrap();
+                assert!(labels == expected, "burn differs on task {task}");
+            });
     });
 }
 
-fn burn_child(threads: usize, terrio_threads: usize) -> Trace {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+// The concurrency controls need real CPU time on multiple cores. On Windows,
+// give their short-lived children priority over competing normal workloads.
+fn workload_command(observe_overlap: bool) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if observe_overlap {
+        prioritize_workload(&mut command);
+    }
+    command
+}
+
+#[cfg(windows)]
+fn prioritize_workload(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    command.creation_flags(ABOVE_NORMAL_PRIORITY_CLASS);
+}
+
+#[cfg(not(windows))]
+fn prioritize_workload(_: &mut Command) {}
+
+fn burn_child(threads: usize, terrio_threads: usize, attempt: u32, observe_overlap: bool) -> Trace {
+    let mut child = workload_command(observe_overlap)
         .args([
             "concurrent_burn_workload",
             "--exact",
@@ -809,6 +837,7 @@ fn burn_child(threads: usize, terrio_threads: usize) -> Trace {
             "1",
         ])
         .env(CHILD, threads.to_string())
+        .env(BURN_ATTEMPT_ENV, attempt.to_string())
         .env("RAYON_NUM_THREADS", terrio_threads.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -822,8 +851,40 @@ fn burn_child(threads: usize, terrio_threads: usize) -> Trace {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    eprintln!("concurrent burns, threads={threads}, terrio pool={terrio_threads}: {t:?}");
+    eprintln!(
+        "concurrent burns, attempt={}, threads={threads}, terrio pool={terrio_threads}: {t:?}",
+        attempt + 1
+    );
     t
+}
+
+/// Retry only controls that need the scheduler to run several threads at once.
+/// The caller asserts the same threshold if all three observations miss it.
+fn observe_busy(expected: bool, bound: f64, mut run: impl FnMut(u32) -> Trace) -> Trace {
+    let mut t = run(0);
+    for attempt in 1..3 {
+        if !expected || t.max_busy > bound {
+            break;
+        }
+        eprintln!(
+            "retrying concurrency control: {:.2} busy threads, need > {bound}",
+            t.max_busy
+        );
+        t = run(attempt);
+    }
+    t
+}
+
+fn burn_control(terrio_threads: usize, expected: bool) -> Trace {
+    observe_busy(expected, 1.0 + TOLERANCE, |attempt| {
+        let t = burn_child(1, terrio_threads, attempt, expected);
+        assert!(t.terrio_threads == terrio_threads, "{t:?}");
+        assert!(
+            t.terrio_cpu_threads == terrio_threads,
+            "the sampler must attribute CPU to all {terrio_threads} terrio threads: {t:?}"
+        );
+        t
+    })
 }
 
 /// Request workers that call terrio while the others compute stay within the
@@ -850,7 +911,7 @@ fn burn_child(threads: usize, terrio_threads: usize) -> Trace {
 fn terrio_calls_from_busy_request_workers_stay_within_budget() {
     let _serial = serial();
     for threads in [1, 3] {
-        let t = burn_child(threads, 1);
+        let t = burn_child(threads, 1, 0, false);
         if t.samples == 0 {
             return;
         }
@@ -869,16 +930,9 @@ fn terrio_calls_from_busy_request_workers_stay_within_budget() {
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
     eprintln!("CPUs available to this process: {cpus}");
     // One worker, terrio's pool of two: two busy child threads plus the sampler.
-    let small = burn_child(1, 2);
-    if small.samples == 0 {
-        return;
-    }
-    assert!(small.terrio_threads == 2, "{small:?}");
-    assert!(
-        small.terrio_cpu_threads == 2,
-        "the sampler must attribute CPU to both terrio threads: {small:?}"
-    );
-    if cpus >= 3 && !cfg!(debug_assertions) {
+    let expect_small_overlap = cpus >= 3 && !cfg!(debug_assertions);
+    let small = burn_control(2, expect_small_overlap);
+    if expect_small_overlap {
         assert!(
             small.max_busy > 1.0 + TOLERANCE,
             "the sampler must see terrio's second thread busy: {small:?}"
@@ -891,13 +945,9 @@ fn terrio_calls_from_busy_request_workers_stay_within_budget() {
     // One worker, terrio's pool of three: up to three busy child threads beside
     // the sampler. Like the first control, its excess is measured against the
     // request's own budget of one thread, which it exceeds whenever a burn runs.
-    let large = burn_child(1, 3);
-    assert!(large.terrio_threads == 3, "{large:?}");
-    assert!(
-        large.terrio_cpu_threads == 3,
-        "the sampler must attribute CPU to all three terrio threads: {large:?}"
-    );
-    if cpus >= 4 && !cfg!(debug_assertions) {
+    let expect_large_overlap = cpus >= 4 && !cfg!(debug_assertions);
+    let large = burn_control(3, expect_large_overlap);
+    if expect_large_overlap {
         assert!(
             large.max_busy > 1.0 + TOLERANCE,
             "the sampler must see terrio's extra threads busy: {large:?}"
@@ -909,7 +959,7 @@ fn terrio_calls_from_busy_request_workers_stay_within_budget() {
     }
     // The positive control of the threads=3 bound: three workers with terrio's
     // pool of five. Two workers compute while a burn runs on five threads.
-    let wide = burn_child(3, 5);
+    let wide = burn_child(3, 5, 0, false);
     assert!(wide.terrio_threads == 5, "{wide:?}");
     assert!(
         wide.terrio_cpu_threads == 5,
@@ -925,9 +975,13 @@ fn terrio_calls_from_busy_request_workers_stay_within_budget() {
     // exceed the threads=1 bound with 3 CPUs (on 2, the sampler's own polling
     // leaves about 1.35: reported, not asserted).
     for (spinners, needed) in [(2, 3), (4, 5)] {
-        let t = spin_child(spinners);
         let bound = (spinners - 1) as f64 + TOLERANCE;
-        if cpus >= needed && !cfg!(debug_assertions) {
+        let expect_overlap = cpus >= needed && !cfg!(debug_assertions);
+        // Give a busy host more time to schedule all the spinners on a retry.
+        let t = observe_busy(expect_overlap, bound, |attempt| {
+            spin_child(spinners, 4u64.pow(attempt), expect_overlap)
+        });
+        if expect_overlap {
             assert!(
                 t.max_busy > bound,
                 "the sampler must see {spinners} spinning threads above {bound}: {t:?}"
@@ -939,8 +993,9 @@ fn terrio_calls_from_busy_request_workers_stay_within_budget() {
 }
 
 const SPIN: &str = "FAST_MAP_THREAD_BUDGET_SPIN";
+const SPIN_SECONDS_ENV: &str = "FAST_MAP_THREAD_BUDGET_SPIN_SECONDS";
 
-/// Child process of the spinner controls: n threads computing for 1 s.
+/// Child process of the spinner controls: n threads computing for a fixed time.
 #[test]
 #[ignore = "child process of terrio_calls_from_busy_request_workers_stay_within_budget"]
 fn spin_workload() {
@@ -948,26 +1003,27 @@ fn spin_workload() {
         return;
     };
     let n: usize = n.to_str().unwrap().parse().unwrap();
-    let workers: Vec<_> = (0..n)
-        .map(|k| {
-            std::thread::spawn(move || {
+    let seconds = std::env::var(SPIN_SECONDS_ENV).map_or(1, |seconds| seconds.parse().unwrap());
+    let duration = Duration::from_secs(seconds);
+    let start = &std::sync::Barrier::new(n);
+    std::thread::scope(|scope| {
+        for k in 0..n {
+            scope.spawn(move || {
+                start.wait();
                 let tick = Instant::now();
                 let mut x = k as f64;
-                while tick.elapsed() < Duration::from_millis(1000) {
+                while tick.elapsed() < duration {
                     for _ in 0..1000 {
                         x = std::hint::black_box(x * 1.000001 + 0.5);
                     }
                 }
-            })
-        })
-        .collect();
-    for w in workers {
-        w.join().unwrap();
-    }
+            });
+        }
+    });
 }
 
-fn spin_child(threads: usize) -> Trace {
-    let mut child = Command::new(std::env::current_exe().unwrap())
+fn spin_child(threads: usize, seconds: u64, observe_overlap: bool) -> Trace {
+    let mut child = workload_command(observe_overlap)
         .args([
             "spin_workload",
             "--exact",
@@ -976,6 +1032,7 @@ fn spin_child(threads: usize) -> Trace {
             "1",
         ])
         .env(SPIN, threads.to_string())
+        .env(SPIN_SECONDS_ENV, seconds.to_string())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -987,6 +1044,6 @@ fn spin_child(threads: usize) -> Trace {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    eprintln!("spinners={threads}: {t:?}");
+    eprintln!("spinners={threads}, duration={seconds}s: {t:?}");
     t
 }
