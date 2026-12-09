@@ -31,6 +31,7 @@ jobs:
       - run: python scripts/dependency_notices.py --check
       - run: python -m unittest discover -s scripts -p test_sanitize_wheel_sbom.py
       - run: python -m unittest discover -s scripts -p test_github_release.py
+      - run: python -m unittest discover -s scripts -p test_crates_publish_gate.py
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
       - run: cargo test --locked --all-targets
@@ -39,11 +40,9 @@ jobs:
       - name: Publish dry run (registry dependencies only)
         shell: bash
         run: |
-          # A git dependency (the terrio CLB fork, docs/terrio-pin.md) cannot be published to
-          # crates.io; the dry run is meaningful again once every dependency is a registry release.
-          if grep -Eq '^[A-Za-z0-9_-]+ = \{[^}]*git = ' Cargo.toml; then
-            echo "::warning::git dependency in Cargo.toml: crates.io publishing is blocked (docs/terrio-pin.md)"
-          else
+          # A git dependency in Cargo.lock (the terrio CLB fork, docs/terrio-pin.md) cannot be
+          # published to crates.io; the dry run resumes once every dependency is a registry release.
+          if python scripts/crates_publish_gate.py --check --warn; then
             cargo publish --locked --dry-run
           fi
   wheels:

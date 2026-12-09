@@ -4,7 +4,7 @@
     "build.rs": "52497b564d489ae50283145d29431f167d6008c8c37e3d2c214b9967cebe6043",
     "Cargo.lock": "ac6eb93077be269deab8ccdd9593f727c7ba772d313073bb36b0fed807e0a66e",
     "Cargo.toml": "d94b3d401579d8828141be64c9cf7ca3e1d82731265f57dd5e7cec6985ff112b",
-    "CHANGELOG.md": "241420ac7369c83d02292f30bd96f5769fdf9ec98b04c8cbf62e540ebfeb7eca",
+    "CHANGELOG.md": "73aa0c9ca6b43a2913b86e2ea8b910e55ee1d841e6c1fde9ccd70caf2d3ee7e9",
     "examples/boundary_primitive_probe.rs": "1ce35af17172935eb7e9da63e146532584473f0ce97de386a11281d0b0948efd",
     "examples/final_geotiff.rs": "2f3eb0f6b6efcd72d90110ab542b332bfed3e0695b4d08473764e4b3e982ea13",
     "examples/sloping_components.rs": "e740ab3577215e345abd04cb0e39dc54019e5d757c56745384fdb8bb6912e876",

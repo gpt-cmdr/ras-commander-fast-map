@@ -83,11 +83,16 @@ Differences found and how they are handled:
 
 ## Release blockers
 
-`.github/workflows/release.yml` runs `cargo package --locked` (sdist job) and `cargo publish
---locked` (crates job), and checksums `*.crate`; none of these can succeed while `Cargo.toml` holds
-a git dependency. Wheels and the Python source distribution do not need the crate. Before tagging a
-release from a tree with this pin, skip the crate packaging, checksum and publish steps (or return
-to a registry release of terrio).
+`cargo package --locked` and `cargo publish --locked` cannot succeed while `Cargo.lock` contains a
+`source = "git+"` dependency (tracked in issue #70). Both `.github/workflows/ci.yml` and
+`.github/workflows/release.yml` gate crate packaging/publishing through the shared
+`scripts/crates_publish_gate.py` check:
+
+- `ci.yml` skips `cargo publish --locked --dry-run` with `::warning::crates.io publish skipped: git dependency (see #70)`.
+- `release.yml` skips `cargo package --locked`, `cp target/package/*.crate dist/`, `*.crate` in `SHA256SUMS`, and the `crates` publish job (which ends `skipped`) with the same warning.
+- Wheels, the Python source distribution (`maturin sdist`), GitHub Releases, and PyPI publishing stay unaffected because `CLB-Engineering-Corporation/terrio` is public.
+
+Crates.io publishing remains blocked until either upstream `terrio` releases these APIs or the fork is published under a distinct crate name (#70).
 
 ## Performance
 

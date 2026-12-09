@@ -43,10 +43,12 @@ every horizontal and whole-simulation output. See `docs/terrio-pin.md`.
 - A terrain whose band NoData (for example from a sidecar) differs from the
   declared tag is refused instead of compared against the tag.
 - The depth-group report names the terrio version in use (it still said 0.4.2).
-- crates.io publishing is blocked until these fork APIs are released upstream;
-  the CI publish dry run is skipped (with a warning) while a git dependency is
-  present, and `release.yml` needs the crate steps skipped before a tag
-  (`docs/terrio-pin.md`).
+- crates.io publishing is blocked until these fork APIs are released upstream
+  or published under a distinct crate name (issue #70). Both `ci.yml` and
+  `release.yml` use the shared `scripts/crates_publish_gate.py` check on
+  `Cargo.lock` to skip `.crate` packaging, checksumming, dry-run, and crates.io
+  publishing with a loud warning while keeping wheels, Python sdist, GitHub
+  Releases, and PyPI publishing unaffected (`docs/terrio-pin.md`).
 
 ### Behavior change: terrain-sampled polygons are drawn by default
 
