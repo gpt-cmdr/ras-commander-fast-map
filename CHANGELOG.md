@@ -38,8 +38,9 @@ every horizontal and whole-simulation output. See `docs/terrio-pin.md`.
   `CrsInfo::from_epsg(0)`, so the code-0 GeoKeys are added after the file closes.
 - Reported terrain `nodata` is the Float32-rounded declared value (terrio 0.10
   reads Float32 NoData tags as GDAL does, `-9999.9` -> `-9999.900390625`), so
-  `nodata_f32_exact` is true for every Float32 terrain. Pixels and every
-  comparison are unchanged.
+  `nodata_f32_exact` is true for every Float32 terrain with a declared NoData
+  tag and `null` when none is declared. Pixels and every comparison are
+  unchanged.
 - A terrain whose band NoData (for example from a sidecar) differs from the
   declared tag is refused instead of compared against the tag.
 - The depth-group report names the terrio version in use (it still said 0.4.2).

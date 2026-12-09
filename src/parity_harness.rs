@@ -344,11 +344,21 @@ fn terrain_case(dir: &Path, out: &mut BTreeMap<String, String>) {
             .iter()
             .map(|&(x, y)| t.get_block(x, y).unwrap().to_vec())
             .collect();
+        let cold = NativeTerrain::open(
+            path.to_str().unwrap(),
+            EPSG,
+            &CrsIdentity::Epsg,
+            QueryConvention::PixelCenter,
+            NodataPolicy::Dry,
+            64 << 20,
+        )
+        .unwrap();
         let parallel: Vec<Vec<f32>> = pool(8).install(|| {
             ids.par_iter()
-                .map(|&(x, y)| t.get_block(x, y).unwrap().to_vec())
+                .map(|&(x, y)| cold.get_block(x, y).unwrap().to_vec())
                 .collect()
         });
+        assert_eq!(cold.stats().cache.tile_reads, ids.len() as u64);
         assert!(
             serial
                 .iter()
