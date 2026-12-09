@@ -74,6 +74,8 @@ pub mod one_d_order;
 pub mod one_d_session;
 pub mod one_d_terrain;
 pub mod ownership;
+#[cfg(test)]
+mod parity_harness;
 mod raster_profile;
 mod retained;
 mod sampled_profile;
