@@ -3010,6 +3010,7 @@ fn polygon_tin(
     terrain_sampler: Option<&TerrainSampler>,
     v7: bool,
     retained: u64,
+    tin_budget: Option<u64>,
 ) -> Result<Option<CleanTin>, MapError> {
     if f.rings.len() != 1 {
         return Err(multi_part_polygon(name));
@@ -3142,7 +3143,9 @@ fn polygon_tin(
                     return Err(sampled_boundaries_need_sources(name));
                 };
                 let line: Vec<[f64; 2]> = ring.iter().map(|p| [p.x, p.y]).collect();
-                let sampled = sampler.profile(&line, 0.01, retained)?;
+                let line_bytes =
+                    (line.capacity() as u64).saturating_mul(size_of::<[f64; 2]>() as u64);
+                let sampled = sampler.profile(&line, 0.01, retained.saturating_add(line_bytes))?;
                 drop(line);
                 if sampled.len() < 2 {
                     return Err(MapError::Unsupported(format!(
@@ -3200,6 +3203,22 @@ fn polygon_tin(
             "polygon layer {name:?}: a perimeter profile longer than the perimeter is not qualified"
         )));
     };
+    if point_limit.is_none()
+        && let Some(budget) = tin_budget
+    {
+        const BYTES_PER_TIN_POINT: u64 = 1024;
+        let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
+        let limit = (budget
+            .saturating_sub(retained)
+            .saturating_sub(profile_bytes)
+            / BYTES_PER_TIN_POINT)
+            .min(i32::MAX as u64 / 4) as usize;
+        let planned = pts.len().saturating_add(mass.len()).saturating_add(8);
+        if planned > limit {
+            return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
+        }
+        point_limit = Some(limit);
+    }
     let perim: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
     let ttol = if si { 0.1_f32 * 0.3048 } else { 0.1_f32 } as f64;
     match export_tin::perimeter_tin(&perim, &mass, ttol, point_limit) {
@@ -3895,9 +3914,15 @@ pub fn apply(layers: &[Layer], grid: &Grid, values: &mut [f32]) -> Result<Value,
     apply_version(layers, grid, values, RasVersion::V7_0_1)
 }
 
+/// Whether a ground-line template draws any cells (non-zero positive reach and
+/// top width). Shared by profiler admission and default-profile preparation.
+fn ground_line_draws(f: &GroundLine) -> bool {
+    f.max_reach > 0.0 && f.top_width > 0.0
+}
+
 /// Whether a layer may take elevations from the unmodified terrain: a
-/// polygon with boundary elevations and no stored profile, or a ground line
-/// without a profile in a layer without control points.
+/// polygon with boundary elevations and no stored profile, or a drawing ground
+/// line without a profile in a layer without control points.
 pub(crate) fn samples_terrain(layers: &[Layer]) -> bool {
     layers.iter().any(|l| match l {
         Layer::Polygon { features, .. } => features
@@ -3907,7 +3932,12 @@ pub(crate) fn samples_terrain(layers: &[Layer]) -> bool {
             features,
             control_points,
             ..
-        } => control_points.is_empty() && features.iter().any(|f| f.profile.is_empty()),
+        } => {
+            control_points.is_empty()
+                && features
+                    .iter()
+                    .any(|f| f.profile.is_empty() && ground_line_draws(f))
+        }
         Layer::Ellipse { .. }
         | Layer::Rectangle { .. }
         | Layer::Triangle { .. }
@@ -3919,13 +3949,14 @@ pub(crate) fn samples_terrain(layers: &[Layer]) -> bool {
 }
 
 /// Whether a ground-line layer may take its profile from the unmodified
-/// terrain (a ground line without a profile in a layer without control
+/// terrain (a drawing ground line without a profile in a layer without control
 /// points): the part of [`samples_terrain`] the terrain profiler serves when
 /// polygon boundaries are sampled explicitly.
 pub(crate) fn samples_terrain_ground_lines(layers: &[Layer]) -> bool {
     layers.iter().any(|l| {
         matches!(l, Layer::GroundLine { features, control_points, .. }
-            if control_points.is_empty() && features.iter().any(|f| f.profile.is_empty()))
+            if control_points.is_empty()
+                && features.iter().any(|f| f.profile.is_empty() && ground_line_draws(f)))
     })
 }
 
@@ -3946,6 +3977,28 @@ pub fn apply_version(
         None,
         None,
         None,
+        None,
+    )
+}
+
+/// [`apply_version`] with a working-memory budget for cached polygon TINs.
+pub(crate) fn apply_version_with_budget(
+    layers: &[Layer],
+    grid: &Grid,
+    values: &mut [f32],
+    version: RasVersion,
+    tin_budget: Option<u64>,
+) -> Result<Value, MapError> {
+    apply_version_with_samplers(
+        layers,
+        grid,
+        values,
+        version,
+        ModificationScope::default(),
+        None,
+        None,
+        None,
+        tin_budget,
     )
 }
 
@@ -3969,6 +4022,7 @@ pub(crate) fn apply_sampled(
         None,
         None,
         sampler,
+        sampler.map(|s| s.budget),
     )
 }
 
@@ -4002,6 +4056,7 @@ pub(crate) fn apply_version_with_boundary(
         boundary_sampler,
         ground_line_sampler,
         None,
+        None,
     )
 }
 
@@ -4017,6 +4072,7 @@ pub(crate) fn apply_version_with_samplers(
     mut boundary_sampler: Option<&mut BoundarySampler<'_>>,
     mut ground_line_sampler: Option<&mut GroundLineSampler<'_>>,
     terrain_sampler: Option<&TerrainSampler>,
+    tin_budget: Option<u64>,
 ) -> Result<Value, MapError> {
     validate_with_short_ground_profiles(layers, ground_line_sampler.is_some())?;
     for layer in layers {
@@ -4048,8 +4104,10 @@ pub(crate) fn apply_version_with_samplers(
             continue;
         }
         // A template that draws nothing needs no profile.
-        let drawn = |f: &GroundLine| f.max_reach > 0.0 && f.top_width > 0.0;
-        if !features.iter().any(|f| f.profile.is_empty() && drawn(f)) {
+        if !features
+            .iter()
+            .any(|f| f.profile.is_empty() && ground_line_draws(f))
+        {
             continue;
         }
         // Under HEC-RAS 7.0.1 with the native terrain sampler, sample the
@@ -4061,7 +4119,7 @@ pub(crate) fn apply_version_with_samplers(
         {
             let mut ends = vec![None; features.len()];
             for (fi, f) in features.iter().enumerate() {
-                if !(f.profile.is_empty() && drawn(f)) {
+                if !(f.profile.is_empty() && ground_line_draws(f)) {
                     continue;
                 }
                 let (a, b) = (f.points[0], f.points[f.points.len() - 1]);
@@ -4348,10 +4406,21 @@ pub(crate) fn apply_version_with_samplers(
                                     terrain_sampler,
                                     version == RasVersion::V7_0_1,
                                     retained,
+                                    tin_budget,
                                 )?;
                                 match &tin {
                                     None => skipped += 1,
-                                    Some(t) => retained = retained.saturating_add(tin_bytes(t)),
+                                    Some(t) => {
+                                        let next_retained = retained.saturating_add(tin_bytes(t));
+                                        if let Some(budget) = tin_budget
+                                            && next_retained > budget
+                                        {
+                                            return Err(MapError::Budget(
+                                                export_tin::PERIMETER_POINT_BUDGET.into(),
+                                            ));
+                                        }
+                                        retained = next_retained;
+                                    }
                                 }
                                 tins[fi] = Some(tin);
                             }
@@ -6238,6 +6307,7 @@ mod tests {
             None,
             true,
             0,
+            None,
         )
         .unwrap()
         .unwrap();
@@ -6657,5 +6727,89 @@ mod tests {
         let roomy = crate::terrain_profile::TerrainSampler::new(vec![&src], None, 1 << 20);
         apply_sampled(&[layer], &grid(), &mut v, RasVersion::V7_0_1, Some(&roomy)).unwrap();
         assert!(v[50 * 100 + 50] >= 10.0);
+    }
+
+    #[test]
+    fn stored_profile_polygon_tins_debit_retained_budget() {
+        // Two tiles across (x = 0..256 and 256..512). Many stored-profile
+        // polygons spanning the tile seam keep all of their TINs cached while
+        // tile (0, 0) draws and must refuse with Budget when the allowance is
+        // exceeded, while the same count confined to tile (0, 0) releases each
+        // TIN after its draw and fits.
+        let g = Grid {
+            origin_x: 0.0,
+            origin_y: 100.0,
+            cell_size: 1.0,
+            width: 512,
+            height: 100,
+        };
+        let make_poly = |x0: f64, x1: f64, z: f64| {
+            let mut p = poly(
+                vec![[x0, 20.0], [x1, 20.0], [x1, 80.0], [x0, 80.0]],
+                ElevationType::SetValue,
+                0.0,
+            );
+            p.generate_boundary = true;
+            p.profile = vec![[0.0, z], [100.0, z + 1.0]];
+            p
+        };
+        let seam: Vec<Polygon> = (0..40)
+            .map(|i| {
+                make_poly(
+                    220.0 + (i % 5) as f64,
+                    290.0 + (i % 5) as f64,
+                    10.0 + i as f64,
+                )
+            })
+            .collect();
+        let single_tile: Vec<Polygon> = (0..40)
+            .map(|i| {
+                make_poly(
+                    20.0 + (i % 5) as f64,
+                    90.0 + (i % 5) as f64,
+                    10.0 + i as f64,
+                )
+            })
+            .collect();
+        // Tight allowance: enough for one polygon's build, not 40 live TINs.
+        let one_budget = 24 * 1024_u64;
+        let mut v = vec![0.0_f32; 512 * 100];
+        apply_version_with_budget(
+            &[poly_layer(single_tile, Vec::new())],
+            &g,
+            &mut v,
+            RasVersion::V7_0_1,
+            Some(one_budget),
+        )
+        .unwrap();
+        let mut v_seam = vec![0.0_f32; 512 * 100];
+        let err = apply_version_with_budget(
+            &[poly_layer(seam.clone(), Vec::new())],
+            &g,
+            &mut v_seam,
+            RasVersion::V7_0_1,
+            Some(one_budget),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MapError::Budget(_)), "{err}");
+        // With room for all 40 live TINs, output matches unbounded bit-for-bit.
+        let mut v_budgeted = vec![0.0_f32; 512 * 100];
+        let mut v_unbounded = vec![0.0_f32; 512 * 100];
+        apply_version_with_budget(
+            &[poly_layer(seam.clone(), Vec::new())],
+            &g,
+            &mut v_budgeted,
+            RasVersion::V7_0_1,
+            Some(4 << 20),
+        )
+        .unwrap();
+        apply_version(
+            &[poly_layer(seam, Vec::new())],
+            &g,
+            &mut v_unbounded,
+            RasVersion::V7_0_1,
+        )
+        .unwrap();
+        assert_eq!(v_budgeted, v_unbounded);
     }
 }

@@ -889,7 +889,15 @@ impl crate::terrain_profile::Blocks for SourceData {
         let at = match masks.iter().position(|(t, _)| *t == tile) {
             Some(at) => at,
             None => {
-                let mut buf = vec![0_u8; TILE * TILE];
+                // Evict and reuse the oldest tile buffer before reading so
+                // peak memory never exceeds `PROFILE_MASK_TILES` tiles.
+                let mut buf = if masks.len() >= PROFILE_MASK_TILES {
+                    masks
+                        .pop_front()
+                        .map_or_else(|| vec![0_u8; TILE * TILE], |(_, b)| b)
+                } else {
+                    vec![0_u8; TILE * TILE]
+                };
                 let read = File::open(&self.mask_path).and_then(|mut file| {
                     file.seek(SeekFrom::Start((tile * TILE * TILE) as u64))?;
                     file.read_exact(&mut buf)
@@ -900,9 +908,6 @@ impl crate::terrain_profile::Blocks for SourceData {
                         self.mask_path.display()
                     ));
                     return None;
-                }
-                if masks.len() >= PROFILE_MASK_TILES {
-                    masks.pop_front();
                 }
                 masks.push_back((tile, buf));
                 masks.len() - 1
@@ -1647,15 +1652,24 @@ fn apply_modifications(
         || !crate::terrain_mods::samples_terrain(layers)
     {
         return Ok((
-            crate::terrain_mods::apply_version(layers, grid, values, version)?,
+            crate::terrain_mods::apply_version_with_budget(
+                layers,
+                grid,
+                values,
+                version,
+                Some(budget),
+            )?,
             false,
         ));
     }
-    let stitch = read_stitch_tin(
-        req.stitch_tin.as_ref(),
-        base,
-        budget.saturating_sub(profiler_mask_bytes(sources.len())),
-    )?;
+    let mask_bytes = profiler_mask_bytes(sources.len());
+    let after_masks = budget.checked_sub(mask_bytes).ok_or_else(|| {
+        MapError::Budget(format!(
+            "terrain profiler mask cache needs {mask_bytes} bytes; only {budget} remain under max_working_bytes {}",
+            req.max_working_bytes
+        ))
+    })?;
+    let stitch = read_stitch_tin(req.stitch_tin.as_ref(), base, after_masks)?;
     let sampler = crate::terrain_profile::TerrainSampler::new(
         sources
             .iter()
@@ -2299,11 +2313,14 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
             crate::terrain_mods::samples_terrain(&req.modification_layers)
         };
     let profiler_stitch = if uses_profiler {
-        read_stitch_tin(
-            req.stitch_tin.as_ref(),
-            base,
-            boundary_budget_bytes.saturating_sub(profiler_mask_bytes(boundary_sources.len())),
-        )?
+        let mask_bytes = profiler_mask_bytes(boundary_sources.len());
+        let after_masks = boundary_budget_bytes.checked_sub(mask_bytes).ok_or_else(|| {
+            MapError::Budget(format!(
+                "terrain profiler mask cache needs {mask_bytes} bytes; only {boundary_budget_bytes} remain under max_working_bytes {}",
+                req.max_working_bytes
+            ))
+        })?;
+        read_stitch_tin(req.stitch_tin.as_ref(), base, after_masks)?
     } else {
         None
     };
@@ -2405,6 +2422,7 @@ pub fn compute(req: &Request, base: &Path) -> Result<Effective, MapError> {
         sampler,
         line_sampler,
         profiler_sampler.as_ref(),
+        Some(boundary_budget_bytes.saturating_sub(profiler_reserved)),
     );
     // A read failure surfaces as missing terrain; report it before the
     // modification result it may have turned into a refusal.
@@ -3272,6 +3290,86 @@ mod tests {
         assert!(matches!(err, MapError::Budget(_)), "{err}");
         let ok = compute(&request(4 << 20), &dir).unwrap();
         assert_eq!(ok.report["basis"], BASIS_STORED_MAP);
+        // When remaining budget after output + source cache is below the 512 KiB
+        // profiler mask reservation, sampling must return Budget, while the
+        // non-sampling path (stored profile) stays independent and succeeds.
+        let mut tight_sampling = request((2 << 20) + (256 << 10));
+        tight_sampling.stitch_tin = None;
+        let err = compute(&tight_sampling, &dir).err().unwrap();
+        assert!(matches!(err, MapError::Budget(_)), "{err}");
+        let mut tight_stored = request((2 << 20) + (256 << 10));
+        tight_stored.stitch_tin = None;
+        if let crate::terrain_mods::Layer::GroundLine { features, .. } =
+            &mut tight_stored.modification_layers[0]
+        {
+            features[0].profile = vec![[0.0, 105.0], [40.0, 105.0]];
+        }
+        assert!(compute(&tight_stored, &dir).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nondrawing_7_0_1_ground_line_skips_stitch_tin() {
+        let dir = std::env::temp_dir().join(format!(
+            "effective-terrain-nondrawing-gl-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        write_geotiff(
+            &dir.join("src.tif"),
+            Effective {
+                grid: Grid {
+                    origin_x: 0.0,
+                    origin_y: 16.0,
+                    cell_size: 1.0,
+                    width: 16,
+                    height: 16,
+                },
+                values: vec![100.0; 16 * 16],
+                report: Value::Null,
+            },
+            2277,
+        )
+        .unwrap();
+        let mut bytes = vec![0; TILE * TILE];
+        for row in bytes.as_chunks_mut::<TILE>().0.iter_mut().take(15) {
+            row[..15].fill(1);
+        }
+        std::fs::write(dir.join("src.mask"), bytes).unwrap();
+        let missing_stitch: StitchTin = serde_json::from_value(json!({
+            "points": {"path": "missing.points", "dtype": "<f8", "shape": [3, 4]},
+            "triangles": {"path": "missing.triangles", "dtype": "<i4", "shape": [1, 3]}
+        }))
+        .unwrap();
+        let build = |max_reach: Value| -> Request {
+            let mut req: Request = serde_json::from_value(json!({
+                "schema": SCHEMA,
+                "epsg": 2277,
+                "crs_identity": {"kind": "epsg"},
+                "sources": [{"path": "src.tif", "mask": {"path": "src.mask", "dtype": "|u1", "shape": [1, 65536]}}],
+                "threads": 1,
+                "max_working_bytes": 1 << 26,
+                "modifications": 1,
+                "modification_layers": [{
+                    "kind": "ground_line", "name": "g", "priority": 0, "subtype": "levee",
+                    "length_units": "feet",
+                    "features": [{"elevation_type": "SetValue", "top_width": 2.0, "left_slope": 1.0,
+                                  "right_slope": 1.0, "max_reach": max_reach,
+                                  "points": [[3.0, 8.0], [12.0, 8.0]], "profile": []}]
+                }]
+            }))
+            .unwrap();
+            req.stitch_tin = Some(missing_stitch.clone());
+            req
+        };
+        // Zero-reach and NaN-reach ground lines draw nothing and must not open
+        // the stitch TIN.
+        for reach in [json!(0.0), Value::Null] {
+            let e = compute(&build(reach), &dir).unwrap();
+            assert_eq!(e.report["stitch_tin"]["used"], false);
+        }
+        // A drawing ground line still opens the supplied stitch TIN.
+        assert!(compute(&build(json!(4.0)), &dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -647,26 +647,36 @@ fn add_range_capacity(cap: usize, size: usize, count: usize) -> usize {
 // --- Douglas-Peucker (Point2DCollection.FilterKeepList) ----------------------
 
 fn dp(p: &[Pt], first: usize, last: usize, tol: f32, keep: &mut Vec<usize>) {
-    if last - first <= 1 {
-        return;
-    }
-    let (f, l) = (p[first], p[last]);
-    let base = (((l.0 - f.0) as f64).powf(2.0) + ((l.1 - f.1) as f64).powf(2.0)).sqrt() as f32;
-    let (mut dmax, mut imax) = (0.0_f32, 0);
-    let (f0, f1, l0, l1) = (f.0 as f64, f.1 as f64, l.0 as f64, l.1 as f64);
-    for (i, q) in p.iter().enumerate().take(last).skip(first + 1) {
-        let (q0, q1) = (q.0 as f64, q.1 as f64);
-        let a2 = f0 * l1 + l0 * q1 + q0 * f1 - l0 * f1 - q0 * l1 - f0 * q1;
-        let d = (a2.abs() / base as f64) as f32;
-        if d > dmax {
-            dmax = d;
-            imax = i;
+    let mut pending = vec![(first, last)];
+    while let Some((first, last)) = pending.pop() {
+        if last - first <= 1 {
+            continue;
         }
-    }
-    if dmax > tol {
-        keep.push(imax);
-        dp(p, first, imax, tol, keep);
-        dp(p, imax, last, tol, keep);
+        let (f, l) = (p[first], p[last]);
+        let base = (((l.0 - f.0) as f64).powf(2.0) + ((l.1 - f.1) as f64).powf(2.0)).sqrt() as f32;
+        let (mut dmax, mut imax) = (0.0_f32, 0);
+        let (f0, f1, l0, l1) = (f.0 as f64, f.1 as f64, l.0 as f64, l.1 as f64);
+        for (i, q) in p.iter().enumerate().take(last).skip(first + 1) {
+            let (q0, q1) = (q.0 as f64, q.1 as f64);
+            let a2 = f0 * l1 + l0 * q1 + q0 * f1 - l0 * f1 - q0 * l1 - f0 * q1;
+            let d = (a2.abs() / base as f64) as f32;
+            if d > dmax {
+                dmax = d;
+                imax = i;
+            }
+        }
+        if dmax > tol {
+            keep.push(imax);
+            // Push the wider sub-interval first so the smaller one pops first,
+            // bounding `pending` to O(log len) entries.
+            if imax - first >= last - imax {
+                pending.push((first, imax));
+                pending.push((imax, last));
+            } else {
+                pending.push((imax, last));
+                pending.push((first, imax));
+            }
+        }
     }
 }
 
@@ -945,13 +955,16 @@ fn vec_grow_cap(old_cap: usize, new_len: usize) -> u64 {
 }
 
 /// Worst-case extra bytes held simultaneously during `filter(p, tol)`
-/// (`keep: Vec<usize>` plus the collected output `Vec<Pt>`), on top of `p`.
+/// (`keep: Vec<usize>`, the explicit `dp` work list, and the collected output
+/// `Vec<Pt>`), on top of `p`.
 fn filter_peak_bytes(len: usize) -> u64 {
     if len == 0 {
         return 0;
     }
+    let work_cap = next_vec_cap((usize::BITS - len.leading_zeros() + 2) as usize);
     next_vec_cap(len)
         .saturating_mul(size_of::<usize>() as u64)
+        .saturating_add(work_cap.saturating_mul(size_of::<(usize, usize)>() as u64))
         .saturating_add((len as u64).saturating_mul(PT_BYTES))
 }
 
@@ -1487,5 +1500,22 @@ mod tests {
             Err(crate::MapError::Budget(_))
         ));
         assert!(!tight.stitch_used());
+    }
+
+    #[test]
+    fn filter_handles_deep_sawtooth_without_stack_overflow() {
+        // Alternating points force one-sided splits at every step under tol 0:
+        // iterative `dp` keeps every point even on a small thread stack.
+        let saw: Vec<Pt> = (0..4_000)
+            .map(|i| (i as f32, if i % 2 == 0 { 0.0 } else { 1.0 }))
+            .collect();
+        let expected = saw.clone();
+        let out = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || filter(&saw, 0.0))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(out, expected);
     }
 }
