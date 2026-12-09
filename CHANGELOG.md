@@ -2,6 +2,55 @@
 
 ## Unreleased
 
+### terrio: CLB fork 0.10 (from crates.io 0.8.0)
+
+`terrio` is pinned to the CLB fork at revision `47580aa1` (package 0.10.0,
+`default-features = false, features = ["geotiff"]`, no C dependency). Outputs
+are unchanged except for the compressed bytes of tiled-DEFLATE effective-terrain
+GeoTIFFs (below). The new `parity_harness` test pins 53 digests recorded on
+terrio 0.8.0, in their own commit, over deterministic fixtures: decoded
+terrain of six codecs and layouts, 1D terrain windows, ownership labels (mesh,
+overlapping, holed and multipart polygons, carry rings), product and
+effective-terrain GeoTIFFs, written CRS labels, step05 lookups and warps (whole and chunked), and
+every horizontal and whole-simulation output. See `docs/terrio-pin.md`.
+
+- Terrain blocks are read with `LazyRaster::read_geotiff_samples_into_with_threads`
+  (`max_threads` 1: serial decode on the calling worker, never terrio's pool)
+  on one shared reader instead of a mutex pool of readers; codecs without
+  positioned reads and masked terrains keep the owned `read_window` path
+  (`read_window_with_threads(.., 1)`).
+- Ownership burns use `ops::rasterize::burn_polygons_u32` (no raster dataset or
+  WKB per burn; deterministic row-band parallelism). MultiPolygon parts are
+  burned in part order, as `rasterize` does. The burn still runs on a helper
+  thread, so the request thread budget is unchanged (`terrio_pool`).
+- step05 warps pin GDAL's chunk-dependent sampling (`grid_invariant: false`;
+  terrio 0.10 defaults to grid-invariant sampling, which moves the nearest
+  source pixel in every harness configuration). The lookup is one u32 index warp
+  instead of float32 warps in 24-bit passes: same indices, no 2**24 pixel
+  limit per pass, `lookup.passes` is 1 and the lookup cache key names the
+  encoding and terrio's version.
+- **Effective-terrain GeoTIFFs are no longer byte-identical.** terrio's DEFLATE
+  encoder codes repeated rows as copies of the row above, so some tiles hold a
+  different valid zlib stream (a few bytes). Decoded pixels, NoData,
+  georeferencing and block layout are identical. LZW and uncompressed product
+  GeoTIFFs are byte-identical.
+- `epsg: 0` effective-terrain output keeps its label: terrio 0.10 refuses
+  `CrsInfo::from_epsg(0)`, so the code-0 GeoKeys are added after the file closes.
+- Reported terrain `nodata` is the Float32-rounded declared value (terrio 0.10
+  reads Float32 NoData tags as GDAL does, `-9999.9` -> `-9999.900390625`), so
+  `nodata_f32_exact` is true for every Float32 terrain with a declared NoData
+  tag and `null` when none is declared. Pixels and every comparison are
+  unchanged.
+- A terrain whose band NoData (for example from a sidecar) differs from the
+  declared tag is refused instead of compared against the tag.
+- The depth-group report names the terrio version in use (it still said 0.4.2).
+- crates.io publishing is blocked until these fork APIs are released upstream
+  or published under a distinct crate name (issue #70). Both `ci.yml` and
+  `release.yml` use the shared `scripts/crates_publish_gate.py` check on
+  `Cargo.lock` to skip `.crate` packaging, checksumming, dry-run, and crates.io
+  publishing with a loud warning while keeping wheels, Python sdist, GitHub
+  Releases, and PyPI publishing unaffected (`docs/terrio-pin.md`).
+
 ### Behavior change: terrain-sampled polygons are drawn by default
 
 - **0.23.0 refused, this release draws.** On 0.23.0, a request with

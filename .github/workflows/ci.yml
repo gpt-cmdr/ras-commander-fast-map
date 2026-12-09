@@ -31,12 +31,20 @@ jobs:
       - run: python scripts/dependency_notices.py --check
       - run: python -m unittest discover -s scripts -p test_sanitize_wheel_sbom.py
       - run: python -m unittest discover -s scripts -p test_github_release.py
+      - run: python -m unittest discover -s scripts -p test_crates_publish_gate.py
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks
       - run: cargo test --locked --all-targets
       # Thread budget measured on the optimized executable, as shipped.
       - run: cargo test --release --locked --test thread_budget -- --nocapture
-      - run: cargo publish --locked --dry-run
+      - name: Publish dry run (registry dependencies only)
+        shell: bash
+        run: |
+          # A git dependency in Cargo.lock (the terrio CLB fork, docs/terrio-pin.md) cannot be
+          # published to crates.io; the dry run resumes once every dependency is a registry release.
+          if python scripts/crates_publish_gate.py --check --warn; then
+            cargo publish --locked --dry-run
+          fi
   wheels:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:

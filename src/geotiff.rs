@@ -71,15 +71,18 @@ fn create_with_strip_rows(
 /// [`finish_crs`] adds verbatim once terrio has closed the file.
 pub(crate) fn crs_info(crs: &OutputCrs) -> CrsInfo {
     match crs {
+        // terrio 0.10 refuses `CrsInfo::from_epsg(0)` (no WKT); the code-0 label
+        // that earlier releases wrote is added by `finish_crs` instead.
+        OutputCrs::Epsg(0) | OutputCrs::GeoKeys(_) => CrsInfo::default(),
         OutputCrs::Epsg(code) => CrsInfo::from_epsg(*code),
-        OutputCrs::GeoKeys(_) => CrsInfo::default(),
     }
 }
 
 /// Complete a file written through terrio with `crs`: nothing for an EPSG
-/// code; the verbatim GeoKey tags otherwise.
+/// code other than 0; the code-0 label or the verbatim GeoKey tags otherwise.
 pub(crate) fn finish_crs(path: &Path, crs: &OutputCrs) -> Result<(), MapError> {
     match crs {
+        OutputCrs::Epsg(0) => crate::crs::insert_geokeys(path, &GeoKeys::from_epsg(0, false)),
         OutputCrs::Epsg(_) => Ok(()),
         OutputCrs::GeoKeys(keys) => crate::crs::insert_geokeys(path, keys),
     }
@@ -139,6 +142,9 @@ impl RowWriter {
             height,
             written: 0,
             geokeys: match crs {
+                OutputCrs::Epsg(0) => {
+                    Some((path.to_path_buf(), Arc::new(GeoKeys::from_epsg(0, false))))
+                }
                 OutputCrs::Epsg(_) => None,
                 OutputCrs::GeoKeys(keys) => Some((path.to_path_buf(), keys.clone())),
             },

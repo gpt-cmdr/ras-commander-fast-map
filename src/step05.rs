@@ -8,9 +8,10 @@
 //! - 06 = f32(f64(03) - f64(05)); 07 = 06 with `< 0 -> NaN` after the cast (zero and -0 kept);
 //!   08 = f32(f64(05) + f64(07)) where 07 is finite. The raw terrain sentinel is subtracted as a
 //!   number, as upstream does.
-//! - 09/10: terrio 0.4.2 native approximate warp (nearest) onto the explicit destination grid,
-//!   either as full warps of 07/08 (`full_warp`) or through a native full-destination-grid
-//!   source-pixel lookup and an AOI gather (`lookup`).
+//! - 09/10: terrio native approximate warp (nearest) onto the explicit destination grid, with
+//!   GDAL's chunk-dependent sampling (`grid_invariant: false`), either as full warps of 07/08
+//!   (`full_warp`) or through a native full-destination-grid source-pixel lookup (one u32 index
+//!   warp of the same configuration) and an AOI gather (`lookup`).
 use crate::MapError;
 use crate::model::{CrsIdentity, NodataPolicy, QueryConvention};
 use crate::scipy_interp::{DelaunayParts, Located, ScipyDelaunay, WalkStats};
@@ -28,8 +29,6 @@ use std::time::Instant;
 pub const REQUEST_SCHEMA: &str = "ras2fim-step05-request/1";
 pub const INPUTS_SCHEMA: &str = "ras2fim-step05-inputs/1";
 pub const METHOD: &str = "ras2fim-step05-stages/0.1.0 method-r2";
-/// Largest index exactly representable in one f32 lookup pass.
-const LOOKUP_PASS_BITS: u32 = 24;
 const NONE: u32 = u32::MAX;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -638,7 +637,8 @@ pub struct Lookup {
 }
 
 fn src_dataset(
-    values: Vec<f32>,
+    data: terrio::raster::RasterData,
+    nodata: f64,
     rows: usize,
     cols: usize,
     gt: [f64; 6],
@@ -647,11 +647,11 @@ fn src_dataset(
         cols,
         rows,
         bands: 1,
-        nodata: f64::NAN,
-        data_type: terrio::DataType::F32,
+        nodata,
+        data_type: data.data_type(),
         ..Default::default()
     };
-    let raster = terrio::Raster::from_data_native(cfg, terrio::raster::RasterData::F32(values))
+    let raster = terrio::Raster::from_data_native(cfg, data)
         .map_err(|e| MapError::Invalid(format!("source raster: {e}")))?;
     let mut ds = terrio::RasterDataset::new(raster, true);
     ds.set_geo_transform(gt);
@@ -674,6 +674,11 @@ fn warp_options(env: &WarpEnv, n: &Nudge, g: &DestGrid) -> terrio::ops::warp::Wa
         resampling: terrio::ops::Resampling::Nearest,
         error_threshold: n.error_threshold,
         memory_limit: n.memory_limit_bytes,
+        // GDAL's chunk-dependent approximate-transformer spans, as terrio 0.8 samples and as
+        // the qualified products were produced: the 09/10 products stay bit-identical. The
+        // CLB 0.10 default anchors spans to the output lattice instead (chunk-independent),
+        // which selects a different nearest source pixel for about 0.5% of pixels.
+        grid_invariant: false,
         ..Default::default()
     }
 }
@@ -688,7 +693,13 @@ pub fn warp_field(
     n: &Nudge,
     g: &DestGrid,
 ) -> Result<Vec<f32>, MapError> {
-    let ds = src_dataset(values, inp_rows, inp_cols, gt)?;
+    let ds = src_dataset(
+        terrio::raster::RasterData::F32(values),
+        f64::NAN,
+        inp_rows,
+        inp_cols,
+        gt,
+    )?;
     let options = warp_options(env, n, g);
     let out = crate::terrio_pool::call(|| terrio::ops::warp::warp(&[&ds], &options))?
         .map_err(|e| MapError::Terrain(format!("warp: {e}")))?;
@@ -722,7 +733,8 @@ pub fn lookup_key(
     };
     let h = |s: &str| format!("{:016x}", crate::sink::fnv1a64(s.as_bytes()));
     format!(
-        "terrio=0.4.2;nearest;f32;src_nodata=nan;dst_nodata=auto;src={rows}x{cols}@{};src_srs={};dst_srs={};dst={}x{}@{};et={:016x};wm={:016x}",
+        "terrio={};nearest;gdal-chunks;u32-index;src_nodata=u32max;src={rows}x{cols}@{};src_srs={};dst_srs={};dst={}x{}@{};et={:016x};wm={:016x}",
+        terrio::VERSION,
         bits(&gt),
         h(&env.src_srs_wkt),
         h(&env.dst_srs_wkt),
@@ -734,83 +746,22 @@ pub fn lookup_key(
     )
 }
 
-/// Number of f32 index passes needed for `total` source pixels at `pass_bits` bits per pass.
-/// Every warped value must be an f32 integer below `2**pass_bits <= 2**24` (exact in f32), and
-/// the combined index must stay below the `NONE` sentinel.
-pub fn lookup_passes(total: usize, pass_bits: u32) -> Result<u32, MapError> {
-    if !(1..=LOOKUP_PASS_BITS).contains(&pass_bits) {
-        return Err(MapError::Invalid(format!(
-            "lookup pass bits {pass_bits} outside 1..=24"
-        )));
-    }
+/// Refuses a source grid whose linear pixel indices do not all stay below the `NONE` sentinel.
+pub fn check_lookup_size(total: usize) -> Result<(), MapError> {
     if total == 0 || total as u64 >= NONE as u64 {
         return Err(MapError::Budget(format!(
             "source grid of {total} pixels cannot be encoded below the u32 lookup sentinel"
         )));
     }
-    let bits = 64 - (total as u64 - 1).max(1).leading_zeros();
-    Ok(bits.div_ceil(pass_bits).max(1))
+    Ok(())
 }
 
-/// Builds the lookup with the same dtype, nodata declaration, grids and options as the product
-/// warps, so chunking and approximation are identical. Indices are split in `pass_bits` passes
-/// (24 in production) so every warped value is an exactly representable f32 integer; every pass
-/// must agree on coverage and every value must be an exact in-range integer.
-pub fn build_lookup_with(
-    rows: usize,
-    cols: usize,
-    gt: [f64; 6],
-    env: &WarpEnv,
-    n: &Nudge,
-    g: &DestGrid,
-    pass_bits: u32,
-) -> Result<Lookup, MapError> {
-    let t0 = Instant::now();
-    let total = rows * cols;
-    let passes = lookup_passes(total, pass_bits)?;
-    let digit = 1u64 << pass_bits;
-    let mut index = vec![0u32; g.width * g.height];
-    let mut covered: Option<Vec<bool>> = None;
-    for pass in 0..passes {
-        let shift = pass * pass_bits;
-        let field: Vec<f32> = (0..total as u64)
-            .map(|i| ((i >> shift) & (digit - 1)) as f32)
-            .collect();
-        let out = warp_field(field, rows, cols, gt, env, n, g)?;
-        let cov = covered.get_or_insert_with(|| out.iter().map(|v| !v.is_nan()).collect());
-        for ((slot, v), c) in index.iter_mut().zip(out).zip(cov.iter()) {
-            if v.is_nan() == *c {
-                return Err(MapError::Terrain(
-                    "lookup passes disagree on coverage".into(),
-                ));
-            }
-            if v.is_nan() {
-                continue;
-            }
-            if !(v >= 0.0 && (v as f64) < digit as f64 && v.fract() == 0.0) {
-                return Err(MapError::Terrain(format!(
-                    "lookup value {v} is not an exact pass digit"
-                )));
-            }
-            *slot |= (v as u32) << shift;
-        }
-    }
-    let cov = covered.expect("at least one pass");
-    for (slot, c) in index.iter_mut().zip(cov) {
-        if !c {
-            *slot = NONE;
-        } else if *slot as usize >= total {
-            return Err(MapError::Terrain("lookup index out of range".into()));
-        }
-    }
-    Ok(Lookup {
-        key: lookup_key(rows, cols, gt, env, n, g),
-        index,
-        passes,
-        build_seconds: t0.elapsed().as_secs_f64(),
-    })
-}
-
+/// Builds the lookup as one nearest warp of the u32 index plane `0..rows * cols` with the
+/// product warps' grids, options and chunking. Its source NoData (`NONE`, never an index)
+/// keeps the working memory per pixel, and so the chunks, of the float32 product warps (32 bits
+/// plus one validity bit), so every destination pixel takes the source pixel the product warp
+/// takes; unmapped pixels hold `NONE`. This replaces the former float32 index warps in 24-bit
+/// passes (exact only below 2**24 per pass). Every index must be in range.
 pub fn build_lookup(
     rows: usize,
     cols: usize,
@@ -819,7 +770,41 @@ pub fn build_lookup(
     n: &Nudge,
     g: &DestGrid,
 ) -> Result<Lookup, MapError> {
-    build_lookup_with(rows, cols, gt, env, n, g, LOOKUP_PASS_BITS)
+    let t0 = Instant::now();
+    let total = rows * cols;
+    check_lookup_size(total)?;
+    let ds = src_dataset(
+        terrio::raster::RasterData::U32((0..total as u32).collect()),
+        NONE as f64,
+        rows,
+        cols,
+        gt,
+    )?;
+    let options = warp_options(env, n, g);
+    let out = crate::terrio_pool::call(|| terrio::ops::warp::warp(&[&ds], &options))?
+        .map_err(|e| MapError::Terrain(format!("lookup warp: {e}")))?;
+    drop(ds);
+    if out.geo_transform() != g.geotransform
+        || out.raster.cols != g.width
+        || out.raster.rows != g.height
+        || out.band_nodata(1) != Some(NONE as f64)
+    {
+        return Err(MapError::Terrain(
+            "lookup warp grid or NoData differs from dest_grid".into(),
+        ));
+    }
+    let terrio::raster::RasterData::U32(index) = out.raster.data else {
+        return Err(MapError::Terrain("lookup warp output not u32".into()));
+    };
+    if index.iter().any(|&i| i != NONE && i as usize >= total) {
+        return Err(MapError::Terrain("lookup index out of range".into()));
+    }
+    Ok(Lookup {
+        key: lookup_key(rows, cols, gt, env, n, g),
+        index,
+        passes: 1,
+        build_seconds: t0.elapsed().as_secs_f64(),
+    })
 }
 
 /// Lookup retention across profiles, bounded by an explicit resident byte budget (oldest evicted
@@ -907,7 +892,7 @@ pub fn plan_memory(
     let dest = (g.width * g.height) as u64;
     let lookup = nudge.method == NudgeMethod::Lookup;
     if lookup {
-        lookup_passes(meta.rows * meta.cols, LOOKUP_PASS_BITS)?;
+        check_lookup_size(meta.rows * meta.cols)?;
     }
     // Pixels evaluated: the full grid, or at most one source pixel per AOI destination pixel.
     let evaluated = if full { src } else { src.min(aoi_px_sum) };
@@ -1517,7 +1502,7 @@ pub fn method_record() -> Value {
         "mask": "caller-supplied wet mask (rasterio.mask equivalent, Python adapter)",
         "terrain_05": "native terrio GeoTIFF; raster-01 pixel centres x0+(c+0.5)*res; floor((x-gt0)/gt1); outside = declared nodata; raw sentinel kept",
         "float32": "06=f32(f64(03)-f64(05)); 07=06<0->NaN after cast; 08=f32(f64(05)+f64(07)) where 07 finite",
-        "nudge": "terrio 0.4.2 native warp, nearest, explicit dest grid, approximate transformer (error_threshold), GDAL-style chunks (memory_limit); lookup = same-config f32 index warp in 24-bit passes",
+        "nudge": "terrio native warp, nearest, explicit dest grid, approximate transformer (error_threshold), GDAL-style chunks (memory_limit, grid_invariant false); lookup = same-config u32 index warp, one pass",
         "aoi": "selects destination pixels only; global inputs, grid and chunks unchanged; output = crop(full) by construction; optional caller polygon mask",
         "not_in_engine": ["sample preparation", "Qhull/SciPy Delaunay", "wet union rasterization", "dest grid derivation", "product 11"]
     });
@@ -1697,18 +1682,52 @@ mod tests {
     }
 
     #[test]
-    fn lookup_pass_counts_and_limits() {
-        assert_eq!(lookup_passes(1, 24).unwrap(), 1);
-        assert_eq!(lookup_passes(1 << 24, 24).unwrap(), 1); // max index 2**24 - 1
-        assert_eq!(lookup_passes((1 << 24) + 1, 24).unwrap(), 2);
-        assert_eq!(lookup_passes(17, 4).unwrap(), 2);
-        assert_eq!(lookup_passes(16, 4).unwrap(), 1);
-        assert!(lookup_passes(u32::MAX as usize, 24).is_err());
-        assert!(lookup_passes(0, 24).is_err());
-        assert!(lookup_passes(10, 25).is_err());
-        // Every 24-bit digit is an exact f32 integer.
-        let top = ((1u32 << 24) - 1) as f32;
-        assert_eq!(top as u32, (1 << 24) - 1);
+    fn lookup_size_limits() {
+        assert!(check_lookup_size(1).is_ok());
+        assert!(check_lookup_size((1 << 24) + 1).is_ok()); // past the former f32 pass limit
+        assert!(check_lookup_size(u32::MAX as usize - 1).is_ok());
+        assert!(check_lookup_size(u32::MAX as usize).is_err());
+        assert!(check_lookup_size(0).is_err());
+    }
+
+    /// The retired lookup: f32 index warps in `pass_bits` digits, combined. Kept in the tests to
+    /// show the u32 index warp selects the same source pixels.
+    fn index_warp_lookup(
+        rows: usize,
+        cols: usize,
+        gt: [f64; 6],
+        env: &WarpEnv,
+        n: &Nudge,
+        g: &DestGrid,
+        pass_bits: u32,
+    ) -> Vec<u32> {
+        let total = rows * cols;
+        let bits = 64 - (total as u64 - 1).max(1).leading_zeros();
+        let passes = bits.div_ceil(pass_bits).max(1);
+        let digit = 1u64 << pass_bits;
+        let mut index = vec![0u32; g.width * g.height];
+        let mut covered: Option<Vec<bool>> = None;
+        for pass in 0..passes {
+            let shift = pass * pass_bits;
+            let field: Vec<f32> = (0..total as u64)
+                .map(|i| ((i >> shift) & (digit - 1)) as f32)
+                .collect();
+            let out = warp_field(field, rows, cols, gt, env, n, g).unwrap();
+            let cov = covered.get_or_insert_with(|| out.iter().map(|v| !v.is_nan()).collect());
+            for ((slot, v), c) in index.iter_mut().zip(out).zip(cov.iter()) {
+                assert_eq!(v.is_nan(), !*c, "passes disagree on coverage");
+                if !v.is_nan() {
+                    assert!(v >= 0.0 && v.fract() == 0.0 && (v as u64) < digit);
+                    *slot |= (v as u32) << shift;
+                }
+            }
+        }
+        for (slot, c) in index.iter_mut().zip(covered.unwrap()) {
+            if !c {
+                *slot = NONE;
+            }
+        }
+        index
     }
 
     fn test_env() -> WarpEnv {
@@ -1722,10 +1741,11 @@ mod tests {
         }
     }
 
-    /// Multi-pass encoding (forced with 4-bit digits) equals the single-pass lookup, and the lookup
-    /// gather equals a direct native warp of a value field with NaN holes.
+    /// The u32 lookup equals the retired f32 index-warp lookup (single 24-bit pass and forced
+    /// 4-bit multi-pass), and its gather equals a direct native warp of a value field with NaN
+    /// holes, with whole and chunked warp memory limits.
     #[test]
-    fn multipass_lookup_equals_single_pass_and_direct_warp() {
+    fn u32_lookup_equals_index_warp_and_direct_warp() {
         let (rows, cols) = (37usize, 53usize);
         let gt = [3215352.0, 8.48, 0.0, 10113648.0, 0.0, 8.48];
         let env = test_env();
@@ -1751,12 +1771,26 @@ mod tests {
             width: w,
             height: h,
         };
-        let one = build_lookup_with(rows, cols, gt, &env, &n, &g, 24).unwrap();
-        let many = build_lookup_with(rows, cols, gt, &env, &n, &g, 4).unwrap();
+        let one = build_lookup(rows, cols, gt, &env, &n, &g).unwrap();
         assert_eq!(one.passes, 1);
-        assert_eq!(many.passes, 3);
-        assert_eq!(one.index, many.index);
+        assert_eq!(
+            one.index,
+            index_warp_lookup(rows, cols, gt, &env, &n, &g, 24)
+        );
+        assert_eq!(
+            one.index,
+            index_warp_lookup(rows, cols, gt, &env, &n, &g, 4)
+        );
+        let chunked = Nudge {
+            memory_limit_bytes: 4096.0,
+            ..n.clone()
+        };
+        assert_eq!(
+            one.index,
+            index_warp_lookup(rows, cols, gt, &env, &chunked, &g, 24)
+        );
         assert!(one.index.iter().any(|i| *i != NONE));
+        assert!(one.index.contains(&NONE));
         let values: Vec<f32> = (0..rows * cols)
             .map(|i| {
                 if i % 7 == 0 {
@@ -1766,14 +1800,17 @@ mod tests {
                 }
             })
             .collect();
-        let direct = warp_field(values.clone(), rows, cols, gt, &env, &n, &g).unwrap();
-        for (d, i) in direct.iter().zip(&one.index) {
-            let gathered = if *i == NONE {
-                f32::NAN
-            } else {
-                values[*i as usize]
-            };
-            assert!(d.to_bits() == gathered.to_bits() || (d.is_nan() && gathered.is_nan()));
+        for nudge in [&n, &chunked] {
+            let lookup = build_lookup(rows, cols, gt, &env, nudge, &g).unwrap();
+            let direct = warp_field(values.clone(), rows, cols, gt, &env, nudge, &g).unwrap();
+            for (d, i) in direct.iter().zip(&lookup.index) {
+                let gathered = if *i == NONE {
+                    f32::NAN
+                } else {
+                    values[*i as usize]
+                };
+                assert!(d.to_bits() == gathered.to_bits() || (d.is_nan() && gathered.is_nan()));
+            }
         }
     }
 

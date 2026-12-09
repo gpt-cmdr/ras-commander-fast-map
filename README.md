@@ -174,7 +174,8 @@ source geotransform and integer source window.
   and shallow-to-horizontal selection.
 - ras2fim-2D Step05: the separate globally prepared SciPy triangulation method.
 
-Terrain decoding and ownership rasterization use terrio with GDAL disabled.
+Terrain decoding and ownership rasterization use terrio (the CLB fork, pinned in
+[docs/terrio-pin.md](docs/terrio-pin.md)) with GDAL disabled.
 Rayon workers share immutable terrain/geometry across bounded in-flight profiles.
 Bbox/polygon output masks retain global hydraulic topology. Planned allocation
 admission is not a hard RSS limit. Python delivery may use Rasterio/GDAL;

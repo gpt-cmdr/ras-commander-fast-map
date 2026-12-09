@@ -528,7 +528,7 @@ pub fn run_with_session(
     };
     fs::create_dir(out)?;
     let mut report = json!({"schema":REPORT_SCHEMA,"method":method_record(),"status":"in_progress",
-        "engine":{"version":crate::ENGINE_VERSION,"source_commit":crate::ENGINE_COMMIT,"terrio":"0.4.2"},
+        "engine":{"version":crate::ENGINE_VERSION,"source_commit":crate::ENGINE_COMMIT,"terrio":terrio::VERSION},
         "depth_units":req.depth_units,"depth_cutoff_ft":req.depth_cutoff_ft,"effective_cutoff":threshold,
         "planned_bytes":add(reserved,peak_mapping)?,"resident_accumulator_bytes":resident,
         "scratch_peak_bytes":spilled,"scratch_read_bytes":0,"scratch_write_bytes":0,

@@ -17,6 +17,8 @@ jobs:
   # scripts/github_release.py for the GitHub Release and twine for PyPI.
   version:
     runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    outputs:
+      crates_publishable: ${{ steps.crates-gate.outputs.crates_publishable }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -35,6 +37,9 @@ jobs:
           assert os.environ['TAG_NAME'] == 'v' + crate
           assert os.environ['REF_TYPE'] == 'tag'
           PY
+      - name: Check crates.io publishability
+        id: crates-gate
+        run: python scripts/crates_publish_gate.py --github-output "$GITHUB_OUTPUT" --warn
   qualified:
     if: ${{ !inputs.publish_existing }}
     needs: version
@@ -51,8 +56,15 @@ jobs:
           python-version: '3.13'
       - run: python -m pip install maturin==1.15.0
       - run: python -m maturin sdist --out dist
-      - run: cargo package --locked
-      - run: cp target/package/*.crate dist/
+      - name: Package Rust crate
+        if: needs.version.outputs.crates_publishable == 'true'
+        run: |
+          cargo package --locked
+          cp target/package/*.crate dist/
+      - name: Skip Rust crate packaging
+        if: needs.version.outputs.crates_publishable != 'true'
+        run: |
+          echo "::warning::crates.io publish skipped: git dependency (see #70)"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-source
@@ -60,7 +72,7 @@ jobs:
           if-no-files-found: error
   github-release:
     if: ${{ !inputs.publish_existing }}
-    needs: [qualified, sdist]
+    needs: [version, qualified, sdist]
     runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     permissions:
       contents: write
@@ -74,8 +86,12 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
-      - name: Checksums
+      - name: Checksums (with crate)
+        if: needs.version.outputs.crates_publishable == 'true'
         run: cd dist && sha256sum *.whl *.tar.gz *.crate BUILD-*.json > SHA256SUMS
+      - name: Checksums (without crate)
+        if: needs.version.outputs.crates_publishable != 'true'
+        run: cd dist && sha256sum *.whl *.tar.gz BUILD-*.json > SHA256SUMS
       - name: Attach release artifacts
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -108,7 +124,7 @@ jobs:
           python -m twine check --strict "$RUNNER_TEMP"/pypi-dist/*
           python -m twine upload --non-interactive "$RUNNER_TEMP"/pypi-dist/*
   crates:
-    if: ${{ always() && vars.PUBLISH_CRATES == 'true' && needs.version.result == 'success' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_existing)) }}
+    if: ${{ always() && vars.PUBLISH_CRATES == 'true' && needs.version.result == 'success' && needs.version.outputs.crates_publishable == 'true' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_existing)) }}
     needs: [version, github-release]
     runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
     environment: crates-io

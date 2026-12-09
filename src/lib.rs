@@ -74,6 +74,8 @@ pub mod one_d_order;
 pub mod one_d_session;
 pub mod one_d_terrain;
 pub mod ownership;
+#[cfg(test)]
+mod parity_harness;
 mod raster_profile;
 mod retained;
 mod sampled_profile;
@@ -171,7 +173,7 @@ pub fn method_record() -> serde_json::Value {
         "terrain_modes": {
             "caller_buffer": "per-profile pre-aligned f64 terrain buffer, null/NaN = nodata (old oracle parity mode)",
             "native_geotiff": {
-                "format": "same-CRS, north-up (gt2 == gt4 == 0, gt1 > 0, gt5 < 0), single-band float32 GeoTIFF/BigTIFF via terrio 0.4.2 lazy tile reads",
+                "format": "same-CRS, north-up (gt2 == gt4 == 0, gt1 > 0, gt5 < 0), single-band float32 GeoTIFF/BigTIFF via terrio (CLB fork 0.10) positioned block reads",
                 "sample_formula": "col = floor((xs - gt0) / gt1), row = floor((ys - gt3) / gt5) in f64",
                 "query_convention": "explicit per session: pixel_center (xs = x0 + (col + 0.5)*dx, ys = y0 + (row + 0.5)*dy) or query_point (xs, ys = query point)",
                 "nodata_policy": "explicit per session: dry (declared-nodata sentinel -> dry) or raw_value (sentinel subtracted as a number, upstream-like raw subtraction; not qualified)",
