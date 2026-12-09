@@ -1,6 +1,6 @@
 # Terrio pin
 
-Decided: 2026-12-08. Scope: the `ras-commander-fast-map` library and `ras2fim-batch`.
+Decided: 2026-12-08. Scope: the `ras-commander-fast-map` library, `ras2fim-batch`, and `prepare/` (`fast-map-prepare`).
 
 ## Decision
 
