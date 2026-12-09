@@ -36,7 +36,16 @@ jobs:
       - run: cargo test --locked --all-targets
       # Thread budget measured on the optimized executable, as shipped.
       - run: cargo test --release --locked --test thread_budget -- --nocapture
-      - run: cargo publish --locked --dry-run
+      - name: Publish dry run (registry dependencies only)
+        shell: bash
+        run: |
+          # A git dependency (the terrio CLB fork, docs/terrio-pin.md) cannot be published to
+          # crates.io; the dry run is meaningful again once every dependency is a registry release.
+          if grep -Eq '^[A-Za-z0-9_-]+ = \{[^}]*git = ' Cargo.toml; then
+            echo "::warning::git dependency in Cargo.toml: crates.io publishing is blocked (docs/terrio-pin.md)"
+          else
+            cargo publish --locked --dry-run
+          fi
   wheels:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:

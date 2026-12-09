@@ -25,6 +25,18 @@
       "sha256": "9b3a76c27bac8f3e0ff2d1f64f65941c50310ae3ff69318cea230bd4a36822c5"
     }
   ],
+  "rstar-0.14.0": [
+    {
+      "path": "licenses/upstream/rstar-0.14.0/LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/georust/rstar/8094985a951e62ba6a5e9db4ee2efde2a674f11a/LICENSE-APACHE",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+    },
+    {
+      "path": "licenses/upstream/rstar-0.14.0/LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/georust/rstar/8094985a951e62ba6a5e9db4ee2efde2a674f11a/LICENSE-MIT",
+      "sha256": "9b3a76c27bac8f3e0ff2d1f64f65941c50310ae3ff69318cea230bd4a36822c5"
+    }
+  ],
   "windows-link-0.2.1": [
     {
       "path": "licenses/upstream/windows-link-0.2.1/license-apache-2.0",

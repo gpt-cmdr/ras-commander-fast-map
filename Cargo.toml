@@ -19,8 +19,9 @@ name = "ras2fim-batch"
 path = "src/main.rs"
 
 [dependencies]
-# Native terrain and polygon rasterization; GDAL remains disabled.
-terrio = { version = "=0.8.0", default-features = false, features = ["geotiff"] }
+# Native terrain and polygon rasterization; GDAL remains disabled. Pinned to the CLB fork
+# revision in docs/terrio-pin.md (a git dependency: crates.io publishing is blocked).
+terrio = { git = "https://github.com/CLB-Engineering-Corporation/terrio", rev = "47580aa1255e86529fa234ac5d890d1ce8dc0f25", package = "terrio", default-features = false, features = ["geotiff"] }
 wbvector = "=0.1.6"
 wbraster = "=0.2.1"
 clipper2-rust = "=1.2.0"
