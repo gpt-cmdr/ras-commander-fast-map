@@ -238,6 +238,13 @@ impl NativeTerrain {
             }
         };
         let crs_identity = match (crs.epsg, identity) {
+            // The caller has verified that this source's pixels lie on the
+            // session's grid although terrio names another EPSG code (RAS
+            // Mapper draws such a terrain source without reprojecting it).
+            (Some(e), CrsIdentity::CallerVerifiedWkt { fnv1a64 }) if e != expected_epsg => {
+                check_wkt_pin(path, &crs, fnv1a64)?;
+                "caller_verified_wkt_fnv1a64_over_terrio_epsg"
+            }
             (Some(e), _) if e != expected_epsg => {
                 return Err(MapError::Unsupported(format!(
                     "{path}: terrain EPSG:{e} differs from session EPSG:{expected_epsg}; no reprojection is performed"

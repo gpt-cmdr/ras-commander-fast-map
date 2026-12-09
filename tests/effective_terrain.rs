@@ -200,6 +200,12 @@ fn terrain_sampled_polygon_is_explicit_and_uses_the_source_elevation() {
         }]
     });
     let mut req = request(sources, extra);
+    // 7.0.1 qualifies terrain-sampled polygon boundaries by default via the terrain profiler.
+    let computed_default = effective_terrain::compute(&req, &dir).unwrap();
+    assert_eq!(computed_default.values[3 * 8 + 3], 50.0);
+    assert_eq!(computed_default.values[0], 100.0);
+    // Under 6.6, terrain-sampled boundaries still require explicit opt-in.
+    req.hecras_version = Some("6.6".into());
     assert!(matches!(
         effective_terrain::compute(&req, &dir),
         Err(ras_commander_fast_map::MapError::Unsupported(_))
@@ -208,6 +214,7 @@ fn terrain_sampled_polygon_is_explicit_and_uses_the_source_elevation() {
     let computed = effective_terrain::compute(&req, &dir).unwrap();
     assert_eq!(computed.values[3 * 8 + 3], 50.0);
     assert_eq!(computed.values[0], 100.0);
+    req.hecras_version = None;
     req.basis = Some("stored_map".into());
     assert!(req.validate().is_err());
     req.basis = None;
@@ -1004,6 +1011,28 @@ fn method_record_advertises_the_bases() {
         r["stored_map"]["multi_source"]["composition_rule_id"],
         "rasmapper-stored-map-composition/2"
     );
+}
+
+#[test]
+fn method_record_advertises_the_supported_forms() {
+    let r = effective_terrain::method_record();
+    let f = &r["supported_forms"];
+    assert_eq!(f["schema"], "rasmapper-effective-terrain-forms/1");
+    for id in [
+        "terrain_sampled_boundary",
+        "default_ground_line_profile",
+        "repeated_ground_line_vertices",
+    ] {
+        assert_eq!(f["forms"][id]["kind"], "modification", "{id}");
+        assert_eq!(f["forms"][id]["hecras_rules"], json!(["7.0.1"]), "{id}");
+    }
+    assert_eq!(
+        f["forms"]["pinned_nad83_realization_source"]["kind"],
+        "source"
+    );
+    // `ras2fim-batch method` serves the same record.
+    let registry = ras_commander_fast_map::engine_method_record();
+    assert_eq!(registry["effective_terrain"]["supported_forms"], *f);
 }
 
 /// The composition rule, written independently: priority order, a lower

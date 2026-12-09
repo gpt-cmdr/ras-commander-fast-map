@@ -39,7 +39,10 @@ in the *base* mosaic (the rule from #19), with modifications switched off too.
   (`6.6`, `6.7`, `6.7 Beta 4/5`, `7.0`, `7.0.0`, `7.0.1`, `7.0.2`) mapped to
   the 7.0.1 (default), 6.6 or 6.7 rule; anything else refused
   (`effective_terrain.hecras_versions`).
-- Refused with a reason: boundary elevations sampled from the terrain, shape-Z
+- Since 2026-11-27 (7.0.1 rule): boundary elevations sampled from the terrain
+  and ground lines without a profile, through RAS Mapper's terrain profiler
+  (`2026-11-native-parity.md`).
+- Refused with a reason: shape-Z
   polygons, multi-part polygons (interior rings or several parts: RAS Mapper
   fills holes), named ground lines with control
   points or a NaN template (and under 6.6 and 6.7), a NaN Top Width with a finite Max
@@ -61,6 +64,7 @@ in the *base* mosaic (the rule from #19), with modifications switched off too.
 | [performance.md](performance.md) | Engine vs HEC-RAS export, time and memory |
 | [reproduction.md](reproduction.md) | How references are made and how to re-qualify |
 | [roadmap.md](roadmap.md) | What remains, in order of payoff, and the bar for un-parking |
+| [2026-11-native-parity.md](2026-11-native-parity.md) | Terrain-sampled boundaries, default ground-line profiles, RAS Mapper's non-repeatable control-point polygons, open items |
 
 `LOCAL_corpus_key.md` (if present) maps the anonymized corpus letters to local
 project paths. It is excluded from git on purpose (client data); never commit it.

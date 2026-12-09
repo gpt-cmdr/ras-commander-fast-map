@@ -12,13 +12,13 @@
 //!   channel) without a `System Name`. Each feature becomes a ribbon TIN that
 //!   is rasterized per 256-pixel output tile:
 //!   - *Profile.* Stations (binary32) are shifted so the first is 0; stations
-//!     beyond the centerline length are clamped to it; the first elevation per
-//!     station wins. Every centerline segment longer than 100 ft (100/3.281 m)
+//!     more than 0.01 beyond the centerline length are clamped to it (nearer
+//!     ones stay where they are); the first elevation per station wins. Every centerline segment longer than 100 ft (100/3.281 m)
 //!     adds stations at 100, 200, ... from a running start that only advances
 //!     over such long segments (RAS Mapper's own arithmetic, reproduced). If
 //!     the last station falls more than 0.01 short of the length, the length
-//!     is appended with the last elevation. Queries are binary32 linear
-//!     interpolation, clamped at both ends.
+//!     is appended with the last elevation. Queries are RAS Mapper's binary32
+//!     linear interpolation (slope first), clamped at both ends.
 //!   - *Offset lines.* Toes at `Max Reach / 2` and ridges at `Top Width / 2`
 //!     on each side, M = centerline station. At a joint the previous and next
 //!     offset segments meet in one point when they intersect (M averaged);
@@ -47,9 +47,14 @@
 //!     finite Max Reach makes RAS Mapper's export fail and is refused.
 //!   - *Control points* of the layer within the feature's Elev Pt Tolerance
 //!     of the centerline set the profile at the station of their nearest
-//!     centerline point (after the stored stations, so they win); with no
-//!     stored profile the ends take the elevations of the first and last
-//!     such point.
+//!     centerline point (after the stored stations, so they win), in the
+//!     order of RAS Mapper's control-point quadtree query (the last point at
+//!     a shared station wins; `cp_quadtree`); with no stored profile the ends
+//!     take the elevations of the first and last such point.
+//!   - *No profile, no control point in the layer* (7.0.1 rule): RAS
+//!     Mapper's default profile, the unmodified terrain at the first and
+//!     last vertex (`terrain_profile::TerrainSampler::point`) at stations 0
+//!     and the length, not densified.
 //! * **Named ground lines** (non-empty `System Name`, also a lone feature)
 //!   follow RAS Mapper's system path:
 //!   - *Joining.* In feature-ID order, an unassigned named feature starts a
@@ -89,16 +94,22 @@
 //!   - *Perimeter profile.* With boundary elevations on, control points
 //!     within the Elev Pt Tolerance of the perimeter give the profile (at
 //!     their nearest perimeter station); without such points the stored
-//!     perimeter profile is used. With boundary elevations off the profile
-//!     comes from the vertex elevations for a shape-Z ring or the constant
-//!     Elevation Value otherwise. The profile is filtered (Douglas-
-//!     Peucker, 0.01 ft or 0.01 x 0.3048 m, binary32).
+//!     perimeter profile is used, and without a stored profile (7.0.1 rule, or
+//!     explicit `sample_terrain_boundaries`) the unmodified terrain sampled
+//!     along the perimeter by RAS Mapper's terrain profiler (sources and the
+//!     stored stitch TIN, filter 0.01 in any units; `terrain_profile`). With
+//!     boundary elevations off the profile comes from the vertex elevations for
+//!     a shape-Z ring or the constant Elevation Value otherwise. The profile is
+//!     sorted and filtered (Douglas-Peucker, 0.01 ft or 0.01 x 0.3048 m,
+//!     binary32).
 //!   - *Perimeter points.* The ring with the profile's stations injected and
 //!     z from the profile; vertices before the first or after the last
 //!     station interpolate across the ring's start.
 //!   - *TIN.* The export TIN's Delaunay factory (tolerance 0.1 ft or 0.1 x
 //!     0.3048 m in binary32): perimeter points, then control points inside
-//!     the polygon as mass points, the perimeter enforced, triangles outside
+//!     the polygon as mass points (both from the layer's control-point
+//!     quadtree query of the polygon extent grown by 2 x Elev Pt Tolerance,
+//!     in query order; the first perimeter point per station wins), the perimeter enforced, triangles outside
 //!     deleted; rasterized per output tile, combined over the cells holding
 //!     the polygon's extent.
 //! * **Ellipses**: output-tile pixel centres inside or on the ellipse (`<= 1`,
@@ -133,6 +144,7 @@ use crate::{
     MapError,
     effective_terrain::{Grid, OutputLattice},
     export_tin::{self, CleanTin, TILE, TileGrid},
+    terrain_profile::{self, TerrainSampler},
 };
 use serde::Deserialize;
 
@@ -207,6 +219,21 @@ pub struct GroundLine {
     /// features join only with equal tolerances.
     #[serde(default, deserialize_with = "nan_if_null")]
     pub elev_pt_tolerance: f64,
+}
+
+/// Elevations sampled for a ground line without a stored profile. They are
+/// carried beside the public [`GroundLine`], never in it, so a caller cannot
+/// mark a stored profile as sampled.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SampledEnds {
+    /// The stored profile is used.
+    Stored,
+    /// The single-source short-profile sampler's end elevations: a stored
+    /// two-station profile, densified as any other.
+    Short([f64; 2]),
+    /// RAS Mapper's default profile (the terrain at the two end vertices,
+    /// 7.0.1 terrain profiler), which is not densified.
+    Default([f32; 2]),
 }
 
 fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
@@ -399,6 +426,55 @@ impl Layer {
     }
 }
 
+/// Schema of [`forms_record`], advertised as `effective_terrain.supported_forms`
+/// by `ras2fim-batch method`. An engine without the field predates it: a
+/// caller should assume none of the forms below that 0.22.0 refused.
+pub const FORMS_SCHEMA: &str = "rasmapper-effective-terrain-forms/1";
+
+/// Stable form identifiers (`supported_forms.forms` keys). An identifier is
+/// never reused for another form; a form whose rule changes gets a new one.
+pub mod form {
+    pub const GROUND_LINE_STORED_PROFILE: &str = "ground_line_stored_profile";
+    pub const GROUND_LINE_CONTROL_POINTS: &str = "ground_line_control_points";
+    pub const NAMED_GROUND_LINE_SYSTEM: &str = "named_ground_line_system";
+    pub const DEFAULT_GROUND_LINE_PROFILE: &str = "default_ground_line_profile";
+    pub const REPEATED_GROUND_LINE_VERTICES: &str = "repeated_ground_line_vertices";
+    pub const POLYGON_CONSTANT: &str = "polygon_constant";
+    pub const POLYGON_INTERIOR_CONTROL_POINTS: &str = "polygon_interior_control_points";
+    pub const PERIMETER_CONTROL_POINT_BOUNDARY: &str = "perimeter_control_point_boundary";
+    pub const STORED_PROFILE_BOUNDARY: &str = "stored_profile_boundary";
+    pub const TERRAIN_SAMPLED_BOUNDARY: &str = "terrain_sampled_boundary";
+    pub const ELLIPSE: &str = "ellipse";
+    pub const PINNED_NAD83_REALIZATION_SOURCE: &str = "pinned_nad83_realization_source";
+}
+
+/// The forms this engine draws, each with the `hecras_version` rules
+/// ([`RasVersion::rule`]) under which it is drawn and qualified. A caller
+/// lifts its own refusal of a form only when the form is listed here with the
+/// request's rule. `kind: "source"` forms concern the terrain sources, not a
+/// modification layer, and do not depend on the rule.
+pub fn forms_record() -> Value {
+    const ALL: [&str; 3] = ["6.6", "6.7", "7.0.1"];
+    let m = |rules: &[&str], what: &str| json!({"kind": "modification", "hecras_rules": rules, "summary": what});
+    json!({
+        "schema": FORMS_SCHEMA,
+        "forms": {
+            form::GROUND_LINE_STORED_PROFILE: m(&ALL, "unnamed levee or channel ground line with a stored profile of >= 2 stations, no layer control points"),
+            form::GROUND_LINE_CONTROL_POINTS: m(&ALL, "unnamed ground line whose profile is set by layer control points within Elev Pt Tolerance"),
+            form::NAMED_GROUND_LINE_SYSTEM: m(&["7.0.1"], "named ground lines joined into systems, finite template, no layer control points, with a stored profile"),
+            form::DEFAULT_GROUND_LINE_PROFILE: m(&["7.0.1"], "unnamed ground line without a profile in a layer without control points: the unmodified terrain at the two end vertices, not densified"),
+            form::REPEATED_GROUND_LINE_VERTICES: m(&["7.0.1"], "ground line with consecutive repeated vertices, drawn without the repeats (at least two distinct vertices)"),
+            form::POLYGON_CONSTANT: m(&ALL, "one-ring polygon without boundary elevations and without interior control points: constant fill"),
+            form::POLYGON_INTERIOR_CONTROL_POINTS: m(&ALL, "one-ring polygon TIN with interior control points as mass points"),
+            form::PERIMETER_CONTROL_POINT_BOUNDARY: m(&ALL, "boundary elevations from control points within Elev Pt Tolerance of the perimeter"),
+            form::STORED_PROFILE_BOUNDARY: m(&["6.7", "7.0.1"], "boundary elevations from a stored perimeter profile, no perimeter control point"),
+            form::TERRAIN_SAMPLED_BOUNDARY: m(&["7.0.1"], "boundary elevations without a stored profile or perimeter control point: the unmodified terrain sampled along the ring by RAS Mapper's terrain profiler (sources, then the request's stitch_tin)"),
+            form::ELLIPSE: m(&ALL, "ellipse or circle, any rotation"),
+            form::PINNED_NAD83_REALIZATION_SOURCE: {"kind": "source", "summary": "a source whose EPSG code differs from the session's, pinned by crs_identity caller_verified_wkt (another NAD83 realization of the same projection and units), drawn unchanged; qualified on HEC-RAS 7.0.1 exports"}
+        }
+    })
+}
+
 pub fn method_record() -> Value {
     let tree = json!({
         "elevation_types": ["SetValue", "SetIfHigher", "SetIfLower"],
@@ -408,15 +484,15 @@ pub fn method_record() -> Value {
                                 "angles_deg_measured": [0.02, 180.0], "rule": "shared-pivot rectangles in the native Float32 small-sine branch"}
     });
     json!({
-        "basis": "ground lines and ellipses: interoperability study of RasMapperLib 7.0.1 (no vendor code used or copied); polygons: fitted against HEC-RAS 7.0.1 exports",
+        "basis": "ground lines, ellipses and the terrain profiler: interoperability study of RasMapperLib 7.0.1 (no vendor code used or copied; the profiler ported from ras-commander-fast-preprocess's Stage 1 port, MIT); polygons: fitted against HEC-RAS 7.0.1 exports",
         "supported": {
             "ground_line": {"subtypes": ["levee", "channel"], "elevation_types": ["SetValue", "SetIfHigher", "SetIfLower", "Add"],
-                             "requires": "one part; named features need a stored profile with at least two stations and a finite template",
+                             "requires": "one part; a stored profile of >= 2 stations, or none (with layer control points: the points set it; without: the 7.0.1 rule's default profile, the unmodified terrain at the end vertices, not densified; refused under the 6.6 and 6.7 rules unless short_profiles applies and refused for named features); named features: stored profile >= 2 stations, finite template, and no layer control points",
                              "single_station_profile": {"length_units": "feet", "rules": ["6.6", "7.0.1"],
                                                         "requires": "unnamed features without layer controls; the stored elevation is constant and does not require a terrain sampler"},
                              "short_profiles": {"basis": "export", "sources": 1, "downsample_factor": 1,
                                                 "length_units": "feet", "rules": ["6.6", "7.0.1"],
-                                                "requires": "unnamed features and no layer controls; one stored station is constant, an empty profile samples both ends from level zero"},
+                                                "requires": "unnamed features and no layer controls; one stored station is constant; an empty profile samples both ends from level zero without reading the stitch TIN under the 6.6 rule, and takes the terrain profiler's default profile (opening supplied stitch files and consulting them outside valid source blocks, also with sample_terrain_boundaries) under the 7.0.1 rule"},
                              "control_points": "layer control_points within the feature's elev_pt_tolerance of an unnamed centerline set the profile",
                              "named_system_6_6": {"release": "6.6", "measured_beta_releases": ["6.7 Beta 4", "6.7 Beta 5"],
                                                   "basis": "export", "sources": 1, "downsample_factor": 1,
@@ -428,7 +504,7 @@ pub fn method_record() -> Value {
                              "length_units": "feet (default) or meters: profile densification every 100 ft (single features 100/3.281 m, systems 30.48 m)"},
             "polygon": {"elevation_types": ["SetValue", "SetIfHigher", "SetIfLower", "Add"],
                         "constant": "no boundary elevations and no control point inside: constant fill",
-                        "tin": "boundary elevations from perimeter control points or a stored perimeter profile, interior control points as mass points",
+                        "tin": "boundary elevations from perimeter control points, else a stored perimeter profile, else (7.0.1 rule, or explicit sample_terrain_boundaries) the unmodified terrain sampled along the perimeter by RAS Mapper's terrain profiler (sources and the stored stitch TIN, filter 0.01); interior control points as mass points, inserted in the quadtree's query order",
                         "shape_z": "one finite Float32-representable vertex_z per vertex of a single ring with generate_boundary=false; a closed ring repeats the first elevation",
                         "disjoint_rectangles": {"releases": ["6.6", "7.0.1"], "epsg": 2275, "cell_size_ft": 4.0,
                                                 "basis": "export", "sources": 1, "downsample_factor": 1, "full_extent": true,
@@ -454,12 +530,12 @@ pub fn method_record() -> Value {
             "prepared_levee": {"elevation_types": ["SetIfHigher"], "releases": ["6.6", "7.0.1"],
                      "requires": "one release-matched native Levee1 development TIN with finite nondegenerate counter-clockwise triangles, one source, factor-1 export, no other modification layer or covered terrain void"}
         },
-        "ground_line_rule": "profile: binary32 stations shifted to start at 0, clamped to the length, first value per station, 100 ft (100/3.281 m) densification from a running start that only advances over segments longer than the spacing, length appended when the last station is > 0.01 short; binary32 linear query clamped at both ends. Offset lines: toes at Max Reach/2, ridges at Top Width/2, M = centerline station; joints meet at the offset-segment intersection (M averaged) or get the previous end, an arc split while chord-mid/r < 0.95, and the next start; square ends; self-intersections trimmed (farthest crossing later segment, M averaged); profile stations injected by M fraction. Centre and ridges z = profile(station); toes z = profile -/+ (Max Reach/2 - Top Width/2)/slope (binary32 half-widths, binary64 product), slope 0 read as 0.001; Max Reach <= Top Width folds the toes inside the ridges (those strips draw nothing). Ribbon TIN (left toe, left ridge, centre, right ridge, right toe; 0.01 dedupe; shorter diagonal, ties advance the right ribbon; fan at the end), rasterized per 256-pixel output tile with the export TIN rasterizer (inclusive, last triangle wins, clockwise triangles draw nothing). Top Width <= 0 or Max Reach <= 0: no change",
+        "ground_line_rule": "profile: binary32 stations shifted to start at 0, clamped to the length when more than 0.01 beyond it, first value per station, layer control points within Elev Pt Tolerance in RAS Mapper's quadtree query order (box = centerline extent + 2 x tolerance; last at a shared station wins), 100 ft (100/3.281 m) densification from a running start that only advances over segments longer than the spacing, length appended when the last station is > 0.01 short; binary32 linear query (slope = (y2 - y1)/(x2 - x1), y1 + slope (x - x1)), clamped at both ends. Offset lines: toes at Max Reach/2, ridges at Top Width/2, M = centerline station; joints meet at the offset-segment intersection (M averaged) or get the previous end, an arc split while chord-mid/r < 0.95, and the next start; square ends; self-intersections trimmed (farthest crossing later segment, M averaged); profile stations injected by M fraction. Centre and ridges z = profile(station); toes z = profile -/+ (Max Reach/2 - Top Width/2)/slope (binary32 half-widths, binary64 product), slope 0 read as 0.001; Max Reach <= Top Width folds the toes inside the ridges (those strips draw nothing). Ribbon TIN (left toe, left ridge, centre, right ridge, right toe; 0.01 dedupe; shorter diagonal, ties advance the right ribbon; fan at the end), rasterized per 256-pixel output tile with the export TIN rasterizer (inclusive, last triangle wins, clockwise triangles draw nothing). Top Width <= 0 or Max Reach <= 0: no change",
         "system_rule": "named features joined in feature-ID order (same name, elevation type and Elev Pt Tolerance; end-to-start within 60 ft; nearest first), centerline = members' vertices concatenated; profile = member profiles offset by the running last station, each member's first point a control cross section (Max Reach <= 0 read as 2 x Top Width) that enters the centre profile first (the next feature's start elevation wins at a junction); a closing cross section at the system end; per section, cross-section lines perpendicular to the chord half a reach up and down the centerline carry the trapezoid (Top Width = Max Reach narrowed by 0.01), a changing template with positive Transition Percent ends its section Top Width x Transition Percent early (NaN adds nothing); toe and ridge stream lines grown in 4-16 lateral steps (resample, smooth blend, Douglas-Peucker, crossing trims), M-fraction injection, template values interpolated by station; same ribbon TIN and rasterizer; drawn at the highest member feature ID",
-        "polygon_rule": "constant: pixel centre inside (even-odd). TIN: perimeter profile from control points within Elev Pt Tolerance of the perimeter (boundary elevations on), else the stored profile (on), vertex elevations at perimeter stations for shape Z (boundary elevations off), or the constant Elevation Value; Douglas-Peucker filtered at 0.01 ft (binary32); perimeter points with z from the profile (wrapping across the ring start); Delaunay factory of the export TIN at 0.1 ft (binary32 widened), extent of perimeter and mass points (10 x tolerance, 1:8) widened to 3 x the perimeter's, perimeter then interior control points inserted, perimeter enforced, triangles touching the super polygon deleted and the deletion flooded across non-perimeter edges; rasterized per output tile over the cells holding the polygon's extent",
+        "polygon_rule": "constant: pixel centre inside (even-odd). TIN: perimeter profile from control points within Elev Pt Tolerance of the perimeter (boundary elevations on; the layer quadtree's query order over the polygon extent + 2 x tolerance, first per station wins), else the stored profile (on), else the terrain-sampled profile (7.0.1 rule or explicit sample_terrain_boundaries), vertex elevations at perimeter stations for shape Z (boundary elevations off), or the constant Elevation Value; Douglas-Peucker filtered at 0.01 ft (binary32); perimeter points with z from the profile (wrapping across the ring start); Delaunay factory of the export TIN at 0.1 ft (binary32 widened), extent of perimeter and mass points (10 x tolerance, 1:8) widened to 3 x the perimeter's, perimeter then interior control points inserted, perimeter enforced, triangles touching the super polygon deleted and the deletion flooded across non-perimeter edges; rasterized per output tile in RAS Mapper's spatial-index order over the cells holding the polygon's extent",
         "ellipse_rule": "per output-tile pixel centre: circle (equal radii) distance <= radius; otherwise (c dx + s dy)^2/rx^2 + (s dx - c dy)^2/ry^2 <= 1 with c, s = cos, sin(-rotation degrees), so a positive rotation turns the RadiusX axis clockwise in map view (y up), as in HEC-RAS 6.6 and 7.0.1 exports",
         "rectangle_triangle_pier_rule": "constant elevation at output-tile pixel centers after clockwise rotation in map view. Angles must lie in [-360, 360] degrees. Full single-source 4-ft EPSG:2275 exports under the 6.6 and 7.0.1 rules rotate geometry in binary32. Rectangles and nose-free piers use the eight-vertex footprint, and triangles use inclusive barycentric weights from -1e-6 through 1+1e-6. Other affine paths refuse samples near an edge",
-        "combine": "binary32 on the unrounded terrain (the mosaic and export TIN hold binary32 values; 1/32 rounding once after all modifications): a nodata terrain pixel takes the modification value; SetValue replaces; Add adds; SetIfHigher/SetIfLower replace when strictly higher/lower; layers stable-sorted by ascending Priority and applied in reverse (Priority 0 last, so it wins), features in stored order",
+        "combine": "binary32 on the unrounded terrain (the mosaic and export TIN hold binary32 values; 1/32 rounding once after all modifications): a nodata terrain pixel takes the modification value; SetValue replaces; Add adds; SetIfHigher/SetIfLower replace when strictly higher/lower; layers stable-sorted by ascending Priority and applied in reverse (Priority 0 last, so it wins); within a layer, features in stored order, except polygon layers, whose features are drawn per output tile in the layer spatial index's order (see polygon_rule), so a lower feature ID can overwrite a higher one",
         "rounding": "binary32 throughout, then nearest 1/32 (ties to even) once at the end",
         "hecras_version": "a HEC-RAS release label from effective_terrain.hecras_versions (omitted: the 7.0.1 rule); any other label is refused before any read. Rules: 7.0.1 (7.0, 7.0.0, 7.0.1, 7.0.2); 6.6 (measured on HEC-RAS 6.6 exports): ground lines with Max Reach not wider than one output-tile cell are not drawn, the qualified two-member named levee system uses the nominal station for its shortened downstream section; boundary elevations without perimeter control points require terrain sampling, all else as 7.0.1; 6.7 (6.7, 6.7 Beta 4, 6.7 Beta 5): the exact Beta 4 and Beta 5 labels enable the same qualified named system as 6.6, and a generic 6.7 label refuses it; otherwise the 6.6 rule, except that boundary elevations without perimeter control points come from the stored profile as under 7.0.1 (a polygon with neither is still refused). Releases before 6.6 and after 7.0.2 are not qualified",
         "qualified": {
@@ -472,8 +548,9 @@ pub fn method_record() -> Value {
             "hecras_versions (per-release qualification, 2026-11-12; this engine, ras2fim-batch effective-terrain, request schema 2, layers staged by the ras-commander reader with the release's rule; RAS Mapper exports with rasterize_modifications=True, downsample_factor=1, two repeats per release, identical)": "HEC-RAS 6.6, 6.7 Beta 4, 6.7 Beta 5, 7.0, 7.0.1 and 7.0.2 on a 20 ft single-source terrain (28 forms, 2 fixture-invalid excluded; 9 perimeter-control-point and control-point-line forms; 5 writer-authored perimeter-control-point polygons; the same 28 forms in a window whose minimum-Y edge cuts 8 ellipses and 5 polygons), Bald Eagle Terrain50 windows (8 rotated ellipses; 4 notebook-321 layers) and Helena 1 m (2 channel lines): every layer the release's rule accepts has 0 mask and 0 value differences against both exports (6.6 rule 18 of the 26 synthetic forms, 6.7 rule 23 including 5 stored-profile boundary polygons, 7.0.1 rule 26), and the base terrain is exact. Each release label gives the same bits as its rule. HEC-RAS 6.5 and earlier match neither rule (ground lines with control points, base interpolation at non-integer cell sizes) and are refused",
             "ellipse rotation and multi-part polygons (Bald Eagle Creek copy, 20 ft, 300 x 300 px extent exports, HEC-RAS 6.6 and 7.0.1, two repeats agree)": "ellipses 420 x 110 ft at rotations 0, 30, 90, -30, 45, 150, 120, -63.5: 0 mask and 0 value differences in both versions (a counter-clockwise reading would differ by 444-487 px at every rotation but 0 and 90). Multi-part constant polygons (holes in all four windings, disjoint parts, overlapping parts, hole ring first, hole with an island): even-odd fill differed by 70-467 px per case; the exports fill holes and islands, join overlaps and draw triangulation artefacts for disjoint parts and a leading hole ring, identically in 6.6 and 7.0.1; refused"
         },
-        "known_differences": "RasMapperLib's binary64 powers (.NET Framework Math.Pow, e.g. distances as Pow(x, 0.5)) are not correctly rounded; this engine uses correctly rounded square roots and products. On terrain C's 3-feature system this moves 4 stream-line points by up to 6e-5 ft; no pixel changed in the measured cases",
-        "refused": "boundary elevations sampled from the terrain unless the export request explicitly enables sampling, multi-part polygons (an interior ring or several parts: RAS Mapper joins the parts into one perimeter-TIN ring, filling holes, with triangulation artefacts that depend on part order and placement), named ground lines with a NaN template, a NaN Top Width with a finite Max Reach, multi-part features, any other modification type (the caller also refuses duplicate priorities)"
+        "terrain_sampled (2026-11-27, HEC-RAS 7.0.1 extent exports, two repeats, pixels where they disagree excluded)": "real terrain E, whole terrain with all 6 layers (1.14G px, 507,146 modified px): 0 mask and 2 value differences, both one 1/32 ft step on levee side slopes at inner bends (unexplained ties); its boundary-elevation polygon layer (14 polygons: 9 sampled from the terrain, 5 with perimeter and interior control points): 0 mask and 0 value differences; polygons with control points checked one per layer because RAS Mapper's export is not deterministic when several are drawn together (repeat exports differ by up to 10 ft); real terrain K (1 m DEM in feet, 806 channels, 130 without a profile): seven windows including a 1.86M px window with profiled, bent and profile-less channels, 0 differences; corpus L (nine layers including a 121-polygon constant layer, culvert channels with repeated vertices and a source in another NAD83 realization): five windows, 484,261 modified px, 0 differences; Bald Eagle sampled and stored boundary polygons, 2,441 px, 0 differences",
+        "known_differences": "Two levee side-slope pixels at inner bends whose modification value is just above a 1/32 tie (terrain E, 2 px at 1/32 ft): RAS Mapper's export rounds them up. The engine's ribbon TINs of terrain E's 27 ground-line features are bit-identical to RasMapperLib's ComputeTin (points and triangle order), and RasMapperLib's in-memory rasterization of them gives the engine's binary32 tie at both pixels; only the terrain export holds a value one binary32 step higher; not explained, and accepted by the maintainer as a documented known difference (2026-11-28). The stored-station clamp tolerance (0.01) is inferred from exports, which bound it between 0.00045 and 32.3 ft. RasMapperLib's ComputeTin applies the strict test (it clamps corpus L's channel, one binary32 step on 35 of 80 TIN points), but the export does not, and the engine follows the export. RAS Mapper's export of a polygon layer with several control-point polygons is not repeatable (a native race). RasMapperLib's binary64 powers (.NET Framework Math.Pow, e.g. distances as Pow(x, 0.5)) are not correctly rounded; this engine uses correctly rounded square roots and products. On terrain C's 3-feature system this moves 4 stream-line points by up to 6e-5 ft; no pixel changed in the measured cases",
+        "refused": "boundary elevations sampled from the terrain under the 6.6 and 6.7 rules unless the export request explicitly enables sampling, ground lines without a profile under the 6.6 and 6.7 rules unless short_profiles applies, multi-part polygons (an interior ring or several parts: RAS Mapper joins the parts into one perimeter-TIN ring, filling holes, with triangulation artefacts that depend on part order and placement), named ground lines with a NaN template or in a layer with control points, a NaN Top Width with a finite Max Reach, multi-part features, any other modification type (the caller also refuses duplicate priorities)"
     })
 }
 
@@ -491,7 +568,7 @@ pub fn validate(layers: &[Layer]) -> Result<(), MapError> {
 
 pub(crate) fn validate_with_short_ground_profiles(
     layers: &[Layer],
-    can_use_short_profiles: bool,
+    _can_use_short_profiles: bool,
 ) -> Result<(), MapError> {
     for l in layers {
         match l {
@@ -514,15 +591,26 @@ pub(crate) fn validate_with_short_ground_profiles(
                 for f in features {
                     // With control points RAS Mapper builds the profile from
                     // them, so a stored profile may be empty.
+                    // Without control points an empty profile is RAS Mapper's
+                    // default profile (the terrain at the end vertices), and a
+                    // single-station profile is allowed for unnamed features in
+                    // feet without control points. Named features always need
+                    // a stored profile of two or more stations: the system path
+                    // reads it even when the layer has control points.
                     let named = !f.system_name.trim().is_empty();
-                    let short_profile = *length_units == LengthUnits::Feet
+                    if f.profile.is_empty() && named {
+                        return Err(MapError::Unsupported(format!(
+                            "ground line layer {name:?}: named ground lines without a stored profile are not qualified"
+                        )));
+                    }
+                    let one_station = *length_units == LengthUnits::Feet
                         && !named
-                        && (f.profile.len() == 1 || can_use_short_profiles);
-                    if f.points.len() < 2
-                        || (f.profile.len() < 2 && (named || (!with_cps && !short_profile)))
-                    {
+                        && !with_cps
+                        && f.profile.len() == 1;
+                    let empty_ok = !named && (with_cps || f.profile.is_empty());
+                    if f.points.len() < 2 || (f.profile.len() < 2 && !one_station && !empty_ok) {
                         return Err(invalid(format!(
-                            "ground line layer {name:?}: needs >= 2 points and >= 2 profile stations"
+                            "ground line layer {name:?}: needs >= 2 points and 0 or >= 2 profile stations"
                         )));
                     }
                     if with_cps
@@ -554,9 +642,11 @@ pub(crate) fn validate_with_short_ground_profiles(
                             "ground line layer {name:?}: a NaN Top Width with a finite Max Reach fails in RAS Mapper's export"
                         )));
                     }
-                    if f.points.windows(2).any(|w| w[0] == w[1]) {
+                    // Repeated vertices are dropped (`dedupe_vertices`); a line
+                    // must keep two distinct ones.
+                    if f.points.windows(2).all(|w| w[0] == w[1]) {
                         return Err(MapError::Unsupported(format!(
-                            "ground line layer {name:?}: repeated vertex"
+                            "ground line layer {name:?}: a ground line with a single distinct vertex"
                         )));
                     }
                 }
@@ -970,11 +1060,29 @@ fn simple_offset(stream: &[Pm], width: f64) -> (Vec<Pm>, Vec<Pm>) {
     (left, right)
 }
 
+/// A stored station is moved onto the line length only when it lies more than
+/// this beyond it (feet or meters, as the profile). Inferred from exports:
+/// corpus L keeps a station 0.00045 ft beyond the length where it is
+/// (clamping it flips 3 ties under the binary32 query), terrain E clamps one
+/// 32.3 ft beyond; 0.01 is the closing-station tolerance of the same profile.
+/// The study's strict test (`(double)station > Length`, L.1) was re-run in
+/// round 5: the raw stored vertices of L's channel (two, no repeats) give a
+/// Pow-sum length of 1,464.8995737 ft, below its stored 1,464.90002, and the
+/// strict test brings back exactly those 3 pixels on every retained case.
+/// Round 6 (diagnostic oracle, read-only): RasMapperLib's own
+/// `GroundLineModificationLayer.ComputeTin` on that channel does apply the
+/// strict clamp (its end-station TIN points take the stored end value
+/// exactly, 35 of 80 points one binary32 step above this engine's), yet the
+/// terrain export keeps the station; the export builds this profile
+/// differently from `ComputeTin`, so its threshold cannot be read from it.
+const STATION_CLAMP_TOLERANCE: f64 = 0.01;
+
 /// Binary32 profile `(station, value)`, sorted.
 type Profile = Vec<(f32, f32)>;
 
-/// Linear in binary32, clamped at both ends (the first station above `x`
-/// bounds the interval).
+/// RAS Mapper's `Point2DCollection.Query`: binary32 throughout, slope first
+/// (`slope = (y2 - y1) / (x2 - x1)`, `d = x - x1`, `y1 + slope * d`);
+/// clamped at both ends (the first station above `x` bounds the interval).
 fn query(p: &[(f32, f32)], x: f32) -> f32 {
     for (i, s) in p.iter().enumerate() {
         if x < s.0 {
@@ -983,7 +1091,8 @@ fn query(p: &[(f32, f32)], x: f32) -> f32 {
             }
             let a = p[i - 1];
             let slope = (s.1 - a.1) / (s.0 - a.0);
-            return a.1 + slope * (x - a.0);
+            let d = x - a.0;
+            return a.1 + slope * d;
         }
     }
     p[p.len() - 1].1
@@ -1011,8 +1120,16 @@ fn levee_profile(
     seeded_profile(&[], &stored, line, len, spacing, cps)
 }
 
+/// RAS Mapper's default ground-line profile (empty stored profile, no
+/// control point in the layer): the unmodified terrain at the first and last
+/// vertex at stations 0 and the length, not densified.
+fn default_levee_profile(z0: f32, z1: f32, len: f64) -> Profile {
+    vec![(0.0, z0), (len as f32, z1)]
+}
+
 /// `seed` stations (control cross sections) are entered first; then the
-/// stored stations, shifted so the first is 0 and clamped to the length; the
+/// stored stations, shifted so the first is 0 and clamped to the length when
+/// more than `STATION_CLAMP_TOLERANCE` beyond it; the
 /// first value per station wins. Then the long-segment densification and the
 /// appended length.
 fn seeded_profile(
@@ -1035,7 +1152,7 @@ fn seeded_profile(
     if let Some(&(first, _)) = stored.first() {
         let shift = if first != 0.0 { -first } else { 0.0 };
         for &(x0, y) in stored {
-            let x = if x0 as f64 > len {
+            let x = if x0 as f64 > len + STATION_CLAMP_TOLERANCE {
                 len as f32
             } else {
                 x0 + shift
@@ -1160,7 +1277,12 @@ fn centre_line(line: &[Pm], prof: &[(f32, f32)], total: f64) -> Vec<Pm> {
 }
 
 /// Injects a point wherever the offset line's M crosses one of the interior
-/// `fractions` (segments of constant M, such as arcs, are skipped).
+/// `fractions` (segments of constant M, such as arcs, are skipped). The
+/// along-ribbon distance is cast to binary32 before use (study L.2; dropping
+/// the cast breaks E pixels). The first fraction is measured on the first
+/// non-constant segment without searching for the segment that holds it;
+/// searching for it (L.2's literal reading) leaves 193 differing pixels on
+/// terrain E instead of 2 (round 5).
 fn inject_fractions(p: &[Pm], fr: &[f64]) -> Vec<Pm> {
     if fr.len() < 2 || p.len() < 2 {
         return p.to_vec();
@@ -1294,7 +1416,7 @@ pub(crate) fn ground_line_tin(
     subtype: GroundLineSubtype,
     units: LengthUnits,
     cps: &[ControlPoint],
-    sampled_ends: Option<[f64; 2]>,
+    sampled_ends: SampledEnds,
 ) -> Option<CleanTin> {
     let reach = f.max_reach as f32;
     let top = f.top_width as f32;
@@ -1303,8 +1425,10 @@ pub(crate) fn ground_line_tin(
     }
     let line: Vec<Pm> = f.points.iter().map(|p| Pm::xy(p[0], p[1])).collect();
     let total = length(&line);
-    let end_profile =
-        sampled_ends.map(|[start, end]| [[0.0, start], [f64::from(total as f32), end]]);
+    let end_profile = match sampled_ends {
+        SampledEnds::Short([start, end]) => Some([[0.0, start], [f64::from(total as f32), end]]),
+        SampledEnds::Stored | SampledEnds::Default(_) => None,
+    };
     let stored = end_profile
         .as_ref()
         .map_or(f.profile.as_slice(), |p| p.as_slice());
@@ -1313,7 +1437,11 @@ pub(crate) fn ground_line_tin(
     } else {
         Some((cps, f.elev_pt_tolerance as f32))
     };
-    let prof = levee_profile(stored, &line, total, units.profile_spacing(), cp);
+    let prof = if let SampledEnds::Default([z0, z1]) = sampled_ends {
+        default_levee_profile(z0, z1, total)
+    } else {
+        levee_profile(stored, &line, total, units.profile_spacing(), cp)
+    };
     let stream = dedupe_xy(&line, 0.001_f32 as f64);
     if stream.len() < 2 {
         return None;
@@ -2573,7 +2701,10 @@ fn control_point_stations(
     let mut at_end = has(keys, len as f32);
     let (mut lo_v, mut lo_s, mut hi_v, mut hi_s) = (0.0_f32, f64::MAX, 0.0_f32, f64::MIN);
     let (first, last) = (line[0], line[line.len() - 1]);
-    for cp in cps {
+    for cp in control_point_query_order(cps, tol, line)
+        .into_iter()
+        .map(|i| &cps[i as usize])
+    {
         if cp.elevation.is_nan() {
             continue;
         }
@@ -2616,7 +2747,39 @@ fn control_point_stations(
     }
 }
 
-/// Douglas-Peucker filter of a profile in binary32 (first and last kept).
+/// The control points a ground line considers, in RAS Mapper's order
+/// (`ControlPoints.SpatialQueryFIDs` on the layer's point quadtree; study
+/// sections H.2 and I.2): the line's extent grown by 2 x Elev Pt Tolerance on
+/// every side. Later points overwrite earlier ones at a shared binary32
+/// station, so this order picks the winner.
+fn control_point_query_order(cps: &[ControlPoint], tol: f32, line: &[Pm]) -> Vec<u32> {
+    let tree = control_point_tree(cps);
+    query_grown(&tree, bbox_of(line.iter().map(|p| (p.x, p.y))), tol)
+}
+
+/// The layer's control-point quadtree, built from every point in stored
+/// order (RAS Mapper's `PointFeatureLayer.CreateQuadTree`).
+fn control_point_tree(cps: &[ControlPoint]) -> crate::cp_quadtree::QuadTree {
+    crate::cp_quadtree::QuadTree::new(cps.iter().map(|c| [c.x, c.y]).collect())
+}
+
+/// `SpatialQueryFIDs` on a feature extent `[x0, y0, x1, y1]` grown by
+/// 2 x Elev Pt Tolerance on every side, in the quadtree's query order.
+///
+/// A NaN or negative tolerance never shrinks the box below the extent: the
+/// distance tests reject every perimeter or line point then, but points inside
+/// a polygon remain mass points (as before the quadtree order was ported).
+fn query_grown(tree: &crate::cp_quadtree::QuadTree, b: [f64; 4], tol: f32) -> Vec<u32> {
+    // `f64::max` returns 0 for a NaN growth.
+    let g = (2.0 * tol as f64).max(0.0);
+    tree.query(b[0] - g, b[2] + g, b[1] - g, b[3] + g)
+}
+
+/// Douglas-Peucker filter of a profile (first and last kept). Stations and
+/// values are binary32; the cross product is evaluated in binary64 (each
+/// product exact, the sums rounded). Binary32 cross terms err by up to 0.25
+/// at elevations near 1,600 ft and keep points RAS Mapper drops (Bald Eagle
+/// synthetic polygons, 2026-11-27).
 fn profile_filter(p: &Profile, tol: f32) -> Profile {
     let n = p.len();
     let mut keep = Vec::new();
@@ -2633,9 +2796,11 @@ fn profile_filter(p: &Profile, tol: f32) -> Profile {
         let (a, b) = (p[first], p[last]);
         let d3 = (((b.0 - a.0) as f64).powi(2) + ((b.1 - a.1) as f64).powi(2)).sqrt() as f32;
         let (mut best, mut at) = (0.0_f32, 0);
+        let (a0, a1, b0, b1) = (a.0 as f64, a.1 as f64, b.0 as f64, b.1 as f64);
         for (i, q) in p.iter().enumerate().take(last).skip(first + 1) {
-            let v =
-                (a.0 * b.1 + b.0 * q.1 + q.0 * a.1 - b.0 * a.1 - q.0 * b.1 - a.0 * q.1).abs() / d3;
+            let (q0, q1) = (q.0 as f64, q.1 as f64);
+            let v = ((a0 * b1 + b0 * q1 + q0 * a1 - b0 * a1 - q0 * b1 - a0 * q1).abs() / d3 as f64)
+                as f32;
             if v > best {
                 best = v;
                 at = i;
@@ -2689,6 +2854,139 @@ fn perimeter_points(ring: &[Pm], prof: &Profile) -> Option<Vec<Pm>> {
     Some(out)
 }
 
+fn multi_part_polygon(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: multi-part polygons with boundary elevations, shape Z or control points are not qualified"
+    ))
+}
+
+fn v66_samples_boundaries(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: HEC-RAS 6.6 samples boundary elevations from the terrain (not qualified)"
+    ))
+}
+
+fn sampled_boundaries_v7_only(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: boundary elevations sampled from the terrain (no stored profile, no perimeter control point) are qualified for the 7.0.1 rule only"
+    ))
+}
+
+fn sampled_boundaries_need_sources(name: &str) -> MapError {
+    MapError::Unsupported(format!(
+        "polygon layer {name:?}: boundary elevations sampled from the terrain need the terrain sources"
+    ))
+}
+
+/// Whether a control point lies within Elev Pt Tolerance of the perimeter,
+/// outside the polygon (the perimeter-profile test of [`polygon_tin`]).
+fn has_perimeter_control(
+    f: &Polygon,
+    cps: &[ControlPoint],
+    cp_tree: &crate::cp_quadtree::QuadTree,
+) -> bool {
+    if !f.generate_boundary || f.use_shape_z {
+        return false;
+    }
+    let mut ring: Vec<Pm> = f.rings[0].iter().map(|p| Pm::xy(p[0], p[1])).collect();
+    let (a, b) = (ring[0], ring[ring.len() - 1]);
+    if !(a.x == b.x && a.y == b.y) {
+        ring.push(a);
+    }
+    let tol = f.elev_pt_tolerance as f32;
+    let extent = bbox_of(f.rings.iter().flatten().map(|p| (p[0], p[1])));
+    query_grown(cp_tree, extent, tol)
+        .into_iter()
+        .map(|i| &cps[i as usize])
+        .any(|c| {
+            !c.elevation.is_nan()
+                && !point_in_rings(&f.rings, c.x, c.y, false)
+                && nearest_on(&ring, Pm::xy(c.x, c.y)).1 <= tol as f64
+        })
+}
+
+/// Whether a polygon's stored perimeter profile spans more than its perimeter
+/// (the refusal of [`perimeter_points`]).
+fn stored_profile_longer_than_perimeter(f: &Polygon) -> bool {
+    if f.profile.len() < 2 {
+        return false;
+    }
+    let mut ring: Vec<Pm> = f.rings[0].iter().map(|p| Pm::xy(p[0], p[1])).collect();
+    let (a, b) = (ring[0], ring[ring.len() - 1]);
+    if !(a.x == b.x && a.y == b.y) {
+        ring.push(a);
+    }
+    let len0 = length(&ring);
+    let mut min_s = f32::INFINITY;
+    let mut max_s = f32::NEG_INFINITY;
+    for p in &f.profile {
+        let s = p[0] as f32;
+        if s.is_finite() {
+            min_s = min_s.min(s);
+            max_s = max_s.max(s);
+        }
+    }
+    if !min_s.is_finite() || !max_s.is_finite() || min_s >= max_s {
+        return false;
+    }
+    let plen = (max_s - min_s) as f64;
+    (len0 - plen).abs() > 0.01 && plen > len0
+}
+
+/// The release refusals of [`polygon_tin`], checked for every polygon that
+/// needs a TIN whether or not it reaches the output grid, so that a request
+/// is refused (or not) independently of its crop.
+#[allow(clippy::too_many_arguments)]
+fn polygon_release_check(
+    f: &Polygon,
+    cps: &[ControlPoint],
+    cp_tree: &std::cell::OnceCell<crate::cp_quadtree::QuadTree>,
+    name: &str,
+    samples_boundaries: bool,
+    has_boundary_sampler: bool,
+    has_terrain_sampler: bool,
+    v7: bool,
+) -> Result<(), MapError> {
+    if f.rings.len() != 1 {
+        return Err(multi_part_polygon(name));
+    }
+    if !f.generate_boundary {
+        return Ok(());
+    }
+    let refusal = if samples_boundaries {
+        (!has_boundary_sampler).then(|| v66_samples_boundaries(name))
+    } else if f.profile.is_empty() && !has_boundary_sampler {
+        if !v7 {
+            Some(sampled_boundaries_v7_only(name))
+        } else if !has_terrain_sampler {
+            Some(sampled_boundaries_need_sources(name))
+        } else {
+            None
+        }
+    } else if !f.profile.is_empty() && stored_profile_longer_than_perimeter(f) {
+        Some(MapError::Unsupported(format!(
+            "polygon layer {name:?}: a perimeter profile longer than the perimeter is not qualified"
+        )))
+    } else {
+        None
+    };
+    match refusal {
+        Some(error)
+            if !has_perimeter_control(f, cps, cp_tree.get_or_init(|| control_point_tree(cps))) =>
+        {
+            Err(error)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Bytes a cached polygon TIN holds.
+fn tin_bytes(tin: &CleanTin) -> u64 {
+    (tin.points.capacity() as u64)
+        .saturating_mul(size_of::<[f64; 3]>() as u64)
+        .saturating_add((tin.triangles.capacity() as u64).saturating_mul(12))
+}
+
 /// Whether a polygon needs RAS Mapper's perimeter TIN rather than the
 /// constant fill: boundary elevations, shape Z, or a control point inside.
 fn polygon_needs_tin(f: &Polygon, cps: &[ControlPoint]) -> bool {
@@ -2700,18 +2998,22 @@ fn polygon_needs_tin(f: &Polygon, cps: &[ControlPoint]) -> bool {
 }
 
 /// The perimeter TIN of a polygon (single ring; [`validate`] refuses more).
+#[allow(clippy::too_many_arguments)]
 fn polygon_tin(
     f: &Polygon,
     cps: &[ControlPoint],
+    cp_tree: &crate::cp_quadtree::QuadTree,
     units: LengthUnits,
     name: &str,
     samples_boundaries: bool,
-    sampler: &mut Option<&mut BoundarySampler<'_>>,
+    boundary_sampler: &mut Option<&mut BoundarySampler<'_>>,
+    terrain_sampler: Option<&TerrainSampler>,
+    v7: bool,
+    retained: u64,
+    tin_budget: Option<u64>,
 ) -> Result<Option<CleanTin>, MapError> {
     if f.rings.len() != 1 {
-        return Err(MapError::Unsupported(format!(
-            "polygon layer {name:?}: multi-part polygons with boundary elevations, shape Z or control points are not qualified"
-        )));
+        return Err(multi_part_polygon(name));
     }
     let mut ring: Vec<Pm> = f.rings[0].iter().map(|p| Pm::xy(p[0], p[1])).collect();
     if f.use_shape_z {
@@ -2729,10 +3031,20 @@ fn polygon_tin(
     let cum = cumulative(&ring);
     let mut pf: Profile = Vec::new();
     let mut point_limit = None;
+    let mut explicit_boundary = false;
     let mut stations: Vec<f64> = Vec::new();
     let mut mass: Vec<[f64; 3]> = Vec::new();
     let mut on_perimeter = 0;
-    for c in cps {
+    let mut sampled_profile: Option<Profile> = None;
+    // RAS Mapper's `ComputePolygonCtrlPts` (study L.3): the layer's quadtree
+    // query of the polygon extent grown by 2 x Elev Pt Tolerance, in query
+    // order. Interior points become mass points (and Delaunay insertions) in
+    // that order; on the perimeter, the first point per station wins.
+    let extent = bbox_of(f.rings.iter().flatten().map(|p| (p[0], p[1])));
+    for c in query_grown(cp_tree, extent, tol)
+        .into_iter()
+        .map(|i| &cps[i as usize])
+    {
         if c.elevation.is_nan() {
             continue;
         }
@@ -2760,34 +3072,25 @@ fn polygon_tin(
             }
         }
     } else if f.generate_boundary && on_perimeter == 0 {
-        if samples_boundaries || f.profile.is_empty() {
-            let Some(sample) = sampler.as_deref_mut() else {
-                let reason = if samples_boundaries {
-                    "HEC-RAS 6.6 samples boundary elevations from the terrain (not qualified)"
-                } else {
-                    "boundary elevations sampled from the terrain (no stored profile, no perimeter control point) are not qualified"
-                };
-                return Err(MapError::Unsupported(format!(
-                    "polygon layer {name:?}: {reason}"
-                )));
+        if samples_boundaries {
+            let Some(sample) = boundary_sampler.as_deref_mut() else {
+                return Err(v66_samples_boundaries(name));
             };
             if !total.is_finite() || total > f32::MAX as f64 {
                 return Err(MapError::Unsupported(format!(
                     "polygon layer {name:?}: perimeter exceeds Float32 station range"
                 )));
             }
-            let (profile, budget) = sample(&f.rings[0], units)?;
+            let (profile, budget) = sample(&f.rings[0], units, retained)?;
             pf = profile;
             if pf.is_empty() {
                 return Err(MapError::Unsupported(format!(
                     "polygon layer {name:?}: terrain sampling returned no perimeter elevations"
                 )));
             }
-            // Charge the expanded ring, station lookup, factory point and
-            // triangle arrays, cavity worklists, and the compact output.
-            // Constraint splits also check the admitted point count.
             const BYTES_PER_TIN_POINT: u64 = 1024;
             let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
+            // `budget` is already net of `retained` (deducted before sampling).
             let limit = (budget.saturating_sub(profile_bytes) / BYTES_PER_TIN_POINT)
                 .min(i32::MAX as u64 / 4) as usize;
             let planned = ring
@@ -2799,6 +3102,75 @@ fn polygon_tin(
                 return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
             }
             point_limit = Some(limit);
+            explicit_boundary = true;
+        } else if f.profile.is_empty() {
+            if !total.is_finite() || total > f32::MAX as f64 {
+                return Err(MapError::Unsupported(format!(
+                    "polygon layer {name:?}: perimeter exceeds Float32 station range"
+                )));
+            }
+            if let Some(sample) = boundary_sampler.as_deref_mut() {
+                let (profile, budget) = sample(&f.rings[0], units, retained)?;
+                pf = profile;
+                if pf.is_empty() {
+                    return Err(MapError::Unsupported(format!(
+                        "polygon layer {name:?}: terrain sampling returned no perimeter elevations"
+                    )));
+                }
+                const BYTES_PER_TIN_POINT: u64 = 1024;
+                let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
+                // `budget` is already net of `retained` (deducted before sampling).
+                let limit = (budget.saturating_sub(profile_bytes) / BYTES_PER_TIN_POINT)
+                    .min(i32::MAX as u64 / 4) as usize;
+                let planned = ring
+                    .len()
+                    .saturating_add(pf.len())
+                    .saturating_add(mass.len())
+                    .saturating_add(8);
+                if planned > limit {
+                    return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
+                }
+                point_limit = Some(limit);
+                explicit_boundary = true;
+            } else {
+                // RAS Mapper samples the unmodified terrain along the perimeter
+                // (its terrain profiler, filter tolerance 0.01 in any units),
+                // then sorts and filters the profile as any other.
+                if !v7 {
+                    return Err(sampled_boundaries_v7_only(name));
+                }
+                let Some(sampler) = terrain_sampler else {
+                    return Err(sampled_boundaries_need_sources(name));
+                };
+                let line: Vec<[f64; 2]> = ring.iter().map(|p| [p.x, p.y]).collect();
+                let line_bytes =
+                    (line.capacity() as u64).saturating_mul(size_of::<[f64; 2]>() as u64);
+                let sampled = sampler.profile(&line, 0.01, retained.saturating_add(line_bytes))?;
+                drop(line);
+                if sampled.len() < 2 {
+                    return Err(MapError::Unsupported(format!(
+                        "polygon layer {name:?}: boundary elevations sampled from the terrain: the perimeter has no terrain data"
+                    )));
+                }
+                const BYTES_PER_TIN_POINT: u64 = 1024;
+                let profile_bytes = (sampled.capacity() as u64).saturating_mul(8);
+                let limit = (sampler
+                    .budget
+                    .saturating_sub(retained)
+                    .saturating_sub(profile_bytes)
+                    / BYTES_PER_TIN_POINT)
+                    .min(i32::MAX as u64 / 4) as usize;
+                let planned = ring
+                    .len()
+                    .saturating_add(sampled.len())
+                    .saturating_add(mass.len())
+                    .saturating_add(8);
+                if planned > limit {
+                    return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
+                }
+                point_limit = Some(limit);
+                sampled_profile = Some(sampled);
+            }
         } else {
             for p in &f.profile {
                 let x = p[0] as f32;
@@ -2809,14 +3181,19 @@ fn polygon_tin(
             }
         }
     }
-    if pf.is_empty() {
+    if let Some(mut sp) = sampled_profile {
+        // `List.Sort` (introsort) of the sampled profile.
+        let cap = sp.len().next_power_of_two().max(4);
+        terrain_profile::sort_by_station(&mut sp, cap);
+        pf = sp;
+    } else if pf.is_empty() {
         let v = f.elevation as f32;
         pf.push((0.0, v));
         pf.push((total as f32, v));
     }
     sort_stations(&mut pf);
     let ftol = if si { 0.01_f32 * 0.3048 } else { 0.01_f32 };
-    let pf = if point_limit.is_some() {
+    let pf = if explicit_boundary {
         pf
     } else {
         profile_filter(&pf, ftol)
@@ -2826,6 +3203,22 @@ fn polygon_tin(
             "polygon layer {name:?}: a perimeter profile longer than the perimeter is not qualified"
         )));
     };
+    if point_limit.is_none()
+        && let Some(budget) = tin_budget
+    {
+        const BYTES_PER_TIN_POINT: u64 = 1024;
+        let profile_bytes = (pf.capacity() as u64).saturating_mul(8);
+        let limit = (budget
+            .saturating_sub(retained)
+            .saturating_sub(profile_bytes)
+            / BYTES_PER_TIN_POINT)
+            .min(i32::MAX as u64 / 4) as usize;
+        let planned = pts.len().saturating_add(mass.len()).saturating_add(8);
+        if planned > limit {
+            return Err(MapError::Budget(export_tin::PERIMETER_POINT_BUDGET.into()));
+        }
+        point_limit = Some(limit);
+    }
     let perim: Vec<[f64; 3]> = pts.iter().map(|p| [p.x, p.y, p.z]).collect();
     let ttol = if si { 0.1_f32 * 0.3048 } else { 0.1_f32 } as f64;
     match export_tin::perimeter_tin(&perim, &mass, ttol, point_limit) {
@@ -2833,7 +3226,7 @@ fn polygon_tin(
         Err(error) if error.0 == export_tin::PERIMETER_POINT_BUDGET => {
             Err(MapError::Budget(error.0.into()))
         }
-        Err(error) if point_limit.is_some() => Err(MapError::Unsupported(format!(
+        Err(error) if explicit_boundary => Err(MapError::Unsupported(format!(
             "polygon layer {name:?}: sampled perimeter TIN: {}",
             error.0
         ))),
@@ -3276,6 +3669,139 @@ impl Tiles {
         }
         out
     }
+
+    /// The tile rows `l0..=l1` and columns `m0..=m1` whose grids overlap
+    /// `[xmin, ymin, xmax, ymax]` (the test of [`Tiles::over`]), if any.
+    /// Tile edges are monotone in the tile index, so each bound is a binary
+    /// search; a NaN box overlaps every tile, as in `TileGrid::overlaps`.
+    fn span(&self, b: [f64; 4]) -> Option<(usize, usize, usize, usize)> {
+        if self.tx == 0 || self.ty == 0 {
+            return None;
+        }
+        if b.iter().any(|v| v.is_nan()) {
+            return Some((0, self.ty - 1, 0, self.tx - 1));
+        }
+        // The first index in `0..n` where `pred` turns false.
+        fn split(n: usize, pred: impl Fn(usize) -> bool) -> usize {
+            let (mut lo, mut hi) = (0, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if pred(mid) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo
+        }
+        let [left, bottom, right, top] = b;
+        let g = |l: usize, m: usize| self.lattice.tile_grid(l, m);
+        let m0 = split(self.tx, |m| g(0, m).max_x < left);
+        let m1 = split(self.tx, |m| g(0, m).min_x <= right);
+        let l0 = split(self.ty, |l| g(l, 0).min_y > top);
+        let l1 = split(self.ty, |l| g(l, 0).max_y >= bottom);
+        (m0 < m1 && l0 < l1).then(|| (l0, l1 - 1, m0, m1 - 1))
+    }
+}
+
+/// A polygon layer's spatial index as RAS Mapper builds it for feature
+/// order: `max(1, min(4096, round_half_even(n / 32)))` bins over the union of
+/// the feature boxes (rows = floor(sqrt(bins / aspect)), columns =
+/// floor(that root x aspect); square cells 1.01 x the larger span, centred
+/// on the union; row 0 at the top). Each feature is listed, by its box, in
+/// every bin it touches, so a bin lists IDs ascending. A query visits the
+/// extent's bins row by row and keeps each feature's first appearance. Under
+/// 48 features there is one bin: ascending ID order.
+///
+/// The bin lists are not materialized: a feature's first appearance in a
+/// query is the first bin (row, then column) of the overlap of its bin
+/// rectangle with the query's, so sorting by that bin and then by ID gives
+/// the same order from one rectangle per feature.
+struct PolygonBins {
+    min_x: f64,
+    max_y: f64,
+    cell: f64,
+    rows: i64,
+    cols: i64,
+    /// Per feature: its bin rows and columns `(r0, r1, c0, c1)`.
+    spans: Vec<(i64, i64, i64, i64)>,
+}
+
+impl PolygonBins {
+    fn new(boxes: &[[f64; 4]]) -> Self {
+        let n = boxes.len();
+        let want = ((n as f64 / 32.0).round_ties_even() as i64).clamp(1, 4096);
+        let u = boxes.iter().fold(
+            [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ],
+            |a, b| {
+                [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ]
+            },
+        );
+        let (dx, dy) = (u[2] - u[0], u[3] - u[1]);
+        let (mut rows, mut cols) = (1_i64, 1_i64);
+        if want > 1 {
+            let aspect = dx / dy;
+            let s = (want as f64 / aspect).sqrt();
+            let floor = |v: f64| if v.is_finite() { v.floor() as i64 } else { 0 };
+            rows = floor(s);
+            cols = floor(s * aspect);
+            // Fallbacks for a degenerate aspect (not observed natively).
+            if rows < 1 {
+                rows = 1;
+                cols = want;
+            }
+            if cols < 1 {
+                cols = 1;
+                rows = want;
+            }
+        }
+        let cell = (dy / rows as f64).max(dx / cols as f64) * 1.01;
+        let (cx, cy) = ((u[0] + u[2]) * 0.5, (u[1] + u[3]) * 0.5);
+        let mut idx = PolygonBins {
+            min_x: cx - cols as f64 * cell * 0.5,
+            max_y: cy + rows as f64 * cell * 0.5,
+            cell,
+            rows,
+            cols,
+            spans: Vec::new(),
+        };
+        idx.spans = boxes.iter().map(|b| idx.range(b)).collect();
+        idx
+    }
+
+    /// Bin rows and columns covering `[xmin, ymin, xmax, ymax]`, clamped.
+    fn range(&self, b: &[f64; 4]) -> (i64, i64, i64, i64) {
+        if self.rows * self.cols == 1 || self.cell.is_nan() || self.cell <= 0.0 {
+            return (0, 0, 0, 0);
+        }
+        let col = |x: f64| (((x - self.min_x) / self.cell).floor() as i64).clamp(0, self.cols - 1);
+        let row = |y: f64| (((self.max_y - y) / self.cell).floor() as i64).clamp(0, self.rows - 1);
+        (row(b[3]), row(b[1]), col(b[0]), col(b[2]))
+    }
+
+    /// Orders a tile's candidate features as RAS Mapper's query of the tile
+    /// extent returns them; candidates outside the queried bins are dropped.
+    fn order(&self, tg: &TileGrid, candidates: &mut Vec<u32>) {
+        let (r0, r1, c0, c1) = self.range(&[tg.min_x, tg.min_y, tg.max_x, tg.max_y]);
+        candidates.retain(|&i| {
+            let (fr0, fr1, fc0, fc1) = self.spans[i as usize];
+            fr0 <= r1 && fr1 >= r0 && fc0 <= c1 && fc1 >= c0
+        });
+        candidates.sort_unstable_by_key(|&i| {
+            let (fr0, _, fc0, _) = self.spans[i as usize];
+            (fr0.max(r0), fc0.max(c0), i)
+        });
+    }
 }
 
 fn bbox_of(points: impl Iterator<Item = (f64, f64)>) -> [f64; 4] {
@@ -3388,14 +3914,61 @@ pub fn apply(layers: &[Layer], grid: &Grid, values: &mut [f32]) -> Result<Value,
     apply_version(layers, grid, values, RasVersion::V7_0_1)
 }
 
-/// Per-layer counts of changed pixels under `version`'s rules.
+/// Whether a ground-line template draws any cells (non-zero positive reach and
+/// top width). Shared by profiler admission and default-profile preparation.
+fn ground_line_draws(f: &GroundLine) -> bool {
+    f.max_reach > 0.0 && f.top_width > 0.0
+}
+
+/// Whether a layer may take elevations from the unmodified terrain: a
+/// polygon with boundary elevations and no stored profile, or a drawing ground
+/// line without a profile in a layer without control points.
+pub(crate) fn samples_terrain(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| match l {
+        Layer::Polygon { features, .. } => features
+            .iter()
+            .any(|f| f.generate_boundary && !f.use_shape_z && f.profile.is_empty()),
+        Layer::GroundLine {
+            features,
+            control_points,
+            ..
+        } => {
+            control_points.is_empty()
+                && features
+                    .iter()
+                    .any(|f| f.profile.is_empty() && ground_line_draws(f))
+        }
+        Layer::Ellipse { .. }
+        | Layer::Rectangle { .. }
+        | Layer::Triangle { .. }
+        | Layer::Pier { .. }
+        | Layer::Tree { .. }
+        | Layer::EncroachmentPolygon { .. }
+        | Layer::PreparedLevee { .. } => false,
+    })
+}
+
+/// Whether a ground-line layer may take its profile from the unmodified
+/// terrain (a drawing ground line without a profile in a layer without control
+/// points): the part of [`samples_terrain`] the terrain profiler serves when
+/// polygon boundaries are sampled explicitly.
+pub(crate) fn samples_terrain_ground_lines(layers: &[Layer]) -> bool {
+    layers.iter().any(|l| {
+        matches!(l, Layer::GroundLine { features, control_points, .. }
+            if control_points.is_empty()
+                && features.iter().any(|f| f.profile.is_empty() && ground_line_draws(f)))
+    })
+}
+
+/// Per-layer counts of changed pixels under `version`'s rules, without the
+/// terrain sources: forms that sample the terrain are refused.
 pub fn apply_version(
     layers: &[Layer],
     grid: &Grid,
     values: &mut [f32],
     version: RasVersion,
 ) -> Result<Value, MapError> {
-    apply_version_with_boundary(
+    apply_version_with_samplers(
         layers,
         grid,
         values,
@@ -3403,11 +3976,58 @@ pub fn apply_version(
         ModificationScope::default(),
         None,
         None,
+        None,
+        None,
+    )
+}
+
+/// [`apply_version`] with a working-memory budget for cached polygon TINs.
+pub(crate) fn apply_version_with_budget(
+    layers: &[Layer],
+    grid: &Grid,
+    values: &mut [f32],
+    version: RasVersion,
+    tin_budget: Option<u64>,
+) -> Result<Value, MapError> {
+    apply_version_with_samplers(
+        layers,
+        grid,
+        values,
+        version,
+        ModificationScope::default(),
+        None,
+        None,
+        None,
+        tin_budget,
+    )
+}
+
+/// [`apply_version`] with the unmodified terrain for the forms RAS Mapper
+/// samples from it (boundary elevations without a stored profile or a
+/// perimeter control point; ground lines without a profile in a layer
+/// without control points).
+pub(crate) fn apply_sampled(
+    layers: &[Layer],
+    grid: &Grid,
+    values: &mut [f32],
+    version: RasVersion,
+    sampler: Option<&TerrainSampler>,
+) -> Result<Value, MapError> {
+    apply_version_with_samplers(
+        layers,
+        grid,
+        values,
+        version,
+        ModificationScope::default(),
+        None,
+        None,
+        sampler,
+        sampler.map(|s| s.budget),
     )
 }
 
 pub(crate) type BoundarySampler<'a> =
-    dyn FnMut(&[[f64; 2]], LengthUnits) -> Result<(Profile, u64), MapError> + 'a;
+    dyn FnMut(&[[f64; 2]], LengthUnits, u64) -> Result<(Profile, u64), MapError> + 'a;
 
 pub(crate) type GroundLineSampler<'a> = dyn FnMut([[f64; 2]; 2]) -> Result<[f64; 2], MapError> + 'a;
 
@@ -3417,14 +4037,42 @@ pub(crate) struct ModificationScope {
     pub native_affine_edges: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn apply_version_with_boundary(
     layers: &[Layer],
     grid: &Grid,
     values: &mut [f32],
     version: RasVersion,
     scope: ModificationScope,
-    mut sampler: Option<&mut BoundarySampler<'_>>,
+    boundary_sampler: Option<&mut BoundarySampler<'_>>,
+    ground_line_sampler: Option<&mut GroundLineSampler<'_>>,
+) -> Result<Value, MapError> {
+    apply_version_with_samplers(
+        layers,
+        grid,
+        values,
+        version,
+        scope,
+        boundary_sampler,
+        ground_line_sampler,
+        None,
+        None,
+    )
+}
+
+/// [`apply_version`] with optional boundary, short-profile, and native terrain
+/// samplers for the forms RAS Mapper samples from the unmodified terrain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_version_with_samplers(
+    layers: &[Layer],
+    grid: &Grid,
+    values: &mut [f32],
+    version: RasVersion,
+    scope: ModificationScope,
+    mut boundary_sampler: Option<&mut BoundarySampler<'_>>,
     mut ground_line_sampler: Option<&mut GroundLineSampler<'_>>,
+    terrain_sampler: Option<&TerrainSampler>,
+    tin_budget: Option<u64>,
 ) -> Result<Value, MapError> {
     validate_with_short_ground_profiles(layers, ground_line_sampler.is_some())?;
     for layer in layers {
@@ -3434,6 +4082,87 @@ pub(crate) fn apply_version_with_boundary(
             return Err(invalid(
                 "prepared levee TIN release must match the requested HEC-RAS release",
             ));
+        }
+    }
+    // Default ground-line profiles: the terrain at the end vertices, sampled
+    // from the unmodified terrain before any modification is drawn.
+    let mut owned: Vec<Option<Vec<GroundLine>>> = vec![None; layers.len()];
+    // Per layer and feature: RAS Mapper's default profile ends, when sampled.
+    let mut default_ends: Vec<Vec<Option<[f32; 2]>>> = vec![Vec::new(); layers.len()];
+    for (li, l) in layers.iter().enumerate() {
+        let Layer::GroundLine {
+            features,
+            control_points,
+            name,
+            length_units,
+            ..
+        } = l
+        else {
+            continue;
+        };
+        if !control_points.is_empty() || features.iter().all(|f| !f.profile.is_empty()) {
+            continue;
+        }
+        // A template that draws nothing needs no profile.
+        if !features
+            .iter()
+            .any(|f| f.profile.is_empty() && ground_line_draws(f))
+        {
+            continue;
+        }
+        // Under HEC-RAS 7.0.1 with the native terrain sampler, sample the
+        // unmodified terrain (sources + stitch TIN) at the end vertices without
+        // densifying the profile. Under 6.6 (or when only the single-source
+        // short-profile sampler is supplied), defer to `ground_line_sampler`.
+        if version == RasVersion::V7_0_1
+            && let Some(sampler) = terrain_sampler
+        {
+            let mut ends = vec![None; features.len()];
+            for (fi, f) in features.iter().enumerate() {
+                if !(f.profile.is_empty() && ground_line_draws(f)) {
+                    continue;
+                }
+                let (a, b) = (f.points[0], f.points[f.points.len() - 1]);
+                let (Some(z0), Some(z1)) = (sampler.point(a[0], a[1]), sampler.point(b[0], b[1]))
+                else {
+                    return Err(MapError::Unsupported(format!(
+                        "ground line layer {name:?}: a ground line without a profile ends on no-data terrain"
+                    )));
+                };
+                ends[fi] = Some([z0, z1]);
+            }
+            default_ends[li] = ends;
+            continue;
+        }
+        if ground_line_sampler.is_some()
+            && *length_units == LengthUnits::Feet
+            && matches!(version, RasVersion::V6_6 | RasVersion::V7_0_1)
+        {
+            continue;
+        }
+        if version != RasVersion::V7_0_1 {
+            return Err(MapError::Unsupported(format!(
+                "ground line layer {name:?}: ground lines without a profile are qualified for the 7.0.1 rule only (not HEC-RAS {})",
+                version.rule()
+            )));
+        }
+        return Err(MapError::Unsupported(format!(
+            "ground line layer {name:?}: ground lines without a profile take the terrain at their ends; that needs the terrain sources"
+        )));
+    }
+    // Consecutive repeated vertices: RAS Mapper draws the line as if each run
+    // were one vertex (corpus L, 7.0.1 exports).
+    for (li, l) in layers.iter().enumerate() {
+        let Layer::GroundLine { features, .. } = l else {
+            continue;
+        };
+        let repeated = |f: &GroundLine| f.points.windows(2).any(|w| w[0] == w[1]);
+        if !features.iter().any(repeated) {
+            continue;
+        }
+        let fs = owned[li].get_or_insert_with(|| features.clone());
+        for f in fs.iter_mut() {
+            f.points.dedup();
         }
     }
     let v6_lines = version.v6_ground_lines();
@@ -3515,19 +4244,24 @@ pub(crate) fn apply_version_with_boundary(
                 control_points,
                 ..
             } => {
+                let features: &[GroundLine] = owned[li].as_deref().unwrap_or(features);
                 let (system_of, systems) = ground_line_systems(features);
                 for (fi, f) in features.iter().enumerate() {
                     let tin = match system_of[fi] {
                         None if !draws_unnamed_ground_line(f) => continue,
                         None => {
-                            let sampled_ends = if control_points.is_empty() && f.profile.is_empty()
-                            {
+                            let sampled_ends = if let Some(Some(ends)) = default_ends[li].get(fi) {
+                                SampledEnds::Default(*ends)
+                            } else if control_points.is_empty() && f.profile.is_empty() {
                                 let sample = ground_line_sampler
                                     .as_mut()
                                     .expect("sampled profile was validated");
-                                Some(sample([f.points[0], f.points[f.points.len() - 1]])?)
+                                SampledEnds::Short(sample([
+                                    f.points[0],
+                                    f.points[f.points.len() - 1],
+                                ])?)
                             } else {
-                                None
+                                SampledEnds::Stored
                             };
                             ground_line_tin(
                                 f,
@@ -3587,54 +4321,159 @@ pub(crate) fn apply_version_with_boundary(
                 name,
                 ..
             } => {
-                for f in features {
-                    if polygon_needs_tin(f, control_points) {
-                        let Some(tin) = polygon_tin(
+                // Each feature's TIN, built when a tile first draws it (as RAS
+                // Mapper computes a polygon's cache only for the tiles that
+                // query it); constant polygons need none.
+                let needs: Vec<bool> = features
+                    .iter()
+                    .map(|f| polygon_needs_tin(f, control_points))
+                    .collect();
+                let mut tins: Vec<Option<Option<CleanTin>>> =
+                    (0..features.len()).map(|_| None).collect();
+                // One control-point quadtree per layer, built on first use.
+                let cp_tree = std::cell::OnceCell::new();
+                let boxes: Vec<[f64; 4]> = features
+                    .iter()
+                    .map(|f| bbox_of(f.rings.iter().flatten().map(|p| (p[0], p[1]))))
+                    .collect();
+                // RAS Mapper draws each output tile's polygons in the order
+                // its spatial index returns them for the tile's extent.
+                let bins = PolygonBins::new(&boxes);
+                // Release refusals hold for every feature, drawn or not.
+                for (fi, f) in features.iter().enumerate() {
+                    if needs[fi] {
+                        polygon_release_check(
                             f,
                             control_points,
-                            *length_units,
+                            &cp_tree,
                             name,
                             version.samples_boundaries(),
-                            &mut sampler,
-                        )?
-                        else {
-                            skipped += 1;
-                            continue;
-                        };
-                        let b = bbox_of(f.rings.iter().flatten().map(|p| (p[0], p[1])));
-                        for (l, m, tg, rows, cols) in tiles.over(b) {
-                            buf.fill(f32::NAN);
-                            export_tin::rasterize(&tin, &tg, &mut buf);
-                            // RAS Mapper combines over the cells holding the
-                            // polygon's extent.
-                            let cell = |v: f64, lo: f64| ((v - lo) / tg.cs).floor() as i64;
-                            let (c0, c1) = (cell(b[0], tg.min_x), cell(b[2], tg.min_x));
-                            let (r0, r1) = (
-                                ((tg.max_y - b[3]) / tg.cs).floor() as i64,
-                                ((tg.max_y - b[1]) / tg.cs).floor() as i64,
-                            );
-                            for i in 0..rows {
-                                for j in 0..cols {
-                                    let (ii, jj) = (i as i64, j as i64);
-                                    if ii < r0 || ii > r1 || jj < c0 || jj > c1 {
-                                        continue;
+                            boundary_sampler.is_some(),
+                            terrain_sampler.is_some(),
+                            version == RasVersion::V7_0_1,
+                        )?;
+                    }
+                }
+                // The output tiles each feature overlaps. Features off the
+                // output grid are never indexed, and the sweep below keeps
+                // only the features of the current tile row.
+                let spans: Vec<Option<(usize, usize, usize, usize)>> =
+                    boxes.iter().map(|b| tiles.span(*b)).collect();
+                let span = |i: u32| spans[i as usize].expect("indexed features overlap");
+                let mut by_row: Vec<u32> = (0..features.len() as u32)
+                    .filter(|&i| spans[i as usize].is_some())
+                    .collect();
+                by_row.sort_by_key(|&i| span(i).0);
+                let mut next = 0;
+                let mut active: Vec<u32> = Vec::new();
+                let mut col_active: Vec<u32> = Vec::new();
+                let mut candidates: Vec<u32> = Vec::new();
+                // Bytes of the cached TINs, charged against each new build.
+                let mut retained = 0_u64;
+                for l in 0..tiles.ty {
+                    while next < by_row.len() && span(by_row[next]).0 <= l {
+                        active.push(by_row[next]);
+                        next += 1;
+                    }
+                    active.retain(|&i| span(i).1 >= l);
+                    active.sort_unstable_by_key(|&i| span(i).2);
+                    let mut col_next = 0;
+                    col_active.clear();
+                    for m in 0..tiles.tx {
+                        let tg = tiles.lattice.tile_grid(l, m);
+                        let rows = TILE.min(tiles.height - l * TILE);
+                        let cols = TILE.min(tiles.width - m * TILE);
+                        while col_next < active.len() && span(active[col_next]).2 <= m {
+                            col_active.push(active[col_next]);
+                            col_next += 1;
+                        }
+                        col_active.retain(|&i| span(i).3 >= m);
+                        candidates.clear();
+                        candidates.extend_from_slice(&col_active);
+                        bins.order(&tg, &mut candidates);
+                        for &fi in &candidates {
+                            let fi = fi as usize;
+                            let (f, b) = (&features[fi], boxes[fi]);
+                            if needs[fi] && tins[fi].is_none() {
+                                let tin = polygon_tin(
+                                    f,
+                                    control_points,
+                                    cp_tree.get_or_init(|| control_point_tree(control_points)),
+                                    *length_units,
+                                    name,
+                                    version.samples_boundaries(),
+                                    &mut boundary_sampler,
+                                    terrain_sampler,
+                                    version == RasVersion::V7_0_1,
+                                    retained,
+                                    tin_budget,
+                                )?;
+                                match &tin {
+                                    None => skipped += 1,
+                                    Some(t) => {
+                                        let next_retained = retained.saturating_add(tin_bytes(t));
+                                        if let Some(budget) = tin_budget
+                                            && next_retained > budget
+                                        {
+                                            return Err(MapError::Budget(
+                                                export_tin::PERIMETER_POINT_BUDGET.into(),
+                                            ));
+                                        }
+                                        retained = next_retained;
                                     }
-                                    let z = buf[i * TILE + j];
-                                    if !z.is_nan() {
-                                        set(l * TILE + i, m * TILE + j, z, f.elevation_type);
+                                }
+                                tins[fi] = Some(tin);
+                            }
+                            match &tins[fi] {
+                                Some(None) => {}
+                                Some(Some(tin)) => {
+                                    buf.fill(f32::NAN);
+                                    export_tin::rasterize(tin, &tg, &mut buf);
+                                    // RAS Mapper combines over the cells
+                                    // holding the polygon's extent.
+                                    let cell = |v: f64, lo: f64| ((v - lo) / tg.cs).floor() as i64;
+                                    let (c0, c1) = (cell(b[0], tg.min_x), cell(b[2], tg.min_x));
+                                    let (r0, r1) = (
+                                        ((tg.max_y - b[3]) / tg.cs).floor() as i64,
+                                        ((tg.max_y - b[1]) / tg.cs).floor() as i64,
+                                    );
+                                    for i in 0..rows {
+                                        for j in 0..cols {
+                                            let (ii, jj) = (i as i64, j as i64);
+                                            if ii < r0 || ii > r1 || jj < c0 || jj > c1 {
+                                                continue;
+                                            }
+                                            let z = buf[i * TILE + j];
+                                            if !z.is_nan() {
+                                                set(
+                                                    l * TILE + i,
+                                                    m * TILE + j,
+                                                    z,
+                                                    f.elevation_type,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    let Some(w) = window(grid, b) else { continue };
+                                    let (gr0, gc0) = (l * TILE, m * TILE);
+                                    for r in w.r0.max(gr0)..w.r1.min(gr0 + rows) {
+                                        for c in w.c0.max(gc0)..w.c1.min(gc0 + cols) {
+                                            let (x, y) = centre(grid, r, c);
+                                            if point_in_rings(&f.rings, x, y, true) {
+                                                set(r, c, f.elevation as f32, f.elevation_type);
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                        continue;
-                    }
-                    let b = bbox_of(f.rings.iter().flatten().map(|p| (p[0], p[1])));
-                    let Some(w) = window(grid, b) else { continue };
-                    for r in w.r0..w.r1 {
-                        for c in w.c0..w.c1 {
-                            let (x, y) = centre(grid, r, c);
-                            if point_in_rings(&f.rings, x, y, true) {
-                                set(r, c, f.elevation as f32, f.elevation_type);
+                            // Release a TIN after the last tile it overlaps.
+                            let (_, l1, _, m1) = span(fi as u32);
+                            if (l, m) == (l1, m1)
+                                && let Some(Some(tin)) = tins[fi].replace(None)
+                            {
+                                retained = retained.saturating_sub(tin_bytes(&tin));
                             }
                         }
                     }
@@ -4100,8 +4939,14 @@ mod tests {
             vec![[0.0, 0.0], [80.0, 0.0]],
         );
         f.elevation_type = ElevationType::SetIfLower;
-        let tin =
-            ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[], None).unwrap();
+        let tin = ground_line_tin(
+            &f,
+            GroundLineSubtype::Channel,
+            LengthUnits::Feet,
+            &[],
+            SampledEnds::Stored,
+        )
+        .unwrap();
         // Left toe: 15 / 2 above; right toe: 15 / 4 above; centre and ridges 0.
         let zs: Vec<f64> = tin.points.iter().map(|p| p[2]).collect();
         assert!(zs.contains(&7.5) && zs.contains(&3.75));
@@ -4180,6 +5025,91 @@ mod tests {
         // station 135.5 - its ridge) is drawn after the first (z = 30 ridge).
         let at = v[(100 - 54) * 100 + 20];
         assert!(at < 20.0, "{at}");
+    }
+
+    fn boxed(x0: f64, y0: f64, x1: f64, y1: f64, z: f64) -> Polygon {
+        let ring = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+        poly(ring, ElevationType::SetValue, z)
+    }
+
+    #[test]
+    fn polygons_follow_the_spatial_index_from_the_top_row() {
+        // 64 polygons: two bins, one above the other (union 40 x 80). A (ID
+        // 10) lies in the bottom bin only, B (ID 50) in both; C (ID 20) in
+        // the top bin only, D (ID 40) in both. The top bin is visited first,
+        // so A is drawn after B and D after C (HEC-RAS 7.0.1 exports).
+        let named = [
+            (10, (2.0, 20.0, 15.0, 45.0, 1.0)),
+            (50, (8.0, 30.0, 20.0, 70.0, 2.0)),
+            (20, (22.0, 55.0, 33.0, 80.0, 3.0)),
+            (40, (28.0, 40.0, 38.0, 65.0, 4.0)),
+        ];
+        let mut fs = Vec::new();
+        let mut k = 0.0;
+        for i in 0..64 {
+            let f = if let Some((_, b)) = named.iter().find(|n| n.0 == i) {
+                boxed(b.0, b.1, b.2, b.3, b.4)
+            } else if i == 0 {
+                boxed(0.0, 10.0, 0.4, 10.4, 9.0)
+            } else if i == 63 {
+                boxed(39.6, 89.6, 40.0, 90.0, 9.0)
+            } else {
+                k += 1.2;
+                boxed(38.6, 11.0 + k, 39.2, 11.6 + k, 9.0)
+            };
+            fs.push(f);
+        }
+        let g = grid();
+        let mut v = vec![0.0_f32; 100 * 100];
+        apply(&[poly_layer(fs, Vec::new())], &g, &mut v).unwrap();
+        let at = |x: usize, y: usize| v[(100 - 1 - y) * 100 + x];
+        assert_eq!(at(11, 40), 1.0, "A over B");
+        assert_eq!(at(30, 60), 4.0, "D over C");
+        assert_eq!(at(16, 60), 2.0);
+    }
+
+    #[test]
+    fn repeated_vertices_are_dropped() {
+        // Corpus L's culvert channels repeat vertices at profile stations;
+        // RAS Mapper draws them as the line without the repeats.
+        let line = |points: Vec<[f64; 2]>| GroundLine {
+            elevation_type: ElevationType::SetValue,
+            top_width: 4.0,
+            left_slope: 1.0,
+            right_slope: 1.0,
+            max_reach: 12.0,
+            points,
+            profile: vec![[0.0, 5.0], [30.0, 8.0], [60.0, 6.0]],
+            system_name: String::new(),
+            transition_percent: 0.0,
+            elev_pt_tolerance: 0.0,
+        };
+        let g = grid();
+        let draw = |f: GroundLine| {
+            let mut v = vec![0.0_f32; 100 * 100];
+            apply(&[gl_layer(GroundLineSubtype::Levee, vec![f])], &g, &mut v).unwrap();
+            v
+        };
+        let plain = draw(line(vec![[20.0, 50.0], [50.0, 50.0], [50.0, 80.0]]));
+        let repeated = draw(line(vec![
+            [20.0, 50.0],
+            [50.0, 50.0],
+            [50.0, 50.0],
+            [50.0, 80.0],
+            [50.0, 80.0],
+        ]));
+        assert!(plain.iter().any(|&z| z != 0.0));
+        assert_eq!(plain, repeated);
+        let single = line(vec![[20.0, 50.0], [20.0, 50.0]]);
+        let mut v = vec![0.0_f32; 100 * 100];
+        assert!(
+            apply(
+                &[gl_layer(GroundLineSubtype::Levee, vec![single])],
+                &g,
+                &mut v
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4734,6 +5664,22 @@ mod tests {
     }
 
     #[test]
+    fn profile_filter_cross_product_is_binary64() {
+        // Binary32 cross terms put the middle point 0.0112 off the chord
+        // (kept at 0.01); in binary64 it is 0.0008 off, and RAS Mapper drops
+        // it (Bald Eagle synthetic polygons near 1,650 ft).
+        let p: Profile = vec![
+            (1331.081, 1654.9594),
+            (1345.6074, 1654.344),
+            (1353.357, 1654.0145),
+        ];
+        let out = profile_filter(&p, 0.01);
+        assert_eq!(out, vec![p[0], p[2]]);
+        let t = terrain_profile::filter(&p, 0.01);
+        assert_eq!(t, vec![p[0], p[2]]);
+    }
+
+    #[test]
     fn stored_boundary_profile_sets_the_perimeter() {
         // Perimeter 240 ft from (20,20) anticlockwise; elevations 0 at the
         // start rising to 60 at station 120 and back to 0.
@@ -4770,6 +5716,303 @@ mod tests {
         let mut v = vec![0.0_f32; 100 * 100];
         let r = apply(&[poly_layer(vec![p], Vec::new())], &grid(), &mut v);
         assert!(matches!(r, Err(MapError::Unsupported(_))));
+    }
+
+    fn plane_sampler(src: &terrain_profile::Plane) -> TerrainSampler<'_> {
+        TerrainSampler::new(vec![src as &dyn terrain_profile::Blocks], None, u64::MAX)
+    }
+
+    #[test]
+    fn boundary_from_the_terrain_samples_the_unmodified_terrain() {
+        // A plane terrain: the sampled perimeter lies on it, so the
+        // perimeter TIN reproduces the plane inside the polygon.
+        let src = terrain_profile::Plane {
+            f: |x, y| (0.5 * x + 0.25 * y) as f32,
+            n: 100,
+        };
+        let s = plane_sampler(&src);
+        let ring = vec![
+            [20.0, 20.0],
+            [80.0, 20.0],
+            [80.0, 80.0],
+            [20.0, 80.0],
+            [20.0, 20.0],
+        ];
+        let mut p = poly(ring, ElevationType::SetValue, 0.0);
+        p.generate_boundary = true;
+        let layers = [poly_layer(vec![p], Vec::new())];
+        let mut v = vec![-5.0_f32; 100 * 100];
+        let rec = apply_sampled(&layers, &grid(), &mut v, RasVersion::V7_0_1, Some(&s)).unwrap();
+        assert!(rec[0]["changed_pixels"].as_u64().unwrap() > 3000, "{rec}");
+        let at = |x: f64, y: f64| v[((100.0 - y) as usize) * 100 + x as usize];
+        for (x, y) in [(50.5, 50.5), (21.5, 78.5), (79.5, 21.5)] {
+            let z = 0.5 * x + 0.25 * y;
+            assert!(
+                (at(x, y) as f64 - z).abs() < 1e-3,
+                "({x}, {y}): {} vs {z}",
+                at(x, y)
+            );
+        }
+        // Outside the polygon the terrain is untouched.
+        assert_eq!(at(10.5, 10.5), -5.0);
+        // The 6.7 rule does not sample the terrain: refused, nothing written.
+        let mut w = vec![-5.0_f32; 100 * 100];
+        let err = apply_sampled(&layers, &grid(), &mut w, RasVersion::V6_7, Some(&s)).unwrap_err();
+        assert!(format!("{err:?}").contains("7.0.1 rule only"), "{err:?}");
+    }
+
+    #[test]
+    fn profile_query_is_binary32_slope_first() {
+        // RAS Mapper's Point2DCollection.Query: slope, then y1 + slope * d,
+        // every operation in binary32.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut binary64_differs = 0;
+        for _ in 0..2000 {
+            let (s0, s1) = ((next() * 600.0) as f32, (700.0 + next() * 600.0) as f32);
+            let (z0, z1) = ((-17.5 + next()) as f32, (-16.5 + next()) as f32);
+            let x = (s0 as f64 + next() * (s1 - s0) as f64) as f32;
+            let slope: f32 = (z1 - z0) / (s1 - s0);
+            let d: f32 = x - s0;
+            let want: f32 = z0 + slope * d;
+            assert_eq!(query(&[(s0, z0), (s1, z1)], x).to_bits(), want.to_bits());
+            let wide = (z0 as f64
+                + (z1 as f64 - z0 as f64) / (s1 as f64 - s0 as f64) * (x as f64 - s0 as f64))
+                as f32;
+            binary64_differs += (wide != want) as u32;
+        }
+        assert!(binary64_differs > 0);
+    }
+
+    #[test]
+    fn stored_stations_just_beyond_the_length_are_not_clamped() {
+        // Corpus L window 4: a stored end 0.00045 ft beyond the line stays
+        // where it is; the densified stations follow its slope.
+        let line = vec![
+            Pm::xy(3014626.4611952044, 464460.93232702545),
+            Pm::xy(3013455.3557541477, 463580.9080052938),
+        ];
+        let len = length(&line);
+        let stored = [
+            [0.0, -17.309999465942383],
+            [1464.9000244140625, -14.780978202819824],
+        ];
+        let p = levee_profile(&stored, &line, len, 100.0, None);
+        assert_eq!(p.last().unwrap().0, 1_464.9_f32);
+        let at = |s: f32| p.iter().find(|k| k.0 == s).unwrap().1;
+        assert_eq!(at(600.0), -16.274_153_f32);
+        assert_eq!(at(900.0), -15.756_228_f32);
+        // Farther beyond (terrain E: 32 ft) the station is clamped.
+        let p = levee_profile(
+            &[[0.0, 1.0], [132.0, 4.0]],
+            &[Pm::xy(0.0, 0.0), Pm::xy(100.0, 0.0)],
+            100.0,
+            100.0,
+            None,
+        );
+        assert_eq!(p, vec![(0.0, 1.0), (100.0, 4.0)]);
+    }
+
+    #[test]
+    fn shared_station_control_points_follow_the_quadtree_order() {
+        // A and B (stored in that order) both snap to station 0. They lie in
+        // different root bins of the layer's quadtree (far points set its
+        // extent); bins are visited from the bottom row, so B comes back first
+        // and A, the last returned, sets station 0.
+        let line = vec![Pm::xy(0.0, 0.0), Pm::xy(100.0, 0.0)];
+        let cps = [
+            cp(-10.0, 10.0, 5.0),
+            cp(-10.0, -10.0, 7.0),
+            cp(-1000.0, -1000.0, f64::NAN),
+            cp(1000.0, 1000.0, f64::NAN),
+        ];
+        assert_eq!(control_point_query_order(&cps, 50.0, &line), vec![1, 0]);
+        let p = levee_profile(
+            &[[0.0, 1.0], [100.0, 1.0]],
+            &line,
+            100.0,
+            100.0,
+            Some((&cps, 50.0)),
+        );
+        assert_eq!(p[0], (0.0, 5.0));
+        // The tolerance is inclusive on the distance to the clamped nearest
+        // point: 50 ft beyond the start vertex still snaps.
+        let cps = [cp(-50.0, 0.0, 9.0)];
+        let p = levee_profile(
+            &[[0.0, 1.0], [100.0, 1.0]],
+            &line,
+            100.0,
+            100.0,
+            Some((&cps, 50.0)),
+        );
+        assert_eq!(p[0], (0.0, 9.0));
+    }
+
+    #[test]
+    fn forms_record_is_versioned_with_stable_ids() {
+        let r = forms_record();
+        assert_eq!(r["schema"], FORMS_SCHEMA);
+        let forms = r["forms"].as_object().unwrap();
+        let ids = [
+            form::GROUND_LINE_STORED_PROFILE,
+            form::GROUND_LINE_CONTROL_POINTS,
+            form::NAMED_GROUND_LINE_SYSTEM,
+            form::DEFAULT_GROUND_LINE_PROFILE,
+            form::REPEATED_GROUND_LINE_VERTICES,
+            form::POLYGON_CONSTANT,
+            form::POLYGON_INTERIOR_CONTROL_POINTS,
+            form::PERIMETER_CONTROL_POINT_BOUNDARY,
+            form::STORED_PROFILE_BOUNDARY,
+            form::TERRAIN_SAMPLED_BOUNDARY,
+            form::ELLIPSE,
+            form::PINNED_NAD83_REALIZATION_SOURCE,
+        ];
+        assert_eq!(forms.len(), ids.len());
+        let rules: std::collections::BTreeSet<&str> =
+            HECRAS_VERSIONS.iter().map(|(_, r)| r.rule()).collect();
+        for id in ids {
+            let f = &forms[id];
+            assert!(f["summary"].is_string(), "{id}");
+            match f["kind"].as_str().unwrap() {
+                "modification" => {
+                    let rs = f["hecras_rules"].as_array().unwrap();
+                    assert!(!rs.is_empty(), "{id}");
+                    assert!(
+                        rs.iter().all(|x| rules.contains(x.as_str().unwrap())),
+                        "{id}"
+                    );
+                }
+                "source" => assert!(f.get("hecras_rules").is_none(), "{id}"),
+                k => panic!("{id}: kind {k}"),
+            }
+        }
+        // The forms 0.22.0 refused are 7.0.1 only.
+        for id in [
+            form::TERRAIN_SAMPLED_BOUNDARY,
+            form::DEFAULT_GROUND_LINE_PROFILE,
+            form::REPEATED_GROUND_LINE_VERTICES,
+        ] {
+            assert_eq!(forms[id]["hecras_rules"], json!(["7.0.1"]), "{id}");
+        }
+        assert_eq!(
+            forms[form::PINNED_NAD83_REALIZATION_SOURCE]["kind"],
+            "source"
+        );
+    }
+
+    /// The rules advertised for the rule-dependent forms are the rules the
+    /// engine draws them under.
+    #[test]
+    fn advertised_rules_match_the_engine() {
+        let forms = forms_record()["forms"].clone();
+        let advertised = |id: &str, v: RasVersion| {
+            forms[id]["hecras_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == v.rule())
+        };
+        let src = terrain_profile::Plane {
+            f: |x, y| (0.5 * x + 0.25 * y) as f32,
+            n: 100,
+        };
+        let s = plane_sampler(&src);
+        let ring = vec![
+            [20.0, 20.0],
+            [80.0, 20.0],
+            [80.0, 80.0],
+            [20.0, 80.0],
+            [20.0, 20.0],
+        ];
+        let mut sampled = poly(ring, ElevationType::SetValue, 0.0);
+        sampled.generate_boundary = true;
+        let mut stored = sampled.clone();
+        stored.profile = vec![[0.0, 1.0], [240.0, 2.0]];
+        let mut line = levee(vec![[10.0, 50.0], [90.0, 50.0]], Vec::new());
+        line.elevation_type = ElevationType::SetValue;
+        let cases = [
+            (
+                form::TERRAIN_SAMPLED_BOUNDARY,
+                poly_layer(vec![sampled], Vec::new()),
+            ),
+            (
+                form::STORED_PROFILE_BOUNDARY,
+                poly_layer(vec![stored], Vec::new()),
+            ),
+            (
+                form::DEFAULT_GROUND_LINE_PROFILE,
+                gl_layer(GroundLineSubtype::Levee, vec![line]),
+            ),
+        ];
+        for (id, layer) in cases {
+            for v in [RasVersion::V6_6, RasVersion::V6_7, RasVersion::V7_0_1] {
+                let mut w = vec![-5.0_f32; 100 * 100];
+                let ok = apply_sampled(std::slice::from_ref(&layer), &grid(), &mut w, v, Some(&s))
+                    .is_ok();
+                assert_eq!(ok, advertised(id, v), "{id} under {}", v.rule());
+            }
+        }
+    }
+
+    #[test]
+    fn ground_line_without_a_profile_takes_the_terrain_at_its_ends() {
+        // Channel along y = 50 from x = 10 to x = 90 on z = x: the default
+        // profile is (0, 10.5-ish) .. (80, 90-ish) at the end vertices, not
+        // densified, so SetValue writes the straight line between them.
+        let src = terrain_profile::Plane {
+            f: |x, _| x as f32,
+            n: 100,
+        };
+        let s = plane_sampler(&src);
+        let mut f = levee(vec![[10.0, 50.0], [90.0, 50.0]], Vec::new());
+        f.elevation_type = ElevationType::SetValue;
+        f.left_slope = 1.0;
+        f.right_slope = 1.0;
+        let layers = [gl_layer(GroundLineSubtype::Levee, vec![f.clone()])];
+        let mut v = vec![-100.0_f32; 100 * 100];
+        apply_sampled(&layers, &grid(), &mut v, RasVersion::V7_0_1, Some(&s)).unwrap();
+        let at = |x: f64, y: f64| v[((100.0 - y) as usize) * 100 + x as usize];
+        // Crest (Top Width 10) along the centreline: z = x.
+        for x in [20.5, 50.5, 80.5] {
+            assert!(
+                (at(x, 50.5) as f64 - x).abs() < 1e-3,
+                "{x}: {}",
+                at(x, 50.5)
+            );
+        }
+        // Without the terrain, or under the 6.6 / 6.7 rules: refused.
+        let mut w = vec![0.0_f32; 100 * 100];
+        assert!(matches!(
+            apply(&layers, &grid(), &mut w),
+            Err(MapError::Unsupported(_))
+        ));
+        for ver in [RasVersion::V6_6, RasVersion::V6_7] {
+            assert!(matches!(
+                apply_sampled(&layers, &grid(), &mut w, ver, Some(&s)),
+                Err(MapError::Unsupported(_))
+            ));
+        }
+        // A template that draws nothing needs no terrain.
+        let mut flat = f.clone();
+        flat.max_reach = 0.0;
+        let layers = [gl_layer(GroundLineSubtype::Levee, vec![flat])];
+        assert!(apply(&layers, &grid(), &mut w).is_ok());
+        // Named ground lines without a profile: refused before any write.
+        f.system_name = "S".into();
+        let layers = [gl_layer(GroundLineSubtype::Levee, vec![f])];
+        assert!(matches!(validate(&layers), Err(MapError::Unsupported(_))));
+        // One stored station is allowed only for unnamed ground lines in feet
+        // without control points; a named one-station feature is invalid.
+        let mut one = levee(vec![[10.0, 50.0], [90.0, 50.0]], vec![[0.0, 1.0]]);
+        one.elevation_type = ElevationType::SetValue;
+        one.system_name = "S".into();
+        let layers = [gl_layer(GroundLineSubtype::Levee, vec![one])];
+        assert!(matches!(validate(&layers), Err(MapError::Invalid(_))));
     }
 
     #[test]
@@ -4821,8 +6064,14 @@ mod tests {
         );
         f.elevation_type = ElevationType::SetIfLower;
         f.left_slope = -2.0;
-        let tin =
-            ground_line_tin(&f, GroundLineSubtype::Channel, LengthUnits::Feet, &[], None).unwrap();
+        let tin = ground_line_tin(
+            &f,
+            GroundLineSubtype::Channel,
+            LengthUnits::Feet,
+            &[],
+            SampledEnds::Stored,
+        )
+        .unwrap();
         assert!(tin.points.iter().any(|p| p[2] == -7.5));
     }
 
@@ -5022,6 +6271,55 @@ mod tests {
     }
 
     #[test]
+    fn polygon_perimeter_control_points_follow_the_quadtree_order() {
+        // A and B (stored in that order) both snap to the ring's first vertex
+        // (station 0). Far points set the quadtree's extent; B lies one root
+        // row lower, so the query returns it first and it wins the station
+        // (study L.3: first per station). Stored order would pick A.
+        let ring = vec![
+            [20.0, 20.0],
+            [80.0, 20.0],
+            [80.0, 80.0],
+            [20.0, 80.0],
+            [20.0, 20.0],
+        ];
+        let mut p = poly(ring, ElevationType::SetValue, 0.0);
+        p.generate_boundary = true;
+        p.elev_pt_tolerance = 100.0;
+        let cps = [
+            cp(19.0, 19.0, 5.0),
+            cp(15.0, -50.0, 7.0),
+            cp(50.0, 85.0, 1.0),
+            cp(-1000.0, -1000.0, f64::NAN),
+            cp(1000.0, 1000.0, f64::NAN),
+        ];
+        let tree = control_point_tree(&cps);
+        let extent = bbox_of(p.rings[0].iter().map(|q| (q[0], q[1])));
+        assert_eq!(query_grown(&tree, extent, 100.0), vec![1, 0, 2]);
+        let tin = polygon_tin(
+            &p,
+            &cps,
+            &tree,
+            LengthUnits::Feet,
+            "p",
+            false,
+            &mut None,
+            None,
+            true,
+            0,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let corner = tin
+            .points
+            .iter()
+            .find(|q| q[0] == 20.0 && q[1] == 20.0)
+            .unwrap();
+        assert_eq!(corner[2], 7.0);
+    }
+
+    #[test]
     fn unqualified_forms_are_refused() {
         let mut f = levee(vec![[0.0, 0.0], [1.0, 0.0]], vec![[0.0, 0.0], [1.0, 0.0]]);
         f.elevation_type = ElevationType::SetValue;
@@ -5042,5 +6340,476 @@ mod tests {
         assert!(
             matches!(err, MapError::Unsupported(ref message) if message.contains("system endpoint"))
         );
+    }
+
+    #[test]
+    fn named_ground_lines_need_a_stored_profile_even_with_layer_controls() {
+        // A layer control point used to let a named feature with an empty
+        // (or one-station) profile through validation; the system path then
+        // indexed the empty profile and panicked.
+        let line = vec![[10.0, 50.0], [90.0, 50.0]];
+        for (profile, unsupported) in [(Vec::new(), true), (vec![[0.0, 5.0]], false)] {
+            let mut f = levee(line.clone(), profile);
+            f.system_name = "system".into();
+            f.elev_pt_tolerance = 1.0;
+            let layers = [gl_layer_cp(
+                GroundLineSubtype::Levee,
+                vec![f],
+                vec![cp(50.0, 50.0, 7.0)],
+            )];
+            let mut v = vec![0.0_f32; 100 * 100];
+            let r = apply(&layers, &grid(), &mut v);
+            if unsupported {
+                assert!(matches!(r, Err(MapError::Unsupported(_))), "{r:?}");
+            } else {
+                assert!(matches!(r, Err(MapError::Invalid(_))), "{r:?}");
+            }
+            assert!(v.iter().all(|z| *z == 0.0));
+        }
+        // An unnamed feature may still take its profile from the controls.
+        let f = levee(line, Vec::new());
+        let layers = [gl_layer_cp(
+            GroundLineSubtype::Levee,
+            vec![f],
+            vec![cp(50.0, 50.0, 7.0)],
+        )];
+        let mut v = vec![0.0_f32; 100 * 100];
+        apply(&layers, &grid(), &mut v).unwrap();
+    }
+
+    #[test]
+    fn interior_polygon_controls_survive_a_null_or_negative_tolerance() {
+        // The perimeter-distance test rejects every point when Elev Pt
+        // Tolerance is NaN or negative, but interior controls remain mass
+        // points, as with a zero tolerance.
+        let ring = vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]];
+        let draw = |tol: f64| {
+            let mut p = poly(ring.clone(), ElevationType::SetValue, 10.0);
+            p.elev_pt_tolerance = tol;
+            let mut v = vec![0.0_f32; 100 * 100];
+            apply(
+                &[poly_layer(vec![p], vec![cp(50.0, 50.0, 50.0)])],
+                &grid(),
+                &mut v,
+            )
+            .unwrap();
+            v
+        };
+        let zero = draw(0.0);
+        // The interior control raises the TIN well above the perimeter.
+        assert!(zero[49 * 100 + 50] > 40.0, "{}", zero[49 * 100 + 50]);
+        for tol in [f64::NAN, -5.0] {
+            let v = draw(tol);
+            assert!(
+                v.iter().zip(&zero).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "tolerance {tol}"
+            );
+        }
+    }
+
+    /// The previous materialized bins: every feature listed in every bin its
+    /// box touches; a query visits the tile's bins row by row and keeps each
+    /// feature's first appearance; features off the tile are dropped.
+    fn materialized_order(boxes: &[[f64; 4]], tg: &TileGrid) -> Vec<u32> {
+        let idx = PolygonBins::new(boxes);
+        let mut bins = vec![Vec::new(); (idx.rows * idx.cols) as usize];
+        for (i, b) in boxes.iter().enumerate() {
+            let (r0, r1, c0, c1) = idx.range(b);
+            for r in r0..=r1 {
+                for c in c0..=c1 {
+                    bins[(r * idx.cols + c) as usize].push(i as u32);
+                }
+            }
+        }
+        let (r0, r1, c0, c1) = idx.range(&[tg.min_x, tg.min_y, tg.max_x, tg.max_y]);
+        let mut seen = vec![false; boxes.len()];
+        let mut out = Vec::new();
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                for &i in &bins[(r * idx.cols + c) as usize] {
+                    if !seen[i as usize] {
+                        seen[i as usize] = true;
+                        out.push(i);
+                    }
+                }
+            }
+        }
+        out.retain(|&i| {
+            let b = boxes[i as usize];
+            tg.overlaps(&[b[0], b[2], b[1], b[3]])
+        });
+        out
+    }
+
+    #[test]
+    fn polygon_index_order_matches_materialized_bins_without_off_grid_members() {
+        // Pseudo-random boxes, most off a 3 x 2 tile output grid: the sweep
+        // indexes only features that reach a tile, and orders each tile's
+        // features exactly as the materialized bins did.
+        let g = Grid {
+            origin_x: 0.0,
+            origin_y: 512.0,
+            cell_size: 1.0,
+            width: 700,
+            height: 400,
+        };
+        let tiles = Tiles::new(&g);
+        let mut seed = 12345_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let boxes: Vec<[f64; 4]> = (0..3000)
+            .map(|_| {
+                let (x, y) = (next() * 4000.0 - 1500.0, next() * 4000.0 - 1500.0);
+                let (w, h) = (next() * 300.0, next() * 300.0);
+                [x, y, x + w, y + h]
+            })
+            .collect();
+        let bins = PolygonBins::new(&boxes);
+        assert!(bins.rows * bins.cols > 64);
+        let mut indexed = 0;
+        for l in 0..tiles.ty {
+            for m in 0..tiles.tx {
+                let tg = tiles.lattice.tile_grid(l, m);
+                let mut candidates: Vec<u32> = (0..boxes.len() as u32)
+                    .filter(|&i| {
+                        tiles
+                            .span(boxes[i as usize])
+                            .is_some_and(|(l0, l1, m0, m1)| {
+                                (l0..=l1).contains(&l) && (m0..=m1).contains(&m)
+                            })
+                    })
+                    .collect();
+                indexed += candidates.len();
+                bins.order(&tg, &mut candidates);
+                assert_eq!(candidates, materialized_order(&boxes, &tg), "tile {l}, {m}");
+            }
+        }
+        assert!(indexed > 0 && indexed < boxes.len());
+        // `span` agrees with the per-tile overlap test.
+        for b in &boxes {
+            let over: Vec<(usize, usize)> =
+                tiles.over(*b).into_iter().map(|t| (t.0, t.1)).collect();
+            let span: Vec<(usize, usize)> = tiles
+                .span(*b)
+                .map(|(l0, l1, m0, m1)| {
+                    (l0..=l1)
+                        .flat_map(|l| (m0..=m1).map(move |m| (l, m)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            assert_eq!(over, span);
+        }
+    }
+
+    #[test]
+    fn many_off_grid_polygons_with_shared_bounds_need_no_bin_memberships() {
+        // 131,072 constant polygons sharing square bounds off a cropped grid
+        // used to fill 4,096 bins with every ID (2 GiB). They are no longer
+        // indexed; the one polygon on the grid is still drawn.
+        let mut features = vec![
+            poly(
+                vec![
+                    [5000.0, 5000.0],
+                    [6000.0, 5000.0],
+                    [6000.0, 6000.0],
+                    [5000.0, 6000.0]
+                ],
+                ElevationType::SetValue,
+                1.0,
+            );
+            131_072
+        ];
+        features.push(poly(
+            vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]],
+            ElevationType::SetValue,
+            9.0,
+        ));
+        let mut v = vec![0.0_f32; 100 * 100];
+        apply(&[poly_layer(features, Vec::new())], &grid(), &mut v).unwrap();
+        assert_eq!(v[50 * 100 + 50], 9.0);
+        assert_eq!(v.iter().filter(|z| **z == 9.0).count(), 60 * 60);
+    }
+
+    #[test]
+    fn release_refusals_do_not_depend_on_the_crop() {
+        // A boundary-elevation polygon without a stored profile or perimeter
+        // control point needs terrain sampling. Under the 6.6 rule without
+        // explicit sampling, and under 7.0.1 without the terrain sources, it
+        // is refused whether or not it reaches the output grid.
+        for ring in [
+            vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0]],
+            vec![
+                [1020.0, 20.0],
+                [1080.0, 20.0],
+                [1080.0, 80.0],
+                [1020.0, 80.0],
+            ],
+        ] {
+            let mut p = poly(ring, ElevationType::SetValue, 10.0);
+            p.generate_boundary = true;
+            for version in [RasVersion::V6_6, RasVersion::V6_7, RasVersion::V7_0_1] {
+                let mut v = vec![0.0_f32; 100 * 100];
+                let r = apply_version(
+                    &[poly_layer(vec![p.clone()], Vec::new())],
+                    &grid(),
+                    &mut v,
+                    version,
+                );
+                assert!(
+                    matches!(r, Err(MapError::Unsupported(_))),
+                    "{version:?}: {r:?}"
+                );
+            }
+            // A perimeter control point supplies the boundary elevations.
+            let mut v = vec![0.0_f32; 100 * 100];
+            let c = cp(p.rings[0][0][0] - 1.0, p.rings[0][0][1], 12.0);
+            apply_version(
+                &[poly_layer(vec![p.clone()], vec![c])],
+                &grid(),
+                &mut v,
+                RasVersion::V6_6,
+            )
+            .unwrap();
+        }
+        // A stored perimeter profile longer than the perimeter (160-unit ring,
+        // 200-unit profile) is refused even when the polygon lies outside the
+        // output crop, while a valid off-grid polygon still passes without
+        // constructing a TIN.
+        let off_grid = vec![
+            [1020.0, 20.0],
+            [1060.0, 20.0],
+            [1060.0, 60.0],
+            [1020.0, 60.0],
+        ];
+        let mut overlong = poly(off_grid.clone(), ElevationType::SetValue, 10.0);
+        overlong.generate_boundary = true;
+        overlong.profile = vec![[0.0, 10.0], [200.0, 12.0]];
+        for version in [RasVersion::V6_7, RasVersion::V7_0_1] {
+            let mut v = vec![0.0_f32; 100 * 100];
+            let err = apply_version(
+                &[poly_layer(vec![overlong.clone()], Vec::new())],
+                &grid(),
+                &mut v,
+                version,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, MapError::Unsupported(_))
+                    && err.to_string().contains("longer than the perimeter"),
+                "{version:?}: {err}"
+            );
+        }
+        let mut valid_off_grid = poly(off_grid, ElevationType::SetValue, 10.0);
+        valid_off_grid.generate_boundary = true;
+        valid_off_grid.profile = vec![[0.0, 10.0], [160.0, 12.0]];
+        let mut v = vec![0.0_f32; 100 * 100];
+        apply_version(
+            &[poly_layer(vec![valid_off_grid], Vec::new())],
+            &grid(),
+            &mut v,
+            RasVersion::V6_7,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cached_polygon_tins_count_against_the_boundary_budget() {
+        // Two tiles across. Polygon A is built in tile (0, 0); when it also
+        // reaches tile (0, 1) its TIN stays cached while B is built, and the
+        // cached bytes are passed into B's boundary callback before sampling
+        // allocates. A polygon within tile (0, 0) is released after that tile's
+        // draw, so B still receives zero cached bytes and the full allowance.
+        let g = Grid {
+            origin_x: 0.0,
+            origin_y: 100.0,
+            cell_size: 1.0,
+            width: 512,
+            height: 100,
+        };
+        let sampled = |x0: f64, x1: f64| {
+            let mut p = poly(
+                vec![[x0, 20.0], [x1, 20.0], [x1, 80.0], [x0, 80.0]],
+                ElevationType::SetValue,
+                0.0,
+            );
+            p.generate_boundary = true;
+            p
+        };
+        let (spanning, local, b) = (
+            sampled(200.0, 300.0),
+            sampled(20.0, 80.0),
+            sampled(100.0, 180.0),
+        );
+        let run = |features: Vec<Polygon>, budget: u64| -> Result<Vec<u64>, MapError> {
+            let mut seen_cached = Vec::new();
+            let mut sampler = |_: &[[f64; 2]], _: LengthUnits, cached: u64| {
+                seen_cached.push(cached);
+                let rem = budget
+                    .checked_sub(cached)
+                    .ok_or_else(|| MapError::Budget("boundary budget".into()))?;
+                Ok((vec![(0.0_f32, 5.0_f32), (10.0, 6.0)], rem))
+            };
+            let mut v = vec![0.0_f32; 512 * 100];
+            apply_version_with_boundary(
+                &[poly_layer(features, Vec::new())],
+                &g,
+                &mut v,
+                RasVersion::V6_6,
+                ModificationScope::default(),
+                Some(&mut sampler),
+                None,
+            )?;
+            Ok(seen_cached)
+        };
+        // The smallest allowance that builds B alone.
+        let (mut lo, mut hi) = (0_u64, 1 << 30);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if run(vec![b.clone()], mid).is_ok() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let need = lo;
+        assert_eq!(run(vec![b.clone()], need).unwrap(), vec![0]);
+        assert_eq!(run(vec![local, b.clone()], need).unwrap(), vec![0, 0]);
+        assert!(matches!(
+            run(vec![spanning.clone(), b.clone()], need),
+            Err(MapError::Budget(_))
+        ));
+        let roomy = run(vec![spanning, b], need + (1 << 20)).unwrap();
+        assert_eq!(roomy.len(), 2);
+        assert_eq!(roomy[0], 0);
+        assert!(roomy[1] > 0);
+    }
+
+    #[test]
+    fn default_terrain_sampled_polygon_enforces_tin_point_budget() {
+        // Default 7.0.1 terrain-sampled polygon on a flat plane: the thinned
+        // profile has only a few points, yet many interior control points push
+        // the TIN construction over a small allowance and must return Budget.
+        let src = crate::terrain_profile::Plane {
+            f: |_, _| 10.0,
+            n: 100,
+        };
+        let mut p = poly(
+            vec![[10.0, 10.0], [90.0, 10.0], [90.0, 90.0], [10.0, 90.0]],
+            ElevationType::SetValue,
+            0.0,
+        );
+        p.generate_boundary = true;
+        let cps: Vec<ControlPoint> = (0..100)
+            .map(|i| {
+                cp(
+                    15.0 + (i % 10) as f64 * 7.0,
+                    15.0 + (i / 10) as f64 * 7.0,
+                    12.0,
+                )
+            })
+            .collect();
+        let layer = poly_layer(vec![p], cps);
+        let tight = crate::terrain_profile::TerrainSampler::new(vec![&src], None, 64 * 1024);
+        let mut v = vec![0.0_f32; 100 * 100];
+        let err = apply_sampled(
+            std::slice::from_ref(&layer),
+            &grid(),
+            &mut v,
+            RasVersion::V7_0_1,
+            Some(&tight),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MapError::Budget(_)), "{err}");
+        let roomy = crate::terrain_profile::TerrainSampler::new(vec![&src], None, 1 << 20);
+        apply_sampled(&[layer], &grid(), &mut v, RasVersion::V7_0_1, Some(&roomy)).unwrap();
+        assert!(v[50 * 100 + 50] >= 10.0);
+    }
+
+    #[test]
+    fn stored_profile_polygon_tins_debit_retained_budget() {
+        // Two tiles across (x = 0..256 and 256..512). Many stored-profile
+        // polygons spanning the tile seam keep all of their TINs cached while
+        // tile (0, 0) draws and must refuse with Budget when the allowance is
+        // exceeded, while the same count confined to tile (0, 0) releases each
+        // TIN after its draw and fits.
+        let g = Grid {
+            origin_x: 0.0,
+            origin_y: 100.0,
+            cell_size: 1.0,
+            width: 512,
+            height: 100,
+        };
+        let make_poly = |x0: f64, x1: f64, z: f64| {
+            let mut p = poly(
+                vec![[x0, 20.0], [x1, 20.0], [x1, 80.0], [x0, 80.0]],
+                ElevationType::SetValue,
+                0.0,
+            );
+            p.generate_boundary = true;
+            p.profile = vec![[0.0, z], [100.0, z + 1.0]];
+            p
+        };
+        let seam: Vec<Polygon> = (0..40)
+            .map(|i| {
+                make_poly(
+                    220.0 + (i % 5) as f64,
+                    290.0 + (i % 5) as f64,
+                    10.0 + i as f64,
+                )
+            })
+            .collect();
+        let single_tile: Vec<Polygon> = (0..40)
+            .map(|i| {
+                make_poly(
+                    20.0 + (i % 5) as f64,
+                    90.0 + (i % 5) as f64,
+                    10.0 + i as f64,
+                )
+            })
+            .collect();
+        // Tight allowance: enough for one polygon's build, not 40 live TINs.
+        let one_budget = 24 * 1024_u64;
+        let mut v = vec![0.0_f32; 512 * 100];
+        apply_version_with_budget(
+            &[poly_layer(single_tile, Vec::new())],
+            &g,
+            &mut v,
+            RasVersion::V7_0_1,
+            Some(one_budget),
+        )
+        .unwrap();
+        let mut v_seam = vec![0.0_f32; 512 * 100];
+        let err = apply_version_with_budget(
+            &[poly_layer(seam.clone(), Vec::new())],
+            &g,
+            &mut v_seam,
+            RasVersion::V7_0_1,
+            Some(one_budget),
+        )
+        .unwrap_err();
+        assert!(matches!(err, MapError::Budget(_)), "{err}");
+        // With room for all 40 live TINs, output matches unbounded bit-for-bit.
+        let mut v_budgeted = vec![0.0_f32; 512 * 100];
+        let mut v_unbounded = vec![0.0_f32; 512 * 100];
+        apply_version_with_budget(
+            &[poly_layer(seam.clone(), Vec::new())],
+            &g,
+            &mut v_budgeted,
+            RasVersion::V7_0_1,
+            Some(4 << 20),
+        )
+        .unwrap();
+        apply_version(
+            &[poly_layer(seam, Vec::new())],
+            &g,
+            &mut v_unbounded,
+            RasVersion::V7_0_1,
+        )
+        .unwrap();
+        assert_eq!(v_budgeted, v_unbounded);
     }
 }

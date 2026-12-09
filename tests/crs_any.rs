@@ -285,6 +285,60 @@ fn effective_terrain_round_trips_untagged_and_tagged_sources() {
 }
 
 #[test]
+fn a_pinned_source_in_another_epsg_is_drawn_without_reprojection() {
+    // RAS Mapper draws a terrain source tagged with another EPSG code on the
+    // session grid as it is (corpus L: a NAD83(2011) source in a NAD83
+    // terrain, 7.0.1 exports identical). The engine does so only when the
+    // caller pins that source's WKT hash; otherwise it refuses.
+    let dir = scratch();
+    let g = grid(40, 30);
+    let m = mask(&dir.0, "m.u1", g.width, g.height);
+    effective_terrain::write_geotiff(&dir.0.join("a.tif"), effective(g, plane(&g)), 2277).unwrap();
+    let pin = terrain::NativeTerrain::open_crs(
+        dir.0.join("a.tif").to_str().unwrap(),
+        &OutputCrs::Epsg(2277),
+        &serde_json::from_value(json!({"kind": "epsg"})).unwrap(),
+        ras_commander_fast_map::model::QueryConvention::PixelCenter,
+        ras_commander_fast_map::model::NodataPolicy::Dry,
+        1 << 20,
+    )
+    .unwrap()
+    .crs_wkt_fnv1a64
+    .unwrap();
+    let run = |crs: Value, out: &str| {
+        effective_terrain::run(
+            &effective_request("a.tif", m.clone(), crs),
+            &dir.0,
+            &dir.0.join(out),
+        )
+    };
+    let refused = run(
+        json!({"epsg": 2278, "crs_identity": {"kind": "epsg"}}),
+        "refused",
+    );
+    assert!(format!("{:?}", refused.unwrap_err()).contains("no reprojection"));
+    let same = run(
+        json!({"epsg": 2277, "crs_identity": {"kind": "epsg"}}),
+        "same",
+    )
+    .unwrap();
+    assert_eq!(same["status"], "complete");
+    let pinned = run(
+        json!({"epsg": 2278, "crs_identity": {"kind": "caller_verified_wkt", "fnv1a64": pin}}),
+        "pinned",
+    )
+    .unwrap();
+    assert_eq!(pinned["status"], "complete");
+    let px = |name: &str| pixels(&dir.0.join(name).join("effective_terrain.tif")).0;
+    assert_eq!(px("pinned"), px("same"));
+    let wrong = run(
+        json!({"epsg": 2278, "crs_identity": {"kind": "caller_verified_wkt", "fnv1a64": "0000000000000000"}}),
+        "wrong",
+    );
+    assert!(wrong.is_err());
+}
+
+#[test]
 fn crs_refusals_happen_before_outputs() {
     let dir = scratch();
     let g = grid(20, 20);

@@ -1,5 +1,160 @@
 # Changelog
 
+## Unreleased
+
+### Behavior change: terrain-sampled polygons are drawn by default
+
+- **0.23.0 refused, this release draws.** On 0.23.0, a request with
+  `hecras_version` unset (the 7.0.1 rule) that held a terrain-sampled polygon
+  (Generate Boundary Elevations on, no stored perimeter profile, no perimeter
+  control point) was refused with `MapError::Unsupported`. It now succeeds by
+  default: the boundary elevations come from the qualified 7.0.1
+  `TerrainSampler` (RAS Mapper's terrain profiler over the sources and the
+  request's stored `stitch_tin`). Likewise, an unnamed ground line without a
+  profile, in a layer without control points, takes RAS Mapper's default
+  profile under the 7.0.1 rule; 0.23.0 drew it only on the single-source,
+  factor-1, feet short-profile path.
+- **6.6 still refuses.** With `hecras_version: "6.6"`, a terrain-sampled
+  polygon is still refused unless the schema-2 export request sets
+  `sample_terrain_boundaries: true` (experimental, not qualified). The 6.7
+  rule behaves the same way.
+- **How a caller detects it.** `ras2fim-batch method` now advertises the forms
+  under `effective_terrain.supported_forms`
+  (`rasmapper-effective-terrain-forms/1`; `terrain_sampled_boundary` and
+  `default_ground_line_profile`, 7.0.1 rule only; see below). A caller that
+  relied on the 0.23.0 refusal to send such terrains to RAS Mapper must lift
+  its own refusal only when the form is listed with the request's rule.
+
+### Effective terrain: boundaries and ground-line ends sampled from the terrain
+
+Source: the prose interoperability study of RasMapperLib 7.0.1's terrain
+modifications (preprocessor and export paths; no vendor code used or copied),
+checked against HEC-RAS 7.0.1 exports. The terrain profiler is ported from
+ras-commander-fast-preprocess's Stage 1 port (MIT). Request schemas and method
+IDs are unchanged; output bytes change only through the arithmetic corrections
+listed under "profile arithmetic" below.
+
+New forms supported (7.0.1 rule only; refused under `hecras_version` 6.6 and
+6.7 unless explicit compatibility options apply):
+- **Boundary elevations sampled from the terrain** (Generate Boundary
+  Elevations on, no stored perimeter profile, no perimeter control point): the
+  unmodified terrain along the closed ring through RAS Mapper's terrain
+  profiler (each source's render blocks in priority order, then the request's
+  stored `stitch_tin`; Douglas-Peucker 0.01), then the stored-profile rule.
+- **Ground lines without a profile** in a layer without control points: RAS
+  Mapper's default profile, the unmodified terrain at the two end vertices,
+  not densified. Named features without a profile and ends on no data are
+  refused.
+
+The engine now reads `stitch_tin` when a layer samples the terrain under the
+7.0.1 rule (the export mosaic still does not use it, and the 6.6 short-profile
+path never opens it). The receipt's `stitch_tin.used` is true only when the
+stitch TIN supplied a sampled elevation; `stitch_tin.supplied` records that the
+request named one.
+
+### Effective terrain: machine-readable supported forms
+
+`ras2fim-batch method` now lists the modification and source forms the engine
+draws, as `effective_terrain.supported_forms` (schema
+`rasmapper-effective-terrain-forms/1`): `forms` maps a stable identifier to
+`kind` (`modification` or `source`), a `summary` and, for modifications,
+`hecras_rules` (the `hecras_version` rules under which the form is drawn and
+qualified). New in this release: `terrain_sampled_boundary`,
+`default_ground_line_profile`, `repeated_ground_line_vertices` (each 7.0.1
+only) and `pinned_nad83_realization_source`; the forms 0.22.0 already drew are
+listed too. A caller lifts its own refusal of a form only when it is listed
+with the request's rule; an engine without the field predates it. Method IDs,
+request schemas and output bytes are unchanged. See
+`feature_dev_notes/effective_terrain_modifications/modification_rules.md`.
+
+### Effective terrain: profile arithmetic closer to RAS Mapper
+
+- **Profile filters:** the 0.01 Douglas-Peucker filter of polygon perimeter
+  profiles and of the terrain profiler takes its cross product in binary64.
+- **Profile queries:** the linear query of every profile (ground-line centre,
+  ridge and toe vertices, densified stations, perimeter points) is RAS
+  Mapper's binary32 form, slope first (`slope = (y2 - y1)/(x2 - x1)`,
+  `y1 + slope (x - x1)`).
+- **Stored ground-line stations just beyond the line** are no longer clamped:
+  a station moves onto the length only when it is more than 0.01 beyond it
+  (corpus L keeps one 0.00045 ft beyond; clamping it flipped 3 ties).
+- **Control points sharing a ground-line or polygon station:** the points are
+  visited in the order of RAS Mapper's control-point quadtree query (ported
+  from ras-commander-fast-preprocess, MIT).
+- **Polygons in RAS Mapper's spatial-index order** per output tile (layers of
+  48 or more polygons), and polygon TINs built when a tile first draws them.
+- **Repeated ground-line vertices** are dropped, as RAS Mapper draws them, and a
+  source pinned by `crs_identity` `caller_verified_wkt` may carry another EPSG
+  code (another NAD83 realization of the same projection and units).
+
+These change output bytes only where the earlier arithmetic differed from RAS
+Mapper's: every case below that matched before still matches.
+
+Qualification (HEC-RAS 7.0.1 exports, two repeats, pixels where they disagree
+excluded; `feature_dev_notes/effective_terrain_modifications/2026-11-native-parity.md`,
+rounds 1-6):
+- Terrain E, all 6 layers (its boundary-elevation polygon layer was the one
+  refused), whole terrain: an **envelope, bound <= 0.03125 ft** (one 1/32 ft
+  step), not exact parity. 0 mask and 2 value differences out of 507,146
+  modified and 763,151,308 valid px (1,138,828,365 px; 952 px where the two
+  exports differ excluded). Both are inner-bend ties on levee side slopes
+  (documented known difference; see the notes, round 6).
+- Terrain E windows: 13 of the 14 windows and one-polygon layers (7,235
+  modified px) have 0 differences. The 14th, features 7 and 8 together
+  (`E_ab78`), is a **known gap** and is not counted toward parity (below).
+- Corpus L, all nine layers, five windows (484,261 modified px), three
+  repeated-vertex windows and a NAD83(2011)-source window: 0 differences.
+- Real terrain K (130 of 806 channels without a profile): seven windows,
+  0 differences.
+- Bald Eagle sampled-boundary and stored-profile polygons: 0 differences.
+- RAS Mapper's own export is not repeatable for polygon layers holding several
+  control-point polygons (repeat exports differ; some fail in its
+  control-point quadtree): a native defect, not an engine difference.
+- Not re-qualified (corpora on an unreachable host): A, B1-B4, C, D and the
+  synthetic T-series references.
+
+Known gaps (not parity):
+- **`E_ab78`, terrain E features 7 and 8 drawn together** (control-point
+  polygons): all 123 of 123 modified px differ from the reference export pair,
+  by up to 5.5 ft. The two reference exports agree with each other, so the
+  repeat-export rule excludes nothing. Three further retained repeat exports
+  of the same window disagree with that pair on the same 123 px, and two of
+  them equal the engine on every pixel, which points to RAS Mapper's
+  control-point polygon race. The case nevertheless stays outside parity
+  until a deterministic native reference exists. Details and
+  the repeat-export checksums are in the notes ("Known gaps", 2026-12-08).
+- **Terrain E whole terrain:** the 2 inner-bend pixels above, an envelope of
+  <= 0.03125 ft rather than an exact match.
+
+### Effective terrain: review hardening
+
+- **Memory.** The stored stitch TIN's file lengths are checked against its
+  shapes and its array sizes against `max_working_bytes` before anything is
+  read; the arrays stream in without whole-file buffers, and the triangle
+  index is built and checked against the remaining budget once both arrays
+  are read.
+  The terrain profiler keeps at most 8 level-0 mask tiles per source and
+  profiles whole perimeters within a working-memory allowance (it still never
+  clips a profile to the output crop). Cached polygon TINs are released after
+  the last output tile they reach and count against each later build's
+  allowance. Off-grid polygons are no longer listed in the polygon spatial
+  index, whose order is now derived per tile from one bin rectangle per
+  feature (the same order). The control-point quadtree stores only occupied
+  root bins, so growth over a tiny extent (two points 0.001 apart) no longer
+  allocates a billion empty bins.
+- **Correctness.** Nonfinite stitch-TIN elevations are refused. A terrain
+  profiler read failure is reported before the modification result it may
+  have turned into a refusal. With `sample_terrain_boundaries`, 7.0.1 ground
+  lines still take their default profile from the terrain profiler (meters
+  included); only polygons use the explicit sampler. Interior polygon control
+  points are kept when Elev Pt Tolerance is null or negative. Release
+  refusals of polygons no longer depend on whether the polygon reaches the
+  output crop. Named ground lines need a stored profile of two or more
+  stations even when their layer has control points (a panic before).
+- **API.** The public `GroundLine` struct is unchanged from 0.23.0: the
+  sampled default profile is carried internally, so existing struct literals
+  still compile and a caller cannot mark a one-station profile as sampled.
+
 ## 0.23.0 - 2026-12-01
 
 - Run release publication (GitHub Release, PyPI and crates.io) on CLB's

@@ -43,3 +43,10 @@ full export differs from the base export.
 Python reference evaluators used to derive the rules (`gl.py`, `tinmodel.py`,
 `modeval.py`, `modeval_w.py`, `qual2.py`) were kept with the research scratch on
 the build host, not in this repo.
+
+Staging trap (2026-11-27): a window run on a terrain with very large sources
+needs sparse level-0 mask files. On NTFS, setting the sparse flag and then
+extending the file with a plain truncate still allocates it (one L run filled
+the work drive); extend with `fsutil file seteof` and deallocate with
+`fsutil sparse setrange` before writing the window's tiles, and check free
+space before staging.
