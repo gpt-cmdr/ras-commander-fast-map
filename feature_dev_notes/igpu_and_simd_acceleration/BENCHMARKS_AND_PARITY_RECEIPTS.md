@@ -18,10 +18,11 @@ fidelity.
 
 ---
 
-- **Branch**: `feat/igpu-simd-acceleration` (rebased onto `upstream/main` after PRs #67, #69, #71)
+- **Branch**: `feat/igpu-simd-acceleration` (released in `v0.24.0`)
 - **Host Hardware (`CLB08`)**: 11th Gen Intel Core i9-11900KF (8C / 16T, runtime `avx512f`, 16×`f32` / 8×`f64` lanes) + NVIDIA Quadro P2200 (5 GB VRAM, Vulkan backend)
 - **Safety & Dependency Invariants**: `#![forbid(unsafe_code)]` preserved; zero C/C++ dependencies; `terrio` uses the CLB fork `0.10.0` (`47580aa1`, `docs/terrio-pin.md`), while `src/gpu.rs` is cleanly isolated behind opt-in `--features gpu`.
 - **Default Numerical Contract**: Strict **`0 ULP`** IEEE-754 Float32 bitwise parity and `0` valid/nodata mask differences across all CPU SIMD, GPU, and single-pass `plan-bundle` paths.
+- **Matched HEC-RAS 7.0.1 RASMapper End-to-End Comparison**: See [`docs/benchmarks.md`](../../docs/benchmarks.md) and [`docs/performance-comparison-rerun.md`](../../docs/performance-comparison-rerun.md) for the three-warm-sample alternating medians comparing Fast-Map against native HEC-RAS `7.0.1` RASMapper (`1.39×`–`2.90×` faster on `0.11.0` + legacy rasterio across Spring River, Bald Eagle, and Davis, 168/168 exact base+overview checks). The tables below measure the additional `v0.23.0 -> v0.24.0` kernel and GPU speedups separately without extrapolating onto the historical RASMapper medians.
 
 ---
 
@@ -60,7 +61,7 @@ Benchmark harness: `examples/accel_benchmark.rs` (`--release`, `CARGO_TARGET_DIR
 | Kill-Test | Workload | CPU (4T AVX-512) | GPU (`gpu_strict`) | Speedup | Parity Receipt | Gate Decision |
 |---|---|---:|---:|---:|---|---|
 | **0A: `whole_simulation`** | `1024×1024`, 16,384 cells, 256 times, all 3 products | 0.7955 s | **0.3010 s** (upload 18.3 ms, compute 3.0 ms, readback 38.3 ms; 8 batched dispatches) | **2.64×** vs 4T AVX-512 (**4.25×** vs `v0.23.0` 4T) | **`max_ulp = 0`, `mask_diff = 0`** across `arrival_time`, `duration`, `percent_inundated` | **PASS** — enabled for `auto`, `gpu`, `gpu_strict` |
-| **0B: `derived_reduce_max`** | `1,000,000 px × 64 steps`, `d*v`, `d*v²`, `froude` | **0.0778 s** (0.1662 s cold) | 0.3970 s (upload 97.2 ms, compute 18.9 ms, readback/drain 277.9 ms; 64 dispatches) | 0.42× (PCIe upload-bound) | `dv_ulp = 0`, `dv2_ulp = 0`, `froude_ulp = 0` | **DISCRETE AUTO-OFFLOAD DISABLED** — `auto` keeps `derived_reduce_max` on fused AVX-512 CPU on discrete PCIe GPUs and only auto-offloads on UMA shared-memory iGPUs (`gpu`/`gpu_strict` remain explicitly callable) |
+| **0B: `derived_reduce_max`** | `1,000,000 px × 64 steps`, `d*v`, `d*v²`, `froude` | **0.0778 s** (0.1662 s cold) | 0.3970 s (upload 97.2 ms, compute 18.9 ms, readback/drain 277.9 ms; 64 dispatches) | 0.20× warm / 0.42× cold (PCIe upload-bound) | `dv_ulp = 0`, `dv2_ulp = 0`, `froude_ulp = 0` | **DISCRETE AUTO-OFFLOAD DISABLED** — `auto` keeps `derived_reduce_max` on fused AVX-512 CPU on discrete PCIe GPUs and only auto-offloads on UMA shared-memory iGPUs (`gpu`/`gpu_strict` remain explicitly callable) |
 | **0C: Froude ULP Audit** | `1,000,000` samples × 64 steps, `g = 32.174` | Exact `f64` reference | Plain `f32` `v/sqrt(g*d)`: `max_ulp = 1`, **`257,000` diffs (25.7%)**; Exact 96-bit int midpoint (`vec3<u32>`): **`max_ulp = 0`, `0` diffs (0.0%)** | +8% shader cost vs plain `f32` | **100.0000% `0 ULP` exact** immune to DX12/Vulkan/Metal fast-math | **PASS** — exact 96-bit integer midpoint rounding ships as default GPU Froude |
 
 ### GPU Budget & Capabilities Contract

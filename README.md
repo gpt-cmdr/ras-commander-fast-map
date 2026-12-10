@@ -26,6 +26,47 @@ single-pass resident-terrain plan bundles, and direct tiled DEFLATE /
 parity** with native HEC-RAS—enabling full-resolution, regulation-grade flood
 mapping at speeds that support real-time, life-saving flood forecasting.
 
+## Benchmarks vs. HEC-RAS RASMapper
+
+### Matched End-to-End RASMapper Comparisons (HEC-RAS 7.0.1)
+
+Three-warm-sample alternating medians from the
+[matched RASMapper rerun](docs/performance-comparison-rerun.md) (`CLB01` /
+`CLB09`, native HEC-RAS `7.0.1` vs. `ras-commander-fast-map 0.11.0` +
+`ras-commander 0.113.0`, full-process clock including startup, HDF preparation,
+and identical full-grid Float32 `DEFLATE`-256 delivery with `2×`/`4×` average
+overviews; **168 exact base/overview array checks**, `0` mask and `0` Float32
+bit differences):
+
+| Workload & Fixture | Grid / Scale | Host (CPUs / In-Flight) | HEC-RAS 7.0.1 RASMapper | Fast-Map (`0.11.0` + rasterio) | Speedup |
+|---|---|---|---:|---:|---:|
+| **Spring River** `p02` Max Depth/WSE (plain sloping) | 28,916 × 26,316 (761M px, 56.8M valid) | CLB01 (4 / 1) | 324.664 s | **138.653 s** | **2.34×** |
+| **Bald Eagle** `p07` Arrival & Percent, 865 times + storage | 1,192 × 819 (87k 2D cells + storage) | CLB09 (1 / 1) | 57.401 s | **19.815 s** | **2.90×** |
+| **Davis** `p02` Derived Max (`D×V`, `D×V²`, Froude), 217 times | 681 × 569 (2,716 2D cells) | CLB09 (1 / 1) | 38.250 s | **14.740 s** | **2.60×** |
+| **Davis** `p02` Derived Max (`D×V`, `D×V²`, Froude), 217 times | 681 × 569 (2,716 2D cells) | CLB09 (4 / 4) | 23.218 s | **10.061 s** | **2.31×** |
+| **Bald Eagle** `p07` Max Depth/WSE (plain sloping + storage) | 1,192 × 819 (87k 2D cells + storage) | CLB09 (1 / 1) | 12.361 s | **8.245 s** | **1.50×** |
+| **Bald Eagle** `p07` Saved 300 Depth/WSE (plain sloping + storage) | 1,192 × 819 (87k 2D cells + storage) | CLB09 (1 / 1) | 11.480 s | **8.272 s** | **1.39×** |
+
+### Additional `v0.24.0` Kernel & Delivery Speedups (vs. `v0.23.0` / Legacy Rasterio)
+
+The matched RASMapper medians above predate single-pass `final_format` GeoTIFF
+writing and `v0.24.0` acceleration. Measured separately at strict `0 ULP` / `0`
+mask-diff parity:
+
+| Stage / Kernel | Scope & Hardware | Baseline | Accelerated | Speedup |
+|---|---|---:|---:|---:|
+| Direct `final_format` GeoTIFF writer (DEFLATE-256 + `[2,4]` ovr) | 20,011 × 20,003 (32.1M valid px), `CLB01` (1T / 4T) | 39.8 s (`rasterio`) | **7.5 s / 3.9 s** | **5.3× / 10.2×** |
+| `storage_area` prepare (`4096²`, 1 poly, 3.14M px) | Synthetic `CLB08` AVX-512 (4T / 8T) | 0.154 s / 0.246 s (`v0.23.0`) | **0.0215 s / 0.0203 s** | **7.17× / 12.13×** |
+| `derived_reduce_max` (`1M px × 64`, `D×V`, `D×V²`, Froude) | Synthetic `CLB08` AVX-512 (4T / 8T) | 0.552 s / 3.116 s (`v0.23.0`) | **0.0778 s / 0.0679 s** | **7.10× / 45.90×** |
+| `whole_simulation` (`1024² × 256`, arrival/duration/percent) | Synthetic `CLB08` CPU 1T / GPU Quadro P2200 Vulkan | 3.813 s (1T) / 1.278 s (4T) (`v0.23.0`) | **0.817 s (1T CPU) / 0.301 s (GPU)** | **4.67× / 4.25×** |
+| `final_tiff` (`4096²`, DEFLATE-256, `average` ovr `[2,4,8]`) | Synthetic `CLB08` AVX-512 (1T / 8T) | 0.412 s / 0.179 s (`v0.23.0`) | **0.101 s / 0.063 s** | **4.09× / 2.85×** |
+
+*Scope note: Do not multiply the `0.11.0` end-to-end RASMapper ratios by
+`v0.24.0` synthetic kernel ratios; matched alternating `v0.24.0` vs. HEC-RAS
+`7.0.1` end-to-end reruns are tracked separately. See
+[docs/benchmarks.md](docs/benchmarks.md) for full protocol, host details, and
+exact parity receipts.*
+
 ## Install
 
 ```bash
@@ -332,22 +373,31 @@ Inspect the `native_final_format` capability before sending it.
 | `zlevel` | integer, default 6 | zlib level 1 through 9; predictor 1 |
 | `full_grid` | object, optional | Delivery grid `width`/`height`, the integer `row_offset`/`col_offset` of the request `window` on it, and the grid's GDAL geotransform. Omitted: the product window is the grid |
 | `overview_factors` | integer array, default `[]` | `[2]`, `[2, 4]`, ...: consecutive powers of two |
-| `overview_resampling` | string, default `"average"` | Only `"average"` |
+| `overview_resampling` | string, default `"average"` | `"average"` (GDAL masked mean) or `"area_matched"` (`ras2cng` wet-area-preserving mean) |
 
 The file is a single-band Float32 GeoTIFF (BigTIFF when the uncompressed levels
-could pass 4 GB) with the EPSG code (or the request's verbatim `crs_geokeys`), the grid transform, `GDAL_NODATA` and, with
-overviews, the `rio_overview` `resampling=average` item. Window pixels keep the
-product's Float32 bits; only the invalid marker, placement, tiling, compression
-and overviews differ from the LZW route. `full_grid.transform` must equal the
-request window's transform at the given offsets (same pixel size bits, offsets
-within 1e-8 pixel); it is checked from the request alone, with the writer's
-planned buffers admitted before payload reads.
+could pass 4 GB) with the EPSG code (or the request's verbatim `crs_geokeys`),
+the grid transform, `GDAL_NODATA` and, with overviews, the `rio_overview`
+metadata item (`resampling=average` for `"average"`, or
+`resampling=area_matched_mean` plus `overview_method`, `overview_factors`,
+`overview_base_valid_pixels` and `overview_area_ratios` for `"area_matched"`).
+Window pixels keep the product's Float32 bits; only the invalid marker,
+placement, tiling, compression and overviews differ from the LZW route.
+`full_grid.transform` must equal the request window's transform at the given
+offsets (same pixel size bits, offsets within 1e-8 pixel); it is checked from
+the request alone, with the writer's planned buffers admitted before payload
+reads.
 
-Overviews reproduce GDAL `AVERAGE` overviews of a nodata raster as built by
+With `"overview_resampling": "average"` (the default), overviews reproduce GDAL
+`AVERAGE` overviews of a nodata raster as built by
 `build_overviews([2, 4], average)`: each level is resampled from the level
 before it, a pixel is the binary64 weighted mean of the valid source pixels it
 covers (fractional edge weights where a level's size is odd), rounded once to
 Float32, and a valid mean equal to the nodata value moves one Float32 step.
+With `"overview_resampling": "area_matched"`, each overview level computes
+valid-pixel means and selects cells using `ras2cng`'s coverage histogram,
+4-neighbor coherence, and deterministic SplitMix64 tie-break so total wet area
+matches the base raster instead of blooming along wet/dry edges.
 Like GDAL's nodata mask, values within about four units in the last place of
 the nodata value read as nodata; a valid product value that would read as
 nodata, or is infinite, is refused instead of losing a valid pixel.
