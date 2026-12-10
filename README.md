@@ -28,44 +28,46 @@ mapping at speeds that support real-time, life-saving flood forecasting.
 
 ## Benchmarks vs. HEC-RAS RASMapper
 
-### Matched End-to-End RASMapper Comparisons (HEC-RAS 7.0.1)
+### Matched End-to-End Comparison: HEC-RAS `7.0.1` vs. Fast-Map `v0.23.0` vs. `v0.24.0`
 
-Three-warm-sample alternating medians from the
-[matched RASMapper rerun](docs/performance-comparison-rerun.md) (`CLB01` /
-`CLB09`, native HEC-RAS `7.0.1` vs. `ras-commander-fast-map 0.11.0` +
-`ras-commander 0.113.0`, full-process clock including startup, HDF preparation,
-and identical full-grid Float32 `DEFLATE`-256 delivery with `2×`/`4×` average
-overviews; **168 exact base/overview array checks**, `0` mask and `0` Float32
-bit differences):
+Three-warm-sample alternating medians on `CLB08` (Intel Core i9-11900KF, 4 CPUs
+pinned for both HEC-RAS `7.0.1` `RasMap.store_all_maps` and `ras-commander
+0.126.0` `RasFim`, fresh native PostProcessing cache per run, `sloping` render
+mode) on the official **BaldEagleCrkMulti2D** 20-ft model computed fresh in
+HEC-RAS `7.0.1` (`p05` pure 2D: 26,265 cells, 433 output times; `p04` 2D +
+`Reservoir Pool` storage area: 15,503 cells, 865 output times). Wall-clock
+timers wrap each API call in an already-imported Python process (covering
+subprocess startup, HDF/PostProcessing preparation, mapping, and GeoTIFF
+delivery; excluding `init_ras_project()` and post-run parity checks). Every
+product passed **exact `0` mask and `0` Float32 bit equality** (`max_abs = 0.0`)
+against both HEC-RAS `7.0.1` and `v0.23.0` across 15 full GeoTIFF comparisons
+(the fresh `7.0.1` `p05` solver run produces `968,379` wet Max pixels vs.
+`973,902` in the historical pre-computed `p05` HDF cited below):
 
-| Workload & Fixture | Grid / Scale | Host (CPUs / In-Flight) | HEC-RAS 7.0.1 RASMapper | Fast-Map (`0.11.0` + rasterio) | Speedup |
-|---|---|---|---:|---:|---:|
-| **Spring River** `p02` Max Depth/WSE (plain sloping) | 28,916 × 26,316 (761M px, 56.8M valid) | CLB01 (4 / 1) | 324.664 s | **138.653 s** | **2.34×** |
-| **Bald Eagle** `p07` Arrival & Percent, 865 times + storage | 1,192 × 819 (87k 2D cells + storage) | CLB09 (1 / 1) | 57.401 s | **19.815 s** | **2.90×** |
-| **Davis** `p02` Derived Max (`D×V`, `D×V²`, Froude), 217 times | 681 × 569 (2,716 2D cells) | CLB09 (1 / 1) | 38.250 s | **14.740 s** | **2.60×** |
-| **Davis** `p02` Derived Max (`D×V`, `D×V²`, Froude), 217 times | 681 × 569 (2,716 2D cells) | CLB09 (4 / 4) | 23.218 s | **10.061 s** | **2.31×** |
-| **Bald Eagle** `p07` Max Depth/WSE (plain sloping + storage) | 1,192 × 819 (87k 2D cells + storage) | CLB09 (1 / 1) | 12.361 s | **8.245 s** | **1.50×** |
-| **Bald Eagle** `p07` Saved 300 Depth/WSE (plain sloping + storage) | 1,192 × 819 (87k 2D cells + storage) | CLB09 (1 / 1) | 11.480 s | **8.272 s** | **1.39×** |
+| Workload (`BaldEagleCrkMulti2D`, 20-ft terrain, 4 CPUs) | HEC-RAS `7.0.1` | Fast-Map `v0.23.0` (vs. `7.0.1`) | Fast-Map `v0.24.0` (vs. `7.0.1`) | `v0.24.0` vs. `v0.23.0` |
+|---|---:|---:|---:|---:|
+| **Max Depth & WSE** (`p05`, pure 2D, `final_format` `[2,4]` ovr, 968k wet px) | 7.750 s | 1.283 s (6.04×) | **1.274 s (6.08×)** | 1.01× |
+| **Max Depth, WSE & Velocity** (`p05`, pure 2D, 968k wet px) | 11.257 s | 1.870 s (6.02×) | **1.954 s (5.76×)** | 0.96× |
+| **Derived Max (`D×V`, `D×V²`, Froude)** (`p05`, pure 2D, 433 times, 968k wet px) | 367.362 s | 137.057 s (2.68×) | **116.855 s (3.14×)** | **1.17×** |
+| **Arrival, Duration & Percent** (`p05`, pure 2D, 433 times, 0.5 ft, 956k wet px) | 79.575 s | 17.009 s (4.68×) | **12.581 s (6.33×)** | **1.35×** |
+| **Max Depth & WSE + Storage Area** (`p04`, 2D + reservoir pool, 1.18M wet px) | 7.826 s | 2.473 s (3.16×) | **2.092 s (3.74×)** | **1.18×** |
+| **Arrival & Percent + Storage Area** (`p04`, 865 times, 0.5 ft, 1.16M wet px) | 73.506 s | 174.118 s (0.42×) | **57.942 s (1.27×)** | **3.01×** |
 
-### Additional `v0.24.0` Kernel & Delivery Speedups (vs. `v0.23.0` / Legacy Rasterio)
+### Historical Large-Grid RASMapper Comparison (`0.11.0` Baseline) & Isolated Kernel Benchmarks
 
-The matched RASMapper medians above predate single-pass `final_format` GeoTIFF
-writing and `v0.24.0` acceleration. Measured separately at strict `0 ULP` / `0`
-mask-diff parity:
+Earlier three-warm-sample medians on **Spring River** (761M-pixel grid, `CLB01`,
+4 CPUs, `0.11.0` + legacy `rasterio` delivery) measured `324.664 s` (`7.0.1`)
+vs. **`138.653 s` (`2.34×`)** at `0` mask / `0` bit diff, and **Davis** `p02`
+217-time Derived Max (`CLB09`) measured `38.250 s` vs. **`14.740 s` (`2.60×`)**
+at 1 CPU and `23.218 s` vs. **`10.061 s` (`2.31×`)** at 4 CPUs.
 
-| Stage / Kernel | Scope & Hardware | Baseline | Accelerated | Speedup |
-|---|---|---:|---:|---:|
-| Direct `final_format` GeoTIFF writer (DEFLATE-256 + `[2,4]` ovr) | 20,011 × 20,003 (32.1M valid px), `CLB01` (1T / 4T) | 39.8 s (`rasterio`) | **7.5 s / 3.9 s** | **5.3× / 10.2×** |
-| `storage_area` prepare (`4096²`, 1 poly, 3.14M px) | Synthetic `CLB08` AVX-512 (4T / 8T) | 0.154 s / 0.246 s (`v0.23.0`) | **0.0215 s / 0.0203 s** | **7.17× / 12.13×** |
-| `derived_reduce_max` (`1M px × 64`, `D×V`, `D×V²`, Froude) | Synthetic `CLB08` AVX-512 (4T / 8T) | 0.552 s / 3.116 s (`v0.23.0`) | **0.0778 s / 0.0679 s** | **7.10× / 45.90×** |
-| `whole_simulation` (`1024² × 256`, arrival/duration/percent) | Synthetic `CLB08` CPU 1T / GPU Quadro P2200 Vulkan | 3.813 s (1T) / 1.278 s (4T) (`v0.23.0`) | **0.817 s (1T CPU) / 0.301 s (GPU)** | **4.67× / 4.25×** |
-| `final_tiff` (`4096²`, DEFLATE-256, `average` ovr `[2,4,8]`) | Synthetic `CLB08` AVX-512 (1T / 8T) | 0.412 s / 0.179 s (`v0.23.0`) | **0.101 s / 0.063 s** | **4.09× / 2.85×** |
-
-*Scope note: Do not multiply the `0.11.0` end-to-end RASMapper ratios by
-`v0.24.0` synthetic kernel ratios; matched alternating `v0.24.0` vs. HEC-RAS
-`7.0.1` end-to-end reruns are tracked separately. See
-[docs/benchmarks.md](docs/benchmarks.md) for full protocol, host details, and
-exact parity receipts.*
+See [docs/benchmarks.md](docs/benchmarks.md) for the complete `CLB08` per-round
+timings, the full historical Spring River / Davis tables
+([matched rerun](docs/performance-comparison-rerun.md)), direct `final_format`
+delivery timings (`5.3×`–`10.2×` over `rasterio`), and the `v0.24.0` synthetic
+AVX-512 SIMD & opt-in `wgpu` GPU kernel benchmarks (`4.25×` GPU
+`whole_simulation`, `7.1×`–`45.9×` fused `derived_reduce_max`, `7.2×`–`12.1×`
+parallel `storage_area`, all at `0 ULP`).
 
 ## Install
 

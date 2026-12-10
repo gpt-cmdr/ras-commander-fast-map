@@ -5,53 +5,89 @@ native **HEC-RAS 7.0.1 RASMapper**, direct single-pass GeoTIFF delivery
 observations, and the **v0.24.0** SIMD / opt-in GPU kernel benchmarks.
 
 Every numerical claim states its exact fixture, software versions, options,
-hardware host, clock boundary, and numerical parity gate. Historical real-model
-RASMapper timings and newer kernel speedups are kept separate and **must not be
+hardware host, clock boundary, and numerical parity gate. Separate campaigns
+and synthetic kernel measurements are kept distinct and **must not be
 multiplied together** to extrapolate an unmeasured end-to-end speedup.
 
 ---
 
-## 1. End-to-End Matched HEC-RAS 7.0.1 RASMapper vs. Fast-Map
+## 1. Matched End-to-End Comparison: HEC-RAS `7.0.1` vs. Fast-Map `v0.23.0` vs. `v0.24.0` (2026-12-10)
+
+### Three-Warm-Sample Alternating Medians (`CLB08`, 4 CPUs)
+
+Measured on `CLB08` (11th Gen Intel Core i9-11900KF, 8C/16T, runtime `avx512f`,
+Windows x64) comparing published PyPI wheels **`ras-commander-fast-map 0.23.0`**
+and **`0.24.0`** (default CPU builds via `ras-commander 0.126.0` `RasFim`)
+against native **HEC-RAS `7.0.1` RASMapper** (`RasMap.store_all_maps`,
+`render_mode="sloping"`, `native_cpu_limit=4`, `gdal_num_threads_per_helper=1`,
+fresh native PostProcessing cache cleared before every run).
+
+Each workload ran **1 warm-up round followed by 3 alternating timed rounds**
+(`7.0.1 -> 0.23 -> 0.24`, `0.24 -> 7.0.1 -> 0.23`, `0.23 -> 0.24 -> 7.0.1`).
+All **15 delivered GeoTIFFs** across all 6 workloads passed **exact `0` mask
+and `0` Float32 bit equality** (`max_abs = 0.0`) against **both** HEC-RAS
+`7.0.1` and `v0.23.0`.
+
+| Workload (`BaldEagleCrkMulti2D`, 20-ft terrain, 4 CPUs) | Wet Pixels / Product | HEC-RAS `7.0.1` | Fast-Map `v0.23.0` (vs. `7.0.1`) | Fast-Map `v0.24.0` (vs. `7.0.1`) | `v0.24.0` vs. `v0.23.0` | Parity vs. `7.0.1` & `v0.23.0` |
+|---|---:|---:|---:|---:|---:|---|
+| **Max Depth & WSE** (`p05`, pure 2D, `final_format` `[2,4]` ovr, 32.5M-px grid) | 968,379 | 7.750 s | 1.283 s (6.04×) | **1.274 s (6.08×)** | 1.01× | `0` mask / `0` bit diff |
+| **Max Depth, WSE & Velocity** (`p05`, pure 2D, 32.5M-px grid) | 968,379 | 11.257 s | 1.870 s (6.02×) | **1.954 s (5.76×)** | 0.96× | `0` mask / `0` bit diff |
+| **Derived Max (`D×V`, `D×V²`, Froude)** (`p05`, pure 2D, all 433 times, 4 in-flight) | 968,348 | 367.362 s | 137.057 s (2.68×) | **116.855 s (3.14×)** | **1.17×** | `0` mask / `0` bit diff |
+| **Arrival, Duration & Percent** (`p05`, pure 2D, all 433 times, 0.5 ft, 198.8M-px grid) | 955,529 | 79.575 s | 17.009 s (4.68×) | **12.581 s (6.33×)** | **1.35×** | `0` mask / `0` bit diff |
+| **Max Depth & WSE + Storage Area** (`p04`, 2D + `Reservoir Pool`, 198.8M-px grid) | 1,176,226 | 7.826 s | 2.473 s (3.16×) | **2.092 s (3.74×)** | **1.18×** | `0` mask / `0` bit diff |
+| **Arrival & Percent + Storage Area** (`p04`, all 865 times, 0.5 ft, 198.8M-px grid) | 1,164,161 | 73.506 s | 174.118 s (0.42×) | **57.942 s (1.27×)** | **3.01×** | `0` mask / `0` bit diff |
+
+### Fixture, Clock & Observation Notes (`CLB08`, 2026-12-10)
+
+- **Clock boundary (exact `time.perf_counter()` start and stop)**:
+  - **HEC-RAS `7.0.1` (`RasMap.store_all_maps`)**: Starts immediately before `RasMap.store_all_maps(...)` (after deleting prior `*.PostProcessing*` caches and outside `init_ras_project()`) and stops when `store_all_maps` returns with all stored GeoTIFFs written to disk. Includes `.rasmap` render-mode update, `RasStoreMapHelper.exe` / `RASMapperLib` subprocess startup, PostProcessing cache generation, raster rendering, GeoTIFF writing, and georeference repair; excludes `init_ras_project()`, Python imports, and post-run parity checks. For `p04` 865-time Arrival/Percent and `p05` 433-time Derived Max, `StoreMapPerformanceOptions(memory_policy="warn")` was used so Windows commit-headroom preflight (`22.9 GiB` estimate vs. `5.2–7.6 GiB` commit headroom with `36 GiB` physical RAM free) did not block `7.0.1` launch.
+  - **Fast-Map `v0.23.0` & `v0.24.0` (`RasFim.map_sloping_profiles`, `map_derived_max`, `map_whole_simulation`)**: Starts immediately before the `RasFim.map_*()` call (inside the same already-imported Python process) and stops when it returns with all delivered GeoTIFFs written to disk. Includes HDF mesh/results reading, request & binary input staging, `ras2fim-batch` subprocess launch, terrain/ownership/hydraulic preparation, raster computation, and GeoTIFF writing (`product_writer="native"` with `final_format` full-grid `DEFLATE`-256 + `[2, 4]` average overviews for `p05` Max Depth & WSE; `product_writer="rasterio"` with `writer_threads=4` for the other five workloads). Excludes Python interpreter startup/imports and post-run parity checks.
+- **Official HEC-RAS `7.0.1` example project**: `BaldEagleCrkMulti2D`, computed fresh in HEC-RAS `7.0.1` (`RasCmdr.compute_plan`, `num_cores=4`):
+  - `p05` (`Single 2D area with Bridges FEQ`): pure 2D mesh, `26,265` cells, `433` saved output times. `Max Depth & WSE`, `Max Depth, WSE & Velocity`, and `Derived Max` ran directly on the original top-priority `Terrain50.dtm_20ft.tif` (`6,705 × 4,852 = 32,532,660` px, EPSG:2271) with `Terrain50.hdf`.
+  - **Wet-pixel count reconciliation (`968,379` vs. `973,902`)**: This benchmark computed `BaldEagleDamBrk.p05.hdf` fresh in HEC-RAS `7.0.1`, producing `968,379` wet Max Depth/WSE/Velocity pixels (with `0` mask and `0` Float32 bit differences between `7.0.1`, `v0.23.0`, and `v0.24.0`). The historical `973,902` wet-pixel figure in `README.md` was measured on a different, older pre-computed `p05` plan HDF (from an earlier HEC-RAS solver build), where Fast-Map likewise matched native `7.0.1` RASMapper bit for bit on that HDF.
+  - `p04` (`SA to 2D Area Conn - 2D Levee Structure`): `15,503` 2D cells + `Reservoir Pool` storage area, `865` saved output times. Because 28 pixels span into the secondary terrain source, `p04` workloads and `p05` whole-simulation ran on a matched single-source 20-ft effective terrain (`Effective50.tif`, `15,777 × 12,599 = 198,774,423` px) registered into HEC-RAS `7.0.1` (`Effective50.hdf`) so all three runners mapped on the identical single-source terrain.
+- **Raw 3-round timings (seconds)**:
+  - `p05` Max Depth & WSE: `7.0.1` `[7.888, 7.714, 7.750]`; `v0.23.0` `[1.218, 1.283, 1.354]`; `v0.24.0` `[1.274, 1.262, 1.431]`.
+  - `p05` Max Depth, WSE & Velocity: `7.0.1` `[11.257, 11.211, 11.706]`; `v0.23.0` `[1.970, 1.809, 1.870]`; `v0.24.0` `[1.954, 1.957, 1.936]`.
+  - `p05` Derived Max (433 times): `7.0.1` `[367.362, 391.925, 365.538]`; `v0.23.0` `[157.121, 128.070, 137.057]`; `v0.24.0` `[137.742, 106.699, 116.855]`.
+  - `p05` Arrival, Duration & Percent (433 times): `7.0.1` `[35.707, 144.172, 79.575]`; `v0.23.0` `[12.346, 57.920, 17.009]`; `v0.24.0` `[12.581, 12.793, 10.433]`.
+  - `p04` Max Depth & WSE + Storage: `7.0.1` `[7.826, 7.893, 7.363]`; `v0.23.0` `[2.734, 2.323, 2.473]`; `v0.24.0` `[2.092, 2.092, 2.107]`.
+  - `p04` Arrival & Percent + Storage (865 times): `7.0.1` `[84.188, 69.769, 73.506]`; `v0.23.0` `[151.065, 174.866, 174.118]`; `v0.24.0` `[41.849, 57.942, 59.169]`.
+- **Key takeaways**:
+  - **Every single real-model workload is now faster than HEC-RAS `7.0.1`** at `0` mask / `0` bit difference, including `p04` 865-time Arrival & Percent + Storage where `v0.24.0`'s parallel `storage_area` + SoA SIMD `whole_simulation` delivered a **3.01× speedup over `v0.23.0`** (flipping `0.42×` vs. `7.0.1` into **`1.27×` faster than `7.0.1`**).
+  - Pure 2D multi-timestep maps saw large end-to-end gains from `v0.23.0` to `v0.24.0`: **1.35×** on 433-step Whole-Simulation (`4.68× -> 6.33×` vs. `7.0.1`) and **1.17×** on 433-step Derived Max (`2.68× -> 3.14×` vs. `7.0.1`, where `sloping` + `velocity` rendering dominates the remaining wall time outside the fused derived reduction).
+  - Single-profile Max Depth/WSE (`6.08×` vs. `7.0.1`) and Max Depth/WSE/Velocity (`5.76×` vs. `7.0.1`) remain near parity with `v0.23.0` (`1.01×` / `0.96×`), as `src/sloping.rs` pixel interpolation itself was not yet SIMD-vectorized or GPU-offloaded.
+  - These tests used the default CPU wheels (`default = []`), not `--features gpu` or single-pass `plan-bundle`.
+
+---
+
+## 2. Historical Matched RASMapper Rerun: Spring River, Bald Eagle (100-ft) & Davis (`0.11.0`, 2026-11-07)
 
 Source receipt: [Matched RASMapper rerun (2026-11-07)](performance-comparison-rerun.md)
 and [expanded corpus fixture specs](expanded-corpus-qualification.md).
 
-### Three-Warm-Sample Alternating Medians
+Six real-model configurations completed three warm alternating pairs on `CLB01`
+and `CLB09` using HEC-RAS `7.0.1` vs. private `fast-map 0.11.0` + `ras-commander
+0.113.0` with legacy `rasterio` DEFLATE-256 + `2×`/`4×` overview post-formatting
+(**168 exact base/overview array checks**, `0` mask and `0` Float32 bit
+differences):
 
-Six real-model configurations completed an initial warm-up pair followed by
-three warm alternating pairs (`RASMapper` vs. `Fast-Map`) on Windows CLB hosts.
-Every accepted pair passed **100% mask and Float32 bit equality** across all
-base rasters and direct `2×` / `4×` average overviews (**168 exact
-base/overview array comparisons**, zero mask or bit differences).
+| Workload & Fixture | Model Scale | Host | Logical CPUs / In-Flight | HEC-RAS `7.0.1` RASMapper (s) | Fast-Map `0.11.0` (vs. `7.0.1`) | Exact Checks |
+|---|---|---|---:|---:|---:|---|
+| **Spring River**: Max Depth/WSE (`p02`, `100Yr`, plain sloping) | 422,715 2D cells; 28,916 × 26,316 grid (760.95M px, 56.82M valid px/band) | CLB01 | 4 / 1 | 324.664 | **138.653 (2.34×)** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
+| **Bald Eagle**: Arrival Time & Percent, all 865 times + storage (`p07`, 0.5 ft) | 87,039 2D cells + storage pool; 1,192 × 819 prepared 100-ft grid | CLB09 | 1 / 1 | 57.401 | **19.815 (2.90×)** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
+| **Davis**: Derived Max (`D×V`, `D×V²`, Froude), all 217 times (`p02`, plain sloping) | 2,716 2D cells; 681 × 569 original grid | CLB09 | 1 / 1 | 38.250 | **14.740 (2.60×)** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
+| **Davis**: Derived Max (`D×V`, `D×V²`, Froude), all 217 times (`p02`, plain sloping) | 2,716 2D cells; 681 × 569 original grid | CLB09 | 4 / 4 | 23.218 | **10.061 (2.31×)** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
+| **Bald Eagle**: Max Depth/WSE (`p07`, plain sloping + storage) | 87,039 2D cells + storage pool; 1,192 × 819 prepared 100-ft grid | CLB09 | 1 / 1 | 12.361 | **8.245 (1.50×)** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
+| **Bald Eagle**: Saved Timestep 300 Depth/WSE (`p07`, plain sloping + storage) | 87,039 2D cells + storage pool; 1,192 × 819 prepared 100-ft grid | CLB09 | 1 / 1 | 11.480 | **8.272 (1.39×)** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
 
-| Workload & Fixture | Model Scale | Host | Logical CPUs / In-Flight | HEC-RAS 7.0.1 RASMapper (s) | Fast-Map 0.11.0 (s) | Speedup (Native / Fast) | Exact Checks |
-|---|---|---|---:|---:|---:|---:|---|
-| **Spring River**: Max Depth/WSE (`p02`, `100Yr`, plain sloping) | 422,715 2D cells; 28,916 × 26,316 grid (760.95M px, 56.82M valid px/band) | CLB01 | 4 / 1 | **324.664** | **138.653** | **2.34×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
-| **Bald Eagle**: Arrival Time & Percent Inundated, all 865 times + storage (`p07`, 0.5 ft threshold) | 87,039 2D cells + storage pool; 1,192 × 819 prepared 100-ft grid | CLB09 | 1 / 1 | **57.401** | **19.815** | **2.90×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
-| **Davis**: Derived Max (`D×V`, `D×V²`, Froude), all 217 times (`p02`, plain sloping) | 2,716 2D cells; 681 × 569 original grid | CLB09 | 1 / 1 | **38.250** | **14.740** | **2.60×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
-| **Davis**: Derived Max (`D×V`, `D×V²`, Froude), all 217 times (`p02`, plain sloping) | 2,716 2D cells; 681 × 569 original grid | CLB09 | 4 / 4 | **23.218** | **10.061** | **2.31×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
-| **Bald Eagle**: Max Depth/WSE (`p07`, plain sloping + storage) | 87,039 2D cells + storage pool; 1,192 × 819 prepared 100-ft grid | CLB09 | 1 / 1 | **12.361** | **8.245** | **1.50×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
-| **Bald Eagle**: Saved Timestep 300 Depth/WSE (`p07`, plain sloping + storage) | 87,039 2D cells + storage pool; 1,192 × 819 prepared 100-ft grid | CLB09 | 1 / 1 | **11.480** | **8.272** | **1.39×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
-
-### Exact Protocol & Scope of the Matched RASMapper Rerun
-
-- **Software pinned during the 2026-11-07 rerun**: Native HEC-RAS `7.0.1` (`RASMapperLib` SHA256 `8f246aae...`), `ras-commander 0.113.0`, and private `ras-commander-fast-map 0.11.0` (SHA256 `6f426083...`).
-- **End-to-end clock**: Includes fresh process startup/import, per-run input SHA256 verification, public HDF preparation, mapping execution, and identical final full-grid Float32 GeoTIFF formatting (`DEFLATE`, 256 × 256 tiles, nodata `-9999`, `2×`/`4×` average overviews). Excludes external model cloning and post-run array verification.
-- **Delivery path tested**: The 2026-11-07 rerun used the legacy **rasterio** post-formatting writer (`row_stream_rows = 0`, pre-`final_format`, pre-`terrio 0.10.0`, and pre-`v0.24.0` SIMD/GPU/`plan-bundle`). That means **both** Fast-Map's subsequent single-pass GeoTIFF writer (`final_format`) and the `v0.24.0` acceleration improvements sit on top of this baseline.
-- **Spring Creek note**: Spring Creek (`24,003 × 18,643`, 447.49M px, 107.93M valid px/band) passed all 6 base/overview checks on its initial pair, then stopped on its first warm pair when native HEC-RAS `7.0.1` itself varied by up to 1 ULP in WSE across 19 base pixels between repeats while Fast-Map remained bit-identical across repeats. No Spring Creek timing median is claimed (see [Creek repeat-variation failure](performance-comparison-rerun.md#creek-repeat-variation-failure)).
-- **Single-pair pre-rerun observations**: Earlier single cold/warm qualification pairs on the same fixtures recorded `461.307 s` vs. `181.300 s` (Spring River, 4 CPUs) and `58.162 s` vs. `20.400 s` (Bald Eagle 865-time arrival/percent, 1 CPU); see [expanded corpus qualification](expanded-corpus-qualification.md#verified-results).
+- **Spring Creek note**: Spring Creek (`24,003 × 18,643`, 447.49M px, 107.93M valid px/band) passed all 6 base/overview checks on its initial pair, then stopped on its first warm pair when native HEC-RAS `7.0.1` itself varied across 19 base pixels between repeats while Fast-Map remained bit-identical across repeats (see [Creek repeat-variation failure](performance-comparison-rerun.md#creek-repeat-variation-failure)).
 
 ---
 
-## 2. Direct Single-Pass `final_format` Delivery vs. Rasterio Post-Formatting
+## 3. Direct Single-Pass `final_format` Delivery vs. Rasterio Post-Formatting
 
 Source receipt: [Performance implementation evaluation — Final-format single-pass writer](performance-improvements.md#final-format-single-pass-writer).
-
-In the matched 2026-11-07 RASMapper runs above, Fast-Map wrote intermediate
-LZW windows and ran a separate single-threaded `rasterio` / GDAL `normalize()`
-pass to pad to the full grid, compress tiled DEFLATE-256, and build `[2, 4]`
-average overviews. `final_format` (`src/final_tiff.rs`) replaces that post-pass
-with a single-pass Rust writer.
 
 Single loaded-workstation observations on `CLB01` (8-core Intel i7-11700K,
 20,011 × 20,003 delivery grid, 17,371 × 13,229 window, 32,083,460 valid pixels,
@@ -64,13 +100,9 @@ differences across all three levels vs. `rasterio 1.4.4 / GDAL 3.10.3`):
 | Native `final_format` writer (in-memory window) | 1 | **7.5** | **5.3×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
 | Native `final_format` writer (in-memory window) | 4 | **3.9** | **10.2×** | 0 mask / 0 bit diff (base + `2×`/`4×`) |
 
-*(Single-sample writer-stage observations on a loaded host; they exclude mapping
-and HDF staging and do not substitute for a matched end-to-end Spring River
-rerun.)*
-
 ---
 
-## 3. `v0.24.0` Kernel & Opt-In GPU Speedups (vs. `v0.23.0`)
+## 4. Isolated `v0.24.0` Kernel & Opt-In GPU Benchmarks (vs. `v0.23.0`)
 
 Source receipt: [`BENCHMARKS_AND_PARITY_RECEIPTS.md`](../feature_dev_notes/igpu_and_simd_acceleration/BENCHMARKS_AND_PARITY_RECEIPTS.md).
 
@@ -99,17 +131,8 @@ Measured with `cargo run --release --example accel_benchmark` on `CLB08`
 
 ---
 
-## 4. Qualification Boundaries & Planned `v0.24.0` vs. RASMapper Reruns
+## 5. Follow-Up Qualification Roadmap
 
-- **No cross-benchmark multiplication**: Section 1 reports matched end-to-end
-  `0.11.0` vs. HEC-RAS `7.0.1` RASMapper medians (`1.39×`–`2.90×`, using legacy
-  rasterio delivery); Sections 2 and 3 report isolated writer and kernel gains
-  introduced in subsequent releases through `v0.24.0`. Do not multiply these
-  tables together to claim an unmeasured end-to-end `v0.24.0` vs. RASMapper
-  factor.
-- **Next matched real-model campaign**: Matched alternating `v0.24.0` (with
-  `final_format`, `terrio 0.10.0`, runtime SIMD, single-pass `plan-bundle`, and
-  opt-in GPU) vs. HEC-RAS `7.0.1` RASMapper reruns on Spring River (`p02`),
-  Bald Eagle (`p05` / `p07`), and Davis (`p02`), plus UMA Apple Silicon Metal
-  and modern cloud GPU (`RTX 4090` / `L40S` / `A100` / `H100`) benchmarks, are
-  scheduled as follow-up qualification work.
+- **Large-grid Spring River (`p02`, 761M px) `v0.24.0` vs. `7.0.1` rerun**: Re-measure Spring River with `final_format` and `plan-bundle` on `CLB01` once the Spring River archive is staged.
+- **UMA & modern cloud GPU benchmarking**: Measure `--features gpu` on Apple Silicon (`Metal` UMA) and modern cloud GPUs (`RTX 4090` / `L40S` / `A100` / `H100`) to quantify zero-copy UMA `derived_reduce_max` and resident multi-storm catalog throughput.
+- **Plain-sloping pixel loop SIMD / GPU**: Vectorizing the per-pixel corner-interpolation kernel in `src/sloping.rs` is the primary remaining opportunity to accelerate single-profile Depth/WSE and 433-step Derived Max beyond the current `3.14×`–`6.08×` over HEC-RAS `7.0.1`.
