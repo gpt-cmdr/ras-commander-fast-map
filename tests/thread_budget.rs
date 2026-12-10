@@ -651,7 +651,11 @@ fn size() -> usize {
 #[test]
 fn sloping_and_grouped_geotiffs_stay_within_the_request_threads() {
     let _serial = serial();
-    let w = size();
+    let w = if cfg!(debug_assertions) {
+        size()
+    } else {
+        size() * 3 / 2
+    };
     for threads in [1, 3] {
         let dir = scratch(&format!("sloping-{threads}"));
         let model = sloping(&dir.0, w, threads);
@@ -689,7 +693,11 @@ fn effective_terrain_write_stays_within_the_request_threads() {
         eprintln!("skipped: unoptimized Windows build");
         return;
     }
-    let w = size() * 2;
+    let w = if cfg!(debug_assertions) {
+        size() * 2
+    } else {
+        size() * 4
+    };
     for threads in [1, 3] {
         let dir = scratch(&format!("effective-{threads}"));
         let request = effective(&dir.0, w, threads);
@@ -760,7 +768,7 @@ fn concurrent_burn_workload() {
     // Larger stripes and more burns on a retry give the sampler more time to
     // observe simultaneous rasterization.
     let w = if attempt == 0 { 2048 } else { 4096 };
-    let burns_per_worker = 16 << attempt;
+    let burns_per_worker = 24 << attempt;
     // Many small cells: most of a burn is terrio drawing them, in stripes.
     let k = 128;
     let side = w as f64 / k as f64;
