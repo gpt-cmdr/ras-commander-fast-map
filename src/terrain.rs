@@ -387,6 +387,13 @@ impl NativeTerrain {
         self.block_bytes
     }
 
+    /// Maximum number of concurrent tile loads that can fit inside this
+    /// terrain's tile cache without overflowing pinned capacity.
+    pub(crate) fn read_concurrency(&self, threads: usize) -> usize {
+        let by_cache = (self.cache.budget() / self.block_bytes.max(1)).max(1) as usize;
+        by_cache.min(threads.max(1))
+    }
+
     /// Estimated transient bytes of one concurrent block decode, outside the cache budget:
     /// the destination buffer, terrio's decode scratch, the compressed chunk (assumed <= decoded
     /// size) and the `Arc<[f32]>` copy (4 x block bytes), plus the full chunk offset and

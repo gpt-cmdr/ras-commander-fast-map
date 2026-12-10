@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-const USAGE: &str = "usage:\n  ras2fim-batch run <session.json> <new-output-dir>\n  ras2fim-batch boundary <request.json> <new-output-dir>\n  ras2fim-batch horizontal <request.json> <new-output-dir>\n  ras2fim-batch whole-simulation <request.json> <new-output-dir>\n  ras2fim-batch sloping <request.json> <new-output-dir>\n  ras2fim-batch depth-groups <request.json> <new-output-dir>\n  ras2fim-batch step05 <request.json> <new-output-dir>\n  ras2fim-batch effective-terrain <request.json> <new-output-dir>\n  ras2fim-batch one-d-diagnostic <request.json> <new-output-dir>\n  ras2fim-batch storage <request.json> <new-output-dir>\n  ras2fim-batch coupled-diagnostic <request.json> <new-output-dir>\n  ras2fim-batch method\n  ras2fim-batch terrain-info <terrain.tif>";
+const USAGE: &str = "usage:\n  ras2fim-batch run <session.json> <new-output-dir>\n  ras2fim-batch boundary <request.json> <new-output-dir>\n  ras2fim-batch horizontal <request.json> <new-output-dir>\n  ras2fim-batch whole-simulation <request.json> <new-output-dir>\n  ras2fim-batch sloping <request.json> <new-output-dir>\n  ras2fim-batch plan-bundle <request.json> <new-output-dir>\n  ras2fim-batch depth-groups <request.json> <new-output-dir>\n  ras2fim-batch step05 <request.json> <new-output-dir>\n  ras2fim-batch effective-terrain <request.json> <new-output-dir>\n  ras2fim-batch one-d-diagnostic <request.json> <new-output-dir>\n  ras2fim-batch storage <request.json> <new-output-dir>\n  ras2fim-batch coupled-diagnostic <request.json> <new-output-dir>\n  ras2fim-batch method\n  ras2fim-batch terrain-info <terrain.tif>";
 
 /// Samples this process's threads (Linux /proc): OS threads, and threads running
 /// or runnable (state `R`) other than the monitor itself.
@@ -200,6 +200,9 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
                 let result = if wire["schema"] == ras_commander_fast_map::depth_groups::SCHEMA {
                     let req = serde_json::from_value(wire)?;
                     run_groups(&req, &base, &out, &mut session)?
+                } else if wire["schema"] == ras_commander_fast_map::plan_bundle::SCHEMA {
+                    let req = serde_json::from_value(wire)?;
+                    ras_commander_fast_map::plan_bundle::run(&req, &base, &out)?
                 } else {
                     let (req, output_options) =
                         ras_commander_fast_map::native_output::parse_request(wire)?;
@@ -290,6 +293,25 @@ fn run() -> Result<i32, Box<dyn std::error::Error>> {
             let mut session = ras_commander_fast_map::sloping_session::PreparedSession::default();
             let report = run_groups(&req, &base, &out, &mut session)?;
             println!("{}", serde_json::json!({"command_status":report["status"]}));
+            Ok(if report["status"] == "complete" { 0 } else { 2 })
+        }
+        ("plan-bundle", 3) => {
+            let path = PathBuf::from(&args[1]);
+            let out = PathBuf::from(&args[2]);
+            if out.exists() {
+                return Err("output directory exists; choose a new path".into());
+            }
+            let wire = ras_commander_fast_map::native_output::read_wire(std::io::BufReader::new(
+                std::fs::File::open(&path)?,
+            ))?;
+            let req: ras_commander_fast_map::plan_bundle::Request = serde_json::from_value(wire)?;
+            let base = path
+                .canonicalize()?
+                .parent()
+                .map(PathBuf::from)
+                .ok_or("request has no parent")?;
+            let report = ras_commander_fast_map::plan_bundle::run(&req, &base, &out)?;
+            println!("{}", serde_json::to_string(&report)?);
             Ok(if report["status"] == "complete" { 0 } else { 2 })
         }
         ("sloping", 3) => {

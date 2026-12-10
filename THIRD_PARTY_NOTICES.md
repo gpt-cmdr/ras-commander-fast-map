@@ -29,6 +29,13 @@ data; their MIT/Apache notices are retained in `licenses/`.
 The engine does not link GDAL. The surrounding Python workflow
 continues to use rasterio and its raster stack for preparation and file output.
 
+The parallel storage-area polygon rasterizer in `src/storage_area.rs` adapts the
+ring normalization and scanline edge-walk algorithm from `terrio::ops::rasterize`
+(CLB fork 0.10.0, derived from GDAL v3.13.3 `alg/llrasterize.cpp`), retaining
+the MIT license and copyright notices of Frank Warmerdam (2000, 2005), Even
+Rouault (2008-2015), and Qiusheng Wu and Terrio contributors (2026) in
+`src/storage_area.rs` and `licenses/dependencies/terrio-0.10.0/`.
+
 The opt-in final delivery GeoTIFF writer is this project's own code. Its tile
 compression uses `flate2` with the pure-Rust `zlib-rs` backend. Its overview
 arithmetic reimplements the masked `AVERAGE` rule of GDAL's
@@ -36,6 +43,17 @@ arithmetic reimplements the masked `AVERAGE` rule of GDAL's
 `GDALGetNoDataReplacementValue` (GDAL is MIT licensed), following the
 description of those functions in the `gdal_overview` port of later terrio
 releases (MIT); no GDAL or terrio source is copied and GDAL is not linked.
+Its opt-in `area_matched` overview resampling implements the wet-extent-preserving
+mean, coverage histogram threshold, 4-neighbor coherence and SplitMix64 dither
+rule from `ras2cng/cog.py` (CLB Engineering, MIT).
+
+Safe runtime-dispatched CPU SIMD (`AVX-512F/VL/DQ`, `AVX2+FMA`, `SSE2`, `NEON`)
+uses [`pulp` 0.22.3](https://github.com/sarah-quinones/pulp) (MIT), preserving
+`#![forbid(unsafe_code)]` in this crate. Optional GPU compute (`--features gpu`,
+disabled by default) uses [`wgpu` 30.0.2](https://github.com/gfx-rs/wgpu),
+[`bytemuck` 1.25.2](https://github.com/Lokathor/bytemuck) and
+[`pollster` 0.4.0](https://github.com/zesterer/pollster) (MIT / Apache-2.0 / Zlib),
+pure Rust with zero C/C++ build dependencies.
 
 Deterministic inundation-boundary integer union and AOI clipping use the
 unmodified [`clipper2-rust` 1.2.0](https://github.com/larsbrubaker/clipper2-rust)

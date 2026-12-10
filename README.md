@@ -6,6 +6,26 @@ Native Rust flood inundation mapping, distributed as the
 `ras-commander-fast-map` Rust crate and Python wheel. It maps computed hydraulic
 results; it does not run the HEC-RAS hydraulic solver.
 
+## Why Fast Full-Resolution Rasterization Matters
+
+HEC-RAS computes 2D hydraulic results on an unstructured vector mesh (cells,
+faces, and vertices), but engineering, regulatory, and emergency-management
+workflows require **rasterized flood inundation maps**—depth, water surface
+elevation, velocity, shear stress, hazard products (`D×V`, `D×V²`, Froude),
+arrival time, duration, and percent inundated.
+
+Historically, that vector-to-raster export step has been one of the central
+bottlenecks in operational **real-time flood forecasting**: even when the
+hydraulic solver runs very fast, exporting full-resolution rasters took so long
+that teams were forced to accept massive spatial downsampling—losing critical
+detail along roads, levees, and structures—or miss timely warning windows.
+`ras-commander-fast-map` eliminates that mapping bottleneck using
+runtime-dispatched AVX2/AVX-512 SIMD, opt-in pure-Rust `wgpu` GPU sweeps,
+single-pass resident-terrain plan bundles, and direct tiled DEFLATE /
+`area_matched` GeoTIFF delivery while preserving strict **`0 ULP` Float32
+parity** with native HEC-RAS—enabling full-resolution, regulation-grade flood
+mapping at speeds that support real-time, life-saving flood forecasting.
+
 ## Install
 
 ```bash

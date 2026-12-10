@@ -1,6 +1,85 @@
 # Changelog
 
-## Unreleased
+## 0.24.0 - 2026-12-10
+
+### Why this release matters
+
+HEC-RAS solves 2D hydraulics on an unstructured vector mesh, yet those vector
+results must be rasterized to produce inundation maps, regulatory deliverables,
+and actionable real-time flood forecasting products. Historically,
+vector-to-raster export has been one of the central operational bottlenecks:
+even when a hydraulic model executes rapidly, exporting full-resolution rasters
+was slow enough to force severe downsampling (degrading flood-depth accuracy at
+roads, structures, and levees) or delay life-safety warnings.
+
+0.24.0 attacks that mapping bottleneck directly—through universal runtime
+AVX2/AVX-512/NEON SIMD, parallel scanline storage-area rasterization, fused
+zero-allocation derived-product reductions, opt-in pure-Rust `wgpu` GPU compute
+acceleration, native `area_matched` COG overviews, and single-pass 10-map
+`plan-bundle` generation—while preserving strict **`0 ULP` IEEE-754 Float32
+bitwise parity** and `0` valid/nodata mask differences, helping unlock
+full-resolution, timely, life-saving flood forecasting without sacrificing
+numerical fidelity.
+
+### Acceleration: runtime SIMD, parallel `storage_area`, fused derived max, opt-in `wgpu` GPU, `area_matched` overviews, and single-pass `plan-bundle`
+
+- **Universal runtime SIMD (`pulp 0.22.3`, `#![forbid(unsafe_code)]`, default CPU build).**
+  Runtime CPU dispatch (AVX-512F / AVX2 / SSE / NEON / scalar fallback, advertised
+  under `engine.simd` in `ras2fim-batch method`) accelerates `finalize`, `horizontal`,
+  `whole_simulation`, `velocity` derived reductions, `storage_area` apply, and
+  `final_tiff` overview reductions with strict `0 ULP` Float32 parity and `0` mask
+  differences (verified across all unit tests and the 53 `parity_harness` digests).
+  - `storage_area` replaces double WKB loading, single-threaded `terrio` burns,
+    and sequential ground reads with a single-pass parallel GDAL-exact scanline
+    rasterizer and parallel `read_ground_in_pool` inside the caller's Rayon pool.
+  - `velocity::accumulate_derived_max_in_pool` fuses `d*v`, `d*v^2`, and exact
+    `f64` `froude` reductions into a single zero-allocation sweep per timestep.
+  - `whole_simulation` moves from 24 B/px AoS accumulators to 16 B/px SoA arrays
+    with uniform-cell splat and dry-cell skip fast paths.
+  - Measured on synthetic fixtures (`CLB08`, Intel Core i9-11900KF `avx512f`,
+    `--release`, `examples/accel_benchmark.rs`, 4T/8T vs `v0.23.0`): `storage_area`
+    prepare 7.17x / 12.13x (`4096^2`, 1 polygon, `0` pixel diffs), `derived_reduce_max`
+    7.10x / 45.90x (`1M px x 64`, `0 ULP`), `whole_simulation` CPU 1.61x / 2.08x
+    (4.67x at 1T, `1024^2 x 256`, `0 ULP`), `final_tiff` 1.34x / 2.85x (4.09x at 1T,
+    bit-identical TIFF bytes). See
+    `feature_dev_notes/igpu_and_simd_acceleration/BENCHMARKS_AND_PARITY_RECEIPTS.md`
+    for complete synthetic receipts and Phase 4 UMA / cloud-GPU / real-model
+    qualification scope.
+- **Opt-in pure-Rust GPU acceleration (`--features gpu`, `wgpu 30.0.2`, DX12 / Vulkan / Metal).**
+  Disabled in default builds (`default = []`); when compiled with `--features gpu`,
+  requests accept `"accelerator": "cpu" | "auto" | "gpu" | "gpu_strict"` (default
+  `"cpu"`) and `"gpu_budget_bytes": u64 | null`, advertised under
+  `engine.gpu_acceleration` in `ras2fim-batch method`.
+  - Includes UMA shared-memory budget admission (`max_working_bytes - cpu_planned_bytes`)
+    and WGSL compute sessions for `whole_simulation`, `derived_reduce_max`, and
+    `horizontal`.
+  - GPU `froude` uses exact 96-bit unsigned integer midpoint rounding (`vec3<u32>`),
+    achieving `0 ULP` / `0` diffs across 1,000,000 samples (where plain `f32`
+    diverged by 1 ULP on 25.7% of samples).
+  - Empirical kill-test on `CLB08` (Quadro P2200 Vulkan, `1024^2 x 256`):
+    `whole_simulation` achieved 2.64x over 4T AVX-512 (4.25x over `v0.23.0` 4T) at
+    `0 ULP`; `derived_reduce_max` is PCIe upload-bound on discrete GPUs, so `"auto"`
+    only auto-offloads `derived_reduce_max` on UMA shared-memory GPUs while keeping
+    `"gpu"` / `"gpu_strict"` explicitly selectable.
+- **Native `area_matched` GeoTIFF overviews (`src/final_tiff.rs`, `src/native_output.rs`).**
+  `final_format` now accepts `"overview_resampling": "area_matched"` (in addition to
+  the default `"average"`), implementing `ras2cng/cog.py`'s `area_matched_mean`
+  wet-area-preserving downsampling (coverage histogram threshold, 4-neighbor
+  coherence, SplitMix64 dither, and `<GDALMetadata>` `rio_overview` provenance tags).
+  Advertised discovery-only on `sloping.native_final_format` so existing golden
+  `report.json` hashes are unchanged.
+- **Single-pass 10-map `plan-bundle` (`ras2fim-batch plan-bundle`, schema `ras-commander-plan-bundle-request/1`, method `ras-commander-plan-bundle/1`).**
+  Opens/decodes terrain, burns 2D/storage-area ownership, and prepares mesh/stencils
+  once to emit any subset of all 10 raster stored maps (`depth`, `wse`, `velocity`,
+  `shear_stress`, `depth_x_velocity`, `depth_x_velocity_squared`, `froude`,
+  `arrival_time`, `duration`, `percent_inundated`) in raw `.bin` or single-pass
+  `final_format` (`average` or `area_matched`) GeoTIFFs. Verified at `0 ULP` bitwise
+  parity against separate `sloping` + `whole_simulation` runs on CPU and GPU.
+- **Rust API compatibility.** All existing JSON request schemas remain backwards
+  compatible (`#[serde(default)]`). Rust struct-literal callers constructing
+  `horizontal::Request`, `whole_simulation::Request`, or `sloping_session::Request`
+  must supply the new `accelerator` and `gpu_budget_bytes` fields, and `final_tiff::Layout`
+  callers must supply `resampling`.
 
 ### terrio: CLB fork 0.10 (from crates.io 0.8.0)
 

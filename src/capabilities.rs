@@ -11,7 +11,9 @@ pub fn engine_method_record() -> serde_json::Value {
             "package": "ras-commander-fast-map",
             "version": crate::ENGINE_VERSION,
             "source_commit": crate::ENGINE_COMMIT,
-            "thread_budget": crate::terrio_pool::contract()
+            "thread_budget": crate::terrio_pool::contract(),
+            "simd": crate::simd::capabilities(),
+            "gpu_acceleration": crate::gpu::capabilities()
         },
         "storage": crate::storage_session::method_record(),
         "coupled_diagnostic": crate::coupled::method_record(),
@@ -32,7 +34,8 @@ pub fn engine_method_record() -> serde_json::Value {
         "boundary": crate::boundary_session::method_record(),
         "native_boundary": crate::boundary_session::native_method_record(),
         "whole_simulation": crate::whole_simulation::method_record(),
-        "effective_terrain": crate::effective_terrain::method_record()
+        "effective_terrain": crate::effective_terrain::method_record(),
+        "plan_bundle": crate::plan_bundle::method_record()
     });
     // Discovery-only pointers to the opt-in bounded corner fits: the default
     // sloping and depth-groups records (which reports embed) stay unchanged.
@@ -43,6 +46,10 @@ pub fn engine_method_record() -> serde_json::Value {
         "native_parity_qualified": false,
         "discovery_key": "sloping_bounded_corners"
     });
+    registry["sloping"]["native_final_format"]["overview_resampling"] =
+        serde_json::json!(["average", "area_matched"]);
+    registry["sloping"]["native_final_format"]["overview_arithmetic"] =
+        serde_json::json!("gdal-average-cascade/1 and ras2cng-area-matched-mean/1");
     registry["depth_groups"]["sloping_methods"] = serde_json::json!([
         "rasmapper-plain-sloping/1",
         crate::sloping::BOUNDED_METHOD_ID
@@ -216,6 +223,12 @@ pub fn engine_method_record() -> serde_json::Value {
             crate::effective_terrain::SCHEMA,
             "effective-terrain",
             "terrain",
+        ),
+        (
+            "plan_bundle",
+            crate::plan_bundle::SCHEMA,
+            "plan-bundle",
+            "mapping",
         ),
     ];
     let capabilities: Vec<_> = specifications

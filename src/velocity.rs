@@ -146,40 +146,47 @@ pub fn derived(name: &str, depth: f32, velocity: f32, gravity: f32) -> Option<f3
     }
 }
 
-fn derive_pixels(depth: &[f32], velocity: &[f32], evaluate: impl Fn(f32, f32) -> f32) -> Vec<f32> {
-    depth
-        .iter()
-        .zip(velocity)
-        .map(|(&d, &v)| {
-            if d.is_nan() || v.is_nan() {
-                f32::NAN
-            } else {
-                evaluate(d, v)
-            }
-        })
-        .collect()
+fn derive_kind(name: &str) -> Option<crate::simd::DerivedKind> {
+    match name {
+        "depth_x_velocity" => Some(crate::simd::DerivedKind::DepthXVelocity),
+        "depth_x_velocity_squared" => Some(crate::simd::DerivedKind::DepthXVelocitySquared),
+        "froude" => Some(crate::simd::DerivedKind::Froude),
+        _ => None,
+    }
 }
 
-fn derive_pixels_parallel(
+fn derive_pixels_simd(
+    kind: crate::simd::DerivedKind,
     depth: &[f32],
     velocity: &[f32],
-    evaluate: impl Fn(f32, f32) -> f32 + Sync + Send,
+    gravity: f32,
 ) -> Vec<f32> {
-    depth
-        .par_iter()
-        .zip(velocity.par_iter())
-        .map(|(&d, &v)| {
-            if d.is_nan() || v.is_nan() {
-                f32::NAN
-            } else {
-                evaluate(d, v)
-            }
-        })
-        .collect()
+    let n = depth.len().min(velocity.len());
+    let mut out = vec![f32::NAN; n];
+    crate::simd::derive_product_chunk(kind, &depth[..n], &velocity[..n], gravity, &mut out);
+    out
 }
 
-/// Derived products inside the existing request pool. Pixels remain scalar;
-/// neither profile order nor any per-pixel floating-point expression changes.
+fn derive_pixels_parallel_simd(
+    kind: crate::simd::DerivedKind,
+    depth: &[f32],
+    velocity: &[f32],
+    gravity: f32,
+) -> Vec<f32> {
+    let n = depth.len().min(velocity.len());
+    let mut out = vec![f32::NAN; n];
+    const CHUNK: usize = 32768;
+    out.par_chunks_mut(CHUNK)
+        .zip(depth[..n].par_chunks(CHUNK))
+        .zip(velocity[..n].par_chunks(CHUNK))
+        .for_each(|((o, d), v)| {
+            crate::simd::derive_product_chunk(kind, d, v, gravity, o);
+        });
+    out
+}
+
+/// Derived products inside the existing request pool. Runtime-dispatched SIMD
+/// preserves exact scalar IEEE-754 operation order (`0 ULP` bitwise parity).
 pub fn derive_all_in_pool(
     names: &[String],
     depth: &[f32],
@@ -191,23 +198,108 @@ pub fn derive_all_in_pool(
         names
             .iter()
             .map(|name| {
-                Ok(match name.as_str() {
-                    "depth_x_velocity" => derive_pixels_parallel(depth, velocity, depth_x_velocity),
-                    "depth_x_velocity_squared" => {
-                        derive_pixels_parallel(depth, velocity, depth_x_velocity_squared)
-                    }
-                    "froude" => {
-                        derive_pixels_parallel(depth, velocity, |d, v| froude(d, v, gravity))
-                    }
+                if let Some(kind) = derive_kind(name) {
+                    Ok(derive_pixels_parallel_simd(kind, depth, velocity, gravity))
+                } else {
                     // Keep the public helper's historical all-nodata/unknown-name behavior.
-                    _ => {
-                        return derive_all(std::slice::from_ref(name), depth, velocity, gravity)
-                            .map(|mut products| products.remove(0));
-                    }
-                })
+                    derive_all(std::slice::from_ref(name), depth, velocity, gravity)
+                        .map(|mut products| products.remove(0))
+                }
             })
             .collect()
     })
+}
+
+/// Fused single-pass derived-product max reduction inside `pool` with zero
+/// intermediate full-grid allocations (`0 ULP` bit-identical to `derive_all_in_pool`
+/// followed by `accumulate_max_in_pool`).
+pub fn accumulate_derived_max_in_pool(
+    names: &[String],
+    depth: &[f32],
+    velocity: &[f32],
+    gravity: f32,
+    maxima: &mut [Vec<f32>],
+    pool: &rayon::ThreadPool,
+) -> Result<(), MapError> {
+    if names.len() != maxima.len() {
+        return Err(MapError::Internal("derived maxima count mismatch".into()));
+    }
+    let mut dv_idx = None;
+    let mut dv2_idx = None;
+    let mut fr_idx = None;
+    for (idx, name) in names.iter().enumerate() {
+        match name.as_str() {
+            "depth_x_velocity" if dv_idx.is_none() => dv_idx = Some(idx),
+            "depth_x_velocity_squared" if dv2_idx.is_none() => dv2_idx = Some(idx),
+            "froude" if fr_idx.is_none() => fr_idx = Some(idx),
+            _ => {
+                // Fallback for unknown or duplicate names (preserves exact error semantics).
+                let derived = derive_all_in_pool(names, depth, velocity, gravity, pool)?;
+                for (acc, vals) in maxima.iter_mut().zip(&derived) {
+                    accumulate_max_in_pool(acc, vals, pool);
+                }
+                return Ok(());
+            }
+        }
+    }
+    let n = depth.len().min(velocity.len());
+    const CHUNK: usize = 32768;
+    // Borrow distinct output slices cleanly without unsafe by splitting `maxima`
+    // into per-product parallel chunk iterators when present.
+    let mut dv_buf = dv_idx.map(|i| std::mem::take(&mut maxima[i]));
+    let mut dv2_buf = dv2_idx.map(|i| std::mem::take(&mut maxima[i]));
+    let mut fr_buf = fr_idx.map(|i| std::mem::take(&mut maxima[i]));
+    pool.install(|| {
+        let num_chunks = n.div_ceil(CHUNK);
+        let mut dv_chunks: Vec<&mut [f32]> = dv_buf
+            .as_deref_mut()
+            .map(|s| s[..n].chunks_mut(CHUNK).collect())
+            .unwrap_or_default();
+        let mut dv2_chunks: Vec<&mut [f32]> = dv2_buf
+            .as_deref_mut()
+            .map(|s| s[..n].chunks_mut(CHUNK).collect())
+            .unwrap_or_default();
+        let mut fr_chunks: Vec<&mut [f32]> = fr_buf
+            .as_deref_mut()
+            .map(|s| s[..n].chunks_mut(CHUNK).collect())
+            .unwrap_or_default();
+        // Pack mutable chunk refs into a single vec of tuples for clean parallel dispatch.
+        type ChunkTask<'a> = (
+            usize,
+            Option<&'a mut [f32]>,
+            Option<&'a mut [f32]>,
+            Option<&'a mut [f32]>,
+        );
+        let mut tasks: Vec<ChunkTask<'_>> = Vec::with_capacity(num_chunks);
+        let mut dv_it = dv_chunks.drain(..);
+        let mut dv2_it = dv2_chunks.drain(..);
+        let mut fr_it = fr_chunks.drain(..);
+        for c in 0..num_chunks {
+            tasks.push((c, dv_it.next(), dv2_it.next(), fr_it.next()));
+        }
+        tasks.into_par_iter().for_each(|(c, dv_c, dv2_c, fr_c)| {
+            let start = c * CHUNK;
+            let end = (start + CHUNK).min(n);
+            crate::simd::accumulate_derived_max_fused_chunk(
+                &depth[start..end],
+                &velocity[start..end],
+                gravity,
+                dv_c,
+                dv2_c,
+                fr_c,
+            );
+        });
+    });
+    if let (Some(i), Some(buf)) = (dv_idx, dv_buf) {
+        maxima[i] = buf;
+    }
+    if let (Some(i), Some(buf)) = (dv2_idx, dv2_buf) {
+        maxima[i] = buf;
+    }
+    if let (Some(i), Some(buf)) = (fr_idx, fr_buf) {
+        maxima[i] = buf;
+    }
+    Ok(())
 }
 
 /// Derived product arrays, NaN where depth or velocity is not drawn.
@@ -221,17 +313,8 @@ pub fn derive_all(
         .iter()
         .map(|name| {
             // Choose the operation once per frame, before the pixel loop.
-            match name.as_str() {
-                "depth_x_velocity" => {
-                    return Ok(derive_pixels(depth, velocity, depth_x_velocity));
-                }
-                "depth_x_velocity_squared" => {
-                    return Ok(derive_pixels(depth, velocity, depth_x_velocity_squared));
-                }
-                "froude" => {
-                    return Ok(derive_pixels(depth, velocity, |d, v| froude(d, v, gravity)));
-                }
-                _ => {}
+            if let Some(kind) = derive_kind(name) {
+                return Ok(derive_pixels_simd(kind, depth, velocity, gravity));
             }
             // Preserve the public helper's existing unknown-name error behavior.
             depth
@@ -252,24 +335,19 @@ pub fn derive_all(
 
 /// Pixelwise maximum into `acc` (NaN = not drawn; the valid area is the union).
 pub fn accumulate_max(acc: &mut [f32], values: &[f32]) {
-    for (a, &v) in acc.iter_mut().zip(values) {
-        if !v.is_nan() && (a.is_nan() || v > *a) {
-            *a = v;
-        }
-    }
+    crate::simd::accumulate_max_chunk(acc, values);
 }
 
 /// Independent pixels only; profile ordering and NaN/signed-zero ties remain
 /// those of [`accumulate_max`]. Uses no pool beyond the supplied request pool.
 pub fn accumulate_max_in_pool(acc: &mut [f32], values: &[f32], pool: &rayon::ThreadPool) {
+    let n = acc.len().min(values.len());
+    const CHUNK: usize = 32768;
     pool.install(|| {
-        acc.par_iter_mut()
-            .zip(values.par_iter())
-            .for_each(|(a, &v)| {
-                if !v.is_nan() && (a.is_nan() || v > *a) {
-                    *a = v;
-                }
-            })
+        acc[..n]
+            .par_chunks_mut(CHUNK)
+            .zip(values[..n].par_chunks(CHUNK))
+            .for_each(|(a, v)| crate::simd::accumulate_max_chunk(a, v));
     });
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "ras-commander-fast-map"
-version = "0.23.0"
+version = "0.24.0"
 edition = "2024"
 license = "MIT AND BSD-3-Clause AND BSD-2-Clause AND BSL-1.0"
 description = "Native Rust 2D flood inundation mapping: horizontal and sloping surfaces, bounded timesteps and terrain windows"
@@ -18,6 +18,11 @@ include = ["/src/**/*.rs", "/examples/**/*.rs", "/tests/*.rs", "/build.rs", "/Ca
 name = "ras2fim-batch"
 path = "src/main.rs"
 
+[features]
+default = []
+# Pure-Rust optional GPU compute acceleration (DX12 / Vulkan / Metal, zero C deps).
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
+
 [dependencies]
 # Native terrain and polygon rasterization; GDAL remains disabled. Pinned to the CLB fork
 # revision in docs/terrio-pin.md (a git dependency: crates.io publishing is blocked).
@@ -27,10 +32,15 @@ wbraster = "=0.2.1"
 clipper2-rust = "=1.2.0"
 # Tile DEFLATE for the final delivery writer; the pure-Rust zlib-rs backend.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
+# Safe runtime-dispatched AVX2 / AVX-512F / NEON SIMD (preserves #![forbid(unsafe_code)]).
+pulp = { version = "=0.22.3", default-features = false, features = ["std", "x86-v3", "x86-v4"] }
 rayon = "1.10"
 rstar = "=0.13.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wgpu = { version = "=30.0.2", optional = true, default-features = false, features = ["std", "parking_lot", "dx12", "vulkan", "metal", "wgsl"] }
+bytemuck = { version = "=1.25.2", optional = true, features = ["derive"] }
+pollster = { version = "=0.4.0", optional = true }
 
 [dev-dependencies]
 wide = "=1.7.1"
