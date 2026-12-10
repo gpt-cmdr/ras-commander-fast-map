@@ -18,10 +18,11 @@ fidelity.
 
 ---
 
-- **Branch**: `feat/igpu-simd-acceleration` (rebased onto `upstream/main` after PRs #67, #69, #71)
+- **Branch**: `feat/igpu-simd-acceleration` (released in `v0.24.0`)
 - **Host Hardware (`CLB08`)**: 11th Gen Intel Core i9-11900KF (8C / 16T, runtime `avx512f`, 16×`f32` / 8×`f64` lanes) + NVIDIA Quadro P2200 (5 GB VRAM, Vulkan backend)
 - **Safety & Dependency Invariants**: `#![forbid(unsafe_code)]` preserved; zero C/C++ dependencies; `terrio` uses the CLB fork `0.10.0` (`47580aa1`, `docs/terrio-pin.md`), while `src/gpu.rs` is cleanly isolated behind opt-in `--features gpu`.
 - **Default Numerical Contract**: Strict **`0 ULP`** IEEE-754 Float32 bitwise parity and `0` valid/nodata mask differences across all CPU SIMD, GPU, and single-pass `plan-bundle` paths.
+- **Matched HEC-RAS 7.0.1 RASMapper End-to-End Comparison**: See [`docs/benchmarks.md`](../../docs/benchmarks.md) and [`docs/performance-comparison-rerun.md`](../../docs/performance-comparison-rerun.md) for the three-warm-sample alternating medians comparing Fast-Map against native HEC-RAS `7.0.1` RASMapper (`1.39×`–`2.90×` faster on `0.11.0` + legacy rasterio across Spring River, Bald Eagle, and Davis, 168/168 exact base+overview checks). The tables below measure the additional `v0.23.0 -> v0.24.0` kernel and GPU speedups separately without extrapolating onto the historical RASMapper medians.
 
 ---
 
