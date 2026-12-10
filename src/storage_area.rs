@@ -15,8 +15,10 @@
 //! refused rather than guessed: a storage-area pixel that is also owned by a
 //! 2D cell, or a pixel inside two storage areas.
 use crate::{MapError, terrain::NativeTerrain};
+use rayon::prelude::*;
 use std::path::Path;
 use terrio::ops::rasterize::Grid;
+use wbvector::{Coord, Geometry};
 
 /// Method identifier of the storage-area surface. Change it when semantics change.
 pub const METHOD_ID: &str = "storage-area-level-pool/1";
@@ -46,10 +48,202 @@ pub fn method_record() -> serde_json::Value {
     })
 }
 
+/// Polygon part transformed into pixel coordinates matching `terrio::ops::rasterize`
+/// (`GDALdllImageFilledPolygon`, MIT-licensed GDAL/terrio scanline rule).
+struct ScanShape {
+    label: u32,
+    x: Vec<f64>,
+    y: Vec<f64>,
+    sizes: Vec<usize>,
+    miny: i32,
+    maxy: i32,
+}
+
+fn is_clockwise(r: &[Coord]) -> bool {
+    let n = r.len();
+    if n < 3 {
+        return false;
+    }
+    let mut sum = 0.0;
+    for i in 0..n {
+        let (a, b) = (&r[i], &r[(i + 1) % n]);
+        sum += (b.x - a.x) * (b.y + a.y);
+    }
+    sum > 0.0
+}
+
+fn push_ring(
+    r: &[Coord],
+    inv: &[f64; 4],
+    x: &mut Vec<f64>,
+    y: &mut Vec<f64>,
+    sizes: &mut Vec<usize>,
+) {
+    if r.is_empty() {
+        return;
+    }
+    let open = r
+        .first()
+        .zip(r.last())
+        .is_some_and(|(a, b)| a.x != b.x || a.y != b.y);
+    let closing = open.then(|| (r[0].x, r[0].y));
+    let mut coords: Vec<(f64, f64)> = r.iter().map(|c| (c.x, c.y)).chain(closing).collect();
+    if !is_clockwise(r) {
+        coords.reverse();
+    }
+    let before = x.len();
+    for (cx, cy) in coords {
+        x.push(inv[0] + cx * inv[1]);
+        y.push(inv[2] + cy * inv[3]);
+    }
+    sizes.push(x.len() - before);
+}
+
+fn collect_shapes(
+    geometry: &Geometry,
+    label: u32,
+    inv: &[f64; 4],
+    ny: i32,
+    out: &mut Vec<ScanShape>,
+) {
+    let mut build_part = |exterior: &wbvector::Ring, interiors: &[wbvector::Ring]| {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        let mut sizes = Vec::new();
+        push_ring(&exterior.0, inv, &mut x, &mut y, &mut sizes);
+        for hole in interiors {
+            push_ring(&hole.0, inv, &mut x, &mut y, &mut sizes);
+        }
+        if y.is_empty() {
+            return;
+        }
+        let (mut dminy, mut dmaxy) = (y[0], y[0]);
+        for &yv in &y[1..] {
+            if yv < dminy {
+                dminy = yv;
+            } else if yv > dmaxy {
+                dmaxy = yv;
+            }
+        }
+        let miny = dminy.max(0.0) as i32;
+        let maxy = dmaxy.min((ny - 1) as f64) as i32;
+        if miny <= maxy {
+            out.push(ScanShape {
+                label,
+                x,
+                y,
+                sizes,
+                miny,
+                maxy,
+            });
+        }
+    };
+    match geometry {
+        Geometry::Polygon {
+            exterior,
+            interiors,
+        } => build_part(exterior, interiors),
+        Geometry::MultiPolygon(parts) => {
+            for (exterior, interiors) in parts {
+                build_part(exterior, interiors);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Scans one row `y` of `shape` into `row_labels` (`0` = empty, else `label`).
+/// Returns `Err(Unsupported)` if any burned pixel already has a DIFFERENT nonzero label.
+fn fill_row_shape(
+    shape: &ScanShape,
+    y: i32,
+    nx: i32,
+    row_labels: &mut [u32],
+    ints: &mut Vec<i32>,
+) -> Result<(), MapError> {
+    let minx = 0_i32;
+    let maxx = nx - 1;
+    let dy = y as f64 + 0.5;
+    let n = shape.x.len();
+    ints.clear();
+
+    let mut burn_span = |x_start: i32, x_end: i32| -> Result<(), MapError> {
+        if x_start > x_end {
+            return Ok(());
+        }
+        let xs = x_start.max(0) as usize;
+        let xe = x_end.min(maxx) as usize;
+        if xs <= xe {
+            let label = shape.label;
+            for slot in &mut row_labels[xs..=xe] {
+                if *slot != 0 && *slot != label {
+                    return Err(MapError::Unsupported(
+                        "storage-area polygons overlap; native ordering is not qualified".into(),
+                    ));
+                }
+                *slot = label;
+            }
+        }
+        Ok(())
+    };
+
+    let (mut part, mut part_offset) = (0, 0);
+    for i in 0..n {
+        if i == part_offset + shape.sizes[part] {
+            part_offset += shape.sizes[part];
+            part += 1;
+        }
+        let (ind1, ind2) = if i == part_offset {
+            (part_offset + shape.sizes[part] - 1, part_offset)
+        } else {
+            (i - 1, i)
+        };
+        let (mut dy1, mut dy2) = (shape.y[ind1], shape.y[ind2]);
+        if (dy1 < dy && dy2 < dy) || (dy1 > dy && dy2 > dy) {
+            continue;
+        }
+        let (dx1, dx2);
+        if dy1 < dy2 {
+            dx1 = shape.x[ind1];
+            dx2 = shape.x[ind2];
+        } else if dy1 > dy2 {
+            std::mem::swap(&mut dy1, &mut dy2);
+            dx2 = shape.x[ind1];
+            dx1 = shape.x[ind2];
+        } else {
+            if shape.x[ind1] > shape.x[ind2] {
+                let h1 = (shape.x[ind2] + 0.5).floor();
+                let h2 = (shape.x[ind1] + 0.5).floor();
+                if h1 > maxx as f64 || h2 <= 0.0 {
+                    continue;
+                }
+                burn_span(h1.max(0.0) as i32, h2.min(nx as f64) as i32 - 1)?;
+            }
+            continue;
+        }
+        if dy < dy2 && dy >= dy1 {
+            let intersect = ((dy - dy1) * (dx2 - dx1) / (dy2 - dy1) + dx1)
+                .clamp(i32::MIN as f64, i32::MAX as f64);
+            ints.push((intersect + 0.5).floor() as i32);
+        }
+    }
+    ints.sort_unstable();
+    for pair in ints.as_chunks::<2>().0 {
+        if pair[0] <= maxx && pair[1] > minx {
+            burn_span(pair[0], pair[1] - 1)?;
+        }
+    }
+    Ok(())
+}
+
 /// Burns the storage-area polygons on the output window and validates the layout.
 /// `owner` is the 2D cell ownership of the same window, before or after AOI masking;
 /// any overlap is refused. `aoi` (the window's `global-terrain-lattice/1` mask, when
 /// present) removes storage-area pixels outside it, exactly as it masks 2D pixels.
+///
+/// Uses single-pass parallel GDAL/terrio-exact scanline rasterization on `pool`
+/// (eliminating the double WKB load, double single-threaded `terrio` burn, and
+/// full-window label array allocations).
 pub fn prepare(
     polygons: &Path,
     count: usize,
@@ -67,56 +261,184 @@ pub fn prepare(
     if owner.len() != window || aoi.is_some_and(|m| m.len() != window) {
         return Err(MapError::Internal("ownership/window size mismatch".into()));
     }
-    // terrio overwrites in feature order. Burning forwards and reversed gives
-    // identical labels exactly when no pixel centre lies inside two polygons.
-    let forward = crate::ownership::load(polygons, count, true)?;
-    let mut reverse = crate::ownership::load(polygons, count, true)?;
-    reverse.features.reverse();
-    let labels = pool.install(|| crate::ownership::burn(forward, grid.clone()))?;
-    let reversed = pool.install(|| crate::ownership::burn(reverse, grid.clone()))?;
-    if labels != reversed {
+    let [g0, g1, g2, g3, g4, g5] = grid.geo_transform;
+    if g2 != 0.0 || g4 != 0.0 {
         return Err(MapError::Unsupported(
-            "storage-area polygons overlap; native ordering is not qualified".into(),
+            "rotated grids are not supported".into(),
         ));
     }
-    drop(reversed);
-    select(&labels, owner, aoi, count)
-}
-
-fn select(
-    labels: &[u32],
-    owner: &[u32],
-    aoi: Option<&[u32]>,
-    count: usize,
-) -> Result<StorageAreaPixels, MapError> {
-    let mut out = StorageAreaPixels {
-        count,
-        ..Default::default()
-    };
-    for (i, &label) in labels.iter().enumerate() {
-        if label == 0 {
-            continue;
+    let layer = crate::ownership::load(polygons, count, true)?;
+    let inv = [-g0 / g1, 1.0 / g1, -g3 / g5, 1.0 / g5];
+    let ny = grid.rows as i32;
+    let nx = grid.cols as i32;
+    let mut shapes = Vec::with_capacity(layer.features.len());
+    for (idx, feature) in layer.features.iter().enumerate() {
+        if let Some(geom) = &feature.geometry {
+            collect_shapes(geom, (idx + 1) as u32, &inv, ny, &mut shapes);
         }
-        if label as usize > count {
-            return Err(MapError::Internal("storage-area label out of range".into()));
-        }
-        if owner[i] != 0 {
-            return Err(MapError::Unsupported(
-                "storage-area polygon overlaps 2D cell ownership; native ordering is not qualified"
-                    .into(),
-            ));
-        }
-        if aoi.is_some_and(|m| m[i] == 0) {
-            continue;
-        }
-        out.pixels.push(i);
-        out.labels.push(label - 1);
     }
-    out.ground = vec![f32::NAN; out.pixels.len()];
+    if shapes.is_empty() || grid.cols == 0 || grid.rows == 0 {
+        return Ok(StorageAreaPixels {
+            count,
+            ..Default::default()
+        });
+    }
+
+    // Determine active row range covered by any storage-area shape.
+    let min_row = shapes.iter().map(|s| s.miny).min().unwrap_or(0).max(0) as usize;
+    let max_row = shapes
+        .iter()
+        .map(|s| s.maxy)
+        .max()
+        .unwrap_or(-1)
+        .min(ny - 1);
+    if max_row < min_row as i32 {
+        return Ok(StorageAreaPixels {
+            count,
+            ..Default::default()
+        });
+    }
+    let active_rows = max_row as usize - min_row + 1;
+    let stripe_rows = (active_rows / (pool.current_num_threads() * 4).max(1)).clamp(16, 256);
+    let num_stripes = active_rows.div_ceil(stripe_rows);
+    let cols = grid.cols;
+
+    let stripe_results: Vec<(Vec<usize>, Vec<u32>)> = pool.install(|| {
+        (0..num_stripes)
+            .into_par_iter()
+            .map_init(
+                || (vec![0_u32; cols], Vec::<i32>::with_capacity(64)),
+                |(row_labels, ints), stripe| -> Result<(Vec<usize>, Vec<u32>), MapError> {
+                    let r0 = min_row + stripe * stripe_rows;
+                    let r1 = (r0 + stripe_rows).min(max_row as usize + 1);
+                    let mut pixels = Vec::new();
+                    let mut labels = Vec::new();
+                    for r in r0..r1 {
+                        let yi = r as i32;
+                        let mut any_shape = false;
+                        for shape in &shapes {
+                            if yi >= shape.miny && yi <= shape.maxy {
+                                if !any_shape {
+                                    row_labels.fill(0);
+                                    any_shape = true;
+                                }
+                                fill_row_shape(shape, yi, nx, row_labels, ints)?;
+                            }
+                        }
+                        if !any_shape {
+                            continue;
+                        }
+                        let row_base = r * cols;
+                        let row_owner = &owner[row_base..row_base + cols];
+                        let row_aoi = aoi.map(|m| &m[row_base..row_base + cols]);
+                        for (c, &label) in row_labels.iter().enumerate() {
+                            if label == 0 {
+                                continue;
+                            }
+                            if label as usize > count {
+                                return Err(MapError::Internal(
+                                    "storage-area label out of range".into(),
+                                ));
+                            }
+                            if row_owner[c] != 0 {
+                                return Err(MapError::Unsupported(
+                                    "storage-area polygon overlaps 2D cell ownership; native ordering is not qualified"
+                                        .into(),
+                                ));
+                            }
+                            if row_aoi.is_some_and(|m| m[c] == 0) {
+                                continue;
+                            }
+                            pixels.push(row_base + c);
+                            labels.push(label - 1);
+                        }
+                    }
+                    Ok((pixels, labels))
+                },
+            )
+            .collect::<Result<Vec<_>, MapError>>()
+    })?;
+
+    let total: usize = stripe_results.iter().map(|(p, _)| p.len()).sum();
+    let mut out = StorageAreaPixels {
+        pixels: Vec::with_capacity(total),
+        labels: Vec::with_capacity(total),
+        ground: vec![f32::NAN; total],
+        count,
+    };
+    for (p, l) in stripe_results {
+        out.pixels.extend_from_slice(&p);
+        out.labels.extend_from_slice(&l);
+    }
     Ok(out)
 }
 
-type BlockKey = (usize, usize);
+/// Partition ascending row-major `pixels` into contiguous index ranges per terrain
+/// block row (`(row + p / width) / bh`), in O(num_block_rows * log N) with zero sort.
+fn block_row_ranges(
+    pixels: &[usize],
+    row: usize,
+    width: usize,
+    bh: usize,
+) -> Vec<(usize, usize, usize)> {
+    let mut ranges = Vec::new();
+    let n = pixels.len();
+    let mut start = 0;
+    while start < n {
+        let by = (row + pixels[start] / width) / bh;
+        let next_row_in_window = ((by + 1) * bh).saturating_sub(row);
+        let limit_p = next_row_in_window.saturating_mul(width);
+        let end = start + pixels[start..].partition_point(|&p| p < limit_p);
+        ranges.push((by, start, end));
+        start = end;
+    }
+    ranges
+}
+
+fn fill_block_row_ground(
+    pixels: &[usize],
+    ground: &mut [f32],
+    terrain: &NativeTerrain,
+    window: [usize; 4],
+    by: usize,
+) -> Result<(), MapError> {
+    let [col, row, width, _] = window;
+    let (bw, _) = terrain.block;
+    // Collect distinct block columns touched by this block row without sorting all pixels.
+    let mut min_bx = usize::MAX;
+    let mut max_bx = 0_usize;
+    for &p in pixels {
+        let bx = (col + p % width) / bw;
+        min_bx = min_bx.min(bx);
+        max_bx = max_bx.max(bx);
+    }
+    if min_bx > max_bx {
+        return Ok(());
+    }
+    let span = max_bx - min_bx + 1;
+    let mut cached: Vec<Option<(terrio::Window, std::sync::Arc<[f32]>)>> = vec![None; span];
+    for (&p, g_slot) in pixels.iter().zip(ground.iter_mut()) {
+        let r = row + p / width;
+        let c = col + p % width;
+        let bx = c / bw;
+        let entry = &mut cached[bx - min_bx];
+        let (win, block) = match entry {
+            Some(pair) => pair,
+            None => {
+                let blk = terrain.get_block(bx, by)?;
+                let win = terrain.block_window(bx, by);
+                entry.insert((win, blk))
+            }
+        };
+        if let Some(value) = terrain.classify(block[(r - win.y) * win.width + c - win.x]) {
+            if !value.is_finite() {
+                return Err(MapError::Terrain("nonfinite storage-area terrain".into()));
+            }
+            *g_slot = value as f32;
+        }
+    }
+    Ok(())
+}
 
 /// Reads terrain for every storage-area pixel; nodata stays NaN (dry).
 pub fn read_ground(
@@ -124,32 +446,46 @@ pub fn read_ground(
     terrain: &NativeTerrain,
     window: [usize; 4],
 ) -> Result<(), MapError> {
-    let [col, row, width, _] = window;
-    let (bw, bh) = terrain.block;
-    let mut order: Vec<usize> = (0..pixels.pixels.len()).collect();
-    let block_of = |p: usize| {
-        let (r, c) = (row + p / width, col + p % width);
-        (r / bh, c / bw)
-    };
-    order.sort_by_key(|&k| (block_of(pixels.pixels[k]), pixels.pixels[k]));
-    let mut current: Option<(BlockKey, std::sync::Arc<[f32]>)> = None;
-    for k in order {
-        let p = pixels.pixels[k];
-        let key = block_of(p);
-        if current.as_ref().is_none_or(|(b, _)| *b != key) {
-            current = Some((key, terrain.get_block(key.1, key.0)?));
-        }
-        let (_, block) = current.as_ref().unwrap();
-        let win = terrain.block_window(key.1, key.0);
-        let (r, c) = (row + p / width, col + p % width);
-        if let Some(value) = terrain.classify(block[(r - win.y) * win.width + c - win.x]) {
-            if !value.is_finite() {
-                return Err(MapError::Terrain("nonfinite storage-area terrain".into()));
-            }
-            pixels.ground[k] = value as f32;
-        }
+    let [_, row, width, _] = window;
+    let (_, bh) = terrain.block;
+    let ranges = block_row_ranges(&pixels.pixels, row, width, bh);
+    for (by, start, end) in ranges {
+        fill_block_row_ground(
+            &pixels.pixels[start..end],
+            &mut pixels.ground[start..end],
+            terrain,
+            window,
+            by,
+        )?;
     }
     Ok(())
+}
+
+/// Parallel version of [`read_ground`] decoding terrain block rows on `pool`.
+pub fn read_ground_in_pool(
+    pixels: &mut StorageAreaPixels,
+    terrain: &NativeTerrain,
+    window: [usize; 4],
+    pool: &rayon::ThreadPool,
+) -> Result<(), MapError> {
+    let [_, row, width, _] = window;
+    let (_, bh) = terrain.block;
+    let ranges = block_row_ranges(&pixels.pixels, row, width, bh);
+    let mut tasks = Vec::with_capacity(ranges.len());
+    let mut rest = pixels.ground.as_mut_slice();
+    let mut cursor = 0;
+    for (by, start, end) in ranges {
+        let (_, after_gap) = rest.split_at_mut(start - cursor);
+        let (slice, tail) = after_gap.split_at_mut(end - start);
+        rest = tail;
+        cursor = end;
+        tasks.push((by, &pixels.pixels[start..end], slice));
+    }
+    pool.install(|| {
+        tasks
+            .into_par_iter()
+            .try_for_each(|(by, pix, gnd)| fill_block_row_ground(pix, gnd, terrain, window, by))
+    })
 }
 
 /// Reads one profile's storage-area WSE values (little-endian f32, one per area).
@@ -192,34 +528,32 @@ pub fn apply(
     depth: &mut [f32],
     wse: &mut [f32],
 ) -> Result<usize, MapError> {
+    apply_with_flooded(pixels, values, threshold, depth, wse).map(|(visible, _)| visible)
+}
+
+/// Same as [`apply`], also returning the flooded-pixel count (`0 < d <= 10000`)
+/// in the same SIMD pass.
+pub(crate) fn apply_with_flooded(
+    pixels: &StorageAreaPixels,
+    values: &[f32],
+    threshold: f32,
+    depth: &mut [f32],
+    wse: &mut [f32],
+) -> Result<(usize, usize), MapError> {
     if values.len() != pixels.count {
         return Err(MapError::Invalid(
             "storage-area values count mismatch".into(),
         ));
     }
-    let mut visible = 0;
-    for ((&p, &label), &ground) in pixels.pixels.iter().zip(&pixels.labels).zip(&pixels.ground) {
-        let value = values[label as usize];
-        if !ground.is_finite() {
-            continue;
-        }
-        // Same binary32 order as the 2D renderers: compare, then subtract.
-        let delta = value - ground;
-        if delta.is_infinite() {
-            return Err(MapError::Invalid("float32 depth overflow".into()));
-        }
-        if value >= ground + 0.001_f32 && (threshold == 0.0 || delta > threshold) {
-            if !depth[p].is_nan() || !wse[p].is_nan() {
-                return Err(MapError::Internal(
-                    "storage-area pixel already rendered by a 2D cell".into(),
-                ));
-            }
-            depth[p] = delta;
-            wse[p] = value;
-            visible += 1;
-        }
-    }
-    Ok(visible)
+    crate::simd::storage_area_apply_slice(
+        &pixels.pixels,
+        &pixels.labels,
+        &pixels.ground,
+        values,
+        threshold,
+        depth,
+        wse,
+    )
 }
 
 #[cfg(test)]
@@ -385,6 +719,65 @@ mod tests {
         assert!(values(&file, 3).is_err());
         fs::write(&file, f32::NAN.to_le_bytes()).unwrap();
         assert!(values(&file, 1).is_err());
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn parallel_scanline_matches_terrio_ownership_bit_for_bit() {
+        let d = scratch("terrio-parity");
+        let file = d.join("sa.wkb");
+        // Concave L-shape + tilted triangle on a fractional geotransform
+        let gt = [1000.37, 2.5, 0.0, 5000.71, 0.0, -2.5];
+        let mut wkb = Vec::new();
+        let make_poly = |pts: &[[f64; 2]]| {
+            let mut b = vec![1_u8];
+            b.extend(3_u32.to_le_bytes());
+            b.extend(1_u32.to_le_bytes());
+            b.extend((pts.len() as u32).to_le_bytes());
+            for p in pts {
+                b.extend(p[0].to_le_bytes());
+                b.extend(p[1].to_le_bytes());
+            }
+            b
+        };
+        let to_world = |px: f64, py: f64| [gt[0] + px * gt[1], gt[3] + py * gt[5]];
+        let poly1 = make_poly(&[
+            to_world(3.2, 4.1),
+            to_world(45.8, 4.1),
+            to_world(45.8, 19.5),
+            to_world(21.3, 19.5),
+            to_world(21.3, 52.7),
+            to_world(3.2, 52.7),
+            to_world(3.2, 4.1),
+        ]);
+        let poly2 = make_poly(&[
+            to_world(55.0, 10.5),
+            to_world(110.2, 23.8),
+            to_world(72.4, 91.1),
+            to_world(55.0, 10.5),
+        ]);
+        for p in [&poly1, &poly2] {
+            wkb.extend((p.len() as u32).to_le_bytes());
+            wkb.extend(p);
+        }
+        fs::write(&file, &wkb).unwrap();
+        let g = Grid {
+            geo_transform: gt,
+            cols: 128,
+            rows: 100,
+            crs: Default::default(),
+        };
+        let pool = pool();
+        let layer = crate::ownership::load(&file, 2, true).unwrap();
+        let expected = pool
+            .install(|| crate::ownership::burn(layer, g.clone()))
+            .unwrap();
+        let actual = prepare(&file, 2, &g, &vec![0; 128 * 100], None, &pool).unwrap();
+        let mut rebuilt = vec![0_u32; 128 * 100];
+        for (&p, &lbl) in actual.pixels.iter().zip(&actual.labels) {
+            rebuilt[p] = lbl + 1;
+        }
+        assert_eq!(rebuilt, expected);
         fs::remove_dir_all(d).unwrap();
     }
 }

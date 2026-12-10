@@ -86,13 +86,17 @@
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 |
 | multiversion_no_op | 1.0.0 | Apache-2.0 OR MIT |
 | nix | 0.31.3 | MIT |
+| num-complex | 0.4.6 | MIT OR Apache-2.0 |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 |
 | once_cell | 1.21.4 | MIT OR Apache-2.0 |
 | ordered-float | 5.5.1 | MIT |
+| paste | 1.0.15 | MIT OR Apache-2.0 |
 | pin-project-lite | 0.2.17 | Apache-2.0 OR MIT |
 | png | 0.17.16 | MIT OR Apache-2.0 |
 | png | 0.18.1 | MIT OR Apache-2.0 |
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
+| pulp | 0.22.3 | MIT |
+| pulp-wasm-simd-flag | 0.1.1 | MIT |
 | quick-error | 2.0.1 | MIT/Apache-2.0 |
 | quick-xml | 0.42.0 | MIT |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
@@ -100,8 +104,10 @@
 | rand | 0.10.3 | MIT OR Apache-2.0 |
 | rand_core | 0.10.1 | MIT OR Apache-2.0 |
 | rand_pcg | 0.10.2 | MIT OR Apache-2.0 |
+| raw-cpuid | 11.6.0 | MIT |
 | rayon | 1.12.0 | MIT OR Apache-2.0 |
 | rayon-core | 1.13.0 | MIT OR Apache-2.0 |
+| reborrow | 0.5.5 | MIT |
 | robust | 1.2.0 | MIT OR Apache-2.0 |
 | rstar | 0.12.2 | MIT OR Apache-2.0 |
 | rstar | 0.13.0 | MIT OR Apache-2.0 |
@@ -142,6 +148,7 @@
 | typed-path | 0.12.4 | MIT OR Apache-2.0 |
 | typed-path | 0.13.0 | MIT OR Apache-2.0 |
 | unicode-ident | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| version_check | 0.9.5 | MIT/Apache-2.0 |
 | wasm-bindgen | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-macro | 0.2.130 | MIT OR Apache-2.0 |
 | wasm-bindgen-macro-support | 0.2.130 | MIT OR Apache-2.0 |

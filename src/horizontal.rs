@@ -55,6 +55,12 @@ pub struct Request {
     pub storage_areas_file: Option<String>,
     #[serde(default)]
     pub storage_area_count: usize,
+    /// Optional execution backend (`"cpu"` default, `"auto"`, `"gpu"`, `"gpu_strict"`).
+    #[serde(default)]
+    pub accelerator: crate::gpu::Accelerator,
+    /// Optional explicit GPU memory ceiling in bytes (also bounded by `max_working_bytes` on UMA).
+    #[serde(default)]
+    pub gpu_budget_bytes: Option<u64>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -164,32 +170,14 @@ fn evaluate(
     depth: &mut [f32],
     wse: &mut [f32],
 ) -> Result<(), MapError> {
+    const CHUNK: usize = 32768;
     depth
-        .par_iter_mut()
-        .zip(wse.par_iter_mut())
-        .enumerate()
-        .try_for_each(|(i, (d, w))| {
-            let label = owner[i] as usize;
-            if label == 0 || !ground[i].is_finite() {
-                return Ok(());
-            }
-            let value = values[label - 1];
-            if value.is_nan() {
-                return Ok(());
-            }
-            let delta = value - ground[i];
-            if delta.is_infinite() {
-                return Err(MapError::Invalid("float32 depth overflow".into()));
-            }
-            // Native visibility compares elevations before subtracting depth.
-            // Replacing this with delta >= 0.001 changes binary32 boundaries.
-            // Zero means no additional cutoff, including native-valid zero
-            // depths when terrain + tolerance rounds back to terrain.
-            if value >= ground[i] + 0.001_f32 && (threshold == 0.0 || delta > threshold) {
-                *d = delta;
-                *w = value;
-            }
-            Ok(())
+        .par_chunks_mut(CHUNK)
+        .zip(wse.par_chunks_mut(CHUNK))
+        .zip(owner.par_chunks(CHUNK))
+        .zip(ground.par_chunks(CHUNK))
+        .try_for_each(|(((d, w), o), g)| {
+            crate::simd::horizontal_eval_chunk(o, g, values, threshold, d, w)
         })
 }
 /// One pixel of [`evaluate`] without an added cutoff: the native float32 plot
@@ -241,6 +229,11 @@ pub(crate) trait Consumer: Send {
         values: &[f32],
         storage: Option<&[f32]>,
     ) -> Result<(), MapError>;
+    /// Called once after the final profile has been delivered (e.g. to flush
+    /// any batched GPU dispatches).
+    fn finish_profiles(&mut self) -> Result<(), MapError> {
+        Ok(())
+    }
 }
 
 /// Runs the horizontal pipeline. With a consumer, profiles are handed to it in
@@ -310,6 +303,24 @@ pub(crate) fn run_with(
             "horizontal array plan exceeds budget".into(),
         ));
     }
+    let gpu_est_bytes = (count as u64)
+        .saturating_mul(16)
+        .saturating_add((req.cell_count.max(1) as u64) * 4)
+        .saturating_add(65536);
+    let (gpu_admitted, gpu_budget, gpu_fallback) =
+        if consumer.is_none() && !req.accelerator.is_cpu_only() {
+            crate::gpu::admit_budget(
+                req.accelerator,
+                req.gpu_budget_bytes,
+                req.max_working_bytes,
+                planned,
+                gpu_est_bytes,
+                count >= 262_144 && req.profiles.len() >= 4,
+            )?
+        } else {
+            (false, 0, None)
+        };
+    let _ = (gpu_admitted, gpu_budget);
     let terrain_path = model::resolve(base, &req.terrain);
     let terrain = NativeTerrain::open_crs(
         terrain_path
@@ -471,25 +482,43 @@ pub(crate) fn run_with(
             let terrain_started = Instant::now();
             let mut ground = vec![f32::NAN; count];
             let (bw, bh) = terrain.block;
-            for by in row / bh..=(row + height - 1) / bh {
-                for bx in col / bw..=(col + width - 1) / bw {
-                    let block = terrain.get_block(bx, by)?;
-                    let win = terrain.block_window(bx, by);
-                    for r in row.max(win.y)..(row + height).min(win.y + win.height) {
-                        for c in col.max(win.x)..(col + width).min(win.x + win.width) {
-                            let v = block[(r - win.y) * win.width + c - win.x];
-                            if let Some(value) = terrain.classify(v) {
-                                if !value.is_finite() {
-                                    return Err(MapError::Terrain(
-                                        "unmasked infinite terrain".into(),
-                                    ));
+            let mut stripes = Vec::new();
+            let mut remaining = ground.as_mut_slice();
+            let mut offset = 0;
+            while offset < height {
+                let rows = (bh - (row + offset) % bh).min(height - offset);
+                let (dest, rest) = remaining.split_at_mut(rows * width);
+                remaining = rest;
+                stripes.push((row + offset, dest));
+                offset += rows;
+            }
+            pool.install(|| {
+                stripes
+                    .into_par_iter()
+                    .try_for_each(|(first, dest)| -> Result<(), MapError> {
+                        let last = first + dest.len() / width;
+                        for by in first / bh..=(last - 1) / bh {
+                            for bx in col / bw..=(col + width - 1) / bw {
+                                let block = terrain.get_block(bx, by)?;
+                                let win = terrain.block_window(bx, by);
+                                for r in first.max(win.y)..last.min(win.y + win.height) {
+                                    for c in col.max(win.x)..(col + width).min(win.x + win.width) {
+                                        let v = block[(r - win.y) * win.width + c - win.x];
+                                        if let Some(value) = terrain.classify(v) {
+                                            if !value.is_finite() {
+                                                return Err(MapError::Terrain(
+                                                    "unmasked infinite terrain".into(),
+                                                ));
+                                            }
+                                            dest[(r - first) * width + c - col] = value as f32;
+                                        }
+                                    }
                                 }
-                                ground[(r - row) * width + c - col] = value as f32;
                             }
                         }
-                    }
-                }
-            }
+                        Ok(())
+                    })
+            })?;
             report["terrain_prepare_seconds"] = terrain_started.elapsed().as_secs_f64().into();
             let storage_pixels = req
                 .storage_areas_file
@@ -539,6 +568,19 @@ pub(crate) fn run_with(
                     )));
                 }
             }
+            #[cfg(feature = "gpu")]
+            let mut gpu_session = if gpu_admitted && consumer.is_none() {
+                Some(crate::gpu::HorizontalSession::new(
+                    req.accelerator,
+                    gpu_budget,
+                    &owner,
+                    &ground,
+                    req.cell_count,
+                    req.min_depth as f32,
+                )?)
+            } else {
+                None
+            };
             for (position, p) in req.profiles.iter().enumerate() {
                 let tick = Instant::now();
                 let dir = out.join(&p.id);
@@ -573,16 +615,27 @@ pub(crate) fn run_with(
                         read_values(&model::resolve(base, &p.values_file), req.cell_count)?;
                     let mut depth = vec![f32::NAN; count];
                     let mut wse = vec![f32::NAN; count];
-                    pool.install(|| {
-                        evaluate(
-                            &owner,
-                            &ground,
-                            &values,
-                            req.min_depth as f32,
-                            &mut depth,
-                            &mut wse,
-                        )
-                    })?;
+                    #[cfg(feature = "gpu")]
+                    let ran_gpu = if let Some(gpu) = gpu_session.as_mut() {
+                        gpu.evaluate(&values, &mut depth, &mut wse)?;
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "gpu"))]
+                    let ran_gpu = false;
+                    if !ran_gpu {
+                        pool.install(|| {
+                            evaluate(
+                                &owner,
+                                &ground,
+                                &values,
+                                req.min_depth as f32,
+                                &mut depth,
+                                &mut wse,
+                            )
+                        })?;
+                    }
                     if let (Some(storage), Some(pools)) = (&storage_pixels, storage_values(p)?) {
                         crate::storage_area::apply(
                             storage,
@@ -634,6 +687,18 @@ pub(crate) fn run_with(
                 sink::write_json(&dir.join("unit.json"), &unit)?;
                 report["profiles"].as_array_mut().unwrap().push(unit);
                 sink::write_json(&out.join("report.json"), &report)?;
+            }
+            if let Some(consume) = consumer.as_mut() {
+                pool.install(|| consume.finish_profiles())?;
+            } else if !req.accelerator.is_cpu_only() {
+                #[cfg(feature = "gpu")]
+                let telemetry = gpu_session.map(|g| g.telemetry()).unwrap_or_else(|| {
+                    crate::gpu::GpuTelemetry::cpu(req.accelerator, gpu_fallback.clone())
+                });
+                #[cfg(not(feature = "gpu"))]
+                let telemetry =
+                    crate::gpu::GpuTelemetry::cpu(req.accelerator, gpu_fallback.clone());
+                report["gpu_telemetry"] = json!(telemetry);
             }
             Ok(())
         },

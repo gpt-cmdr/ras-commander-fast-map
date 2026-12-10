@@ -586,10 +586,10 @@ fn depth_groups(model: Value, w: usize) -> Value {
                 {"group_id": "two", "timesteps": [2, 3]}]}]})
 }
 
-/// Storage areas burned on a `w` x `w` grid (two full-grid ownership burns).
+/// Storage areas burned on a `w` x `w` grid.
 fn storage(dir: &Path, w: usize, threads: usize) -> Value {
     fs::write(dir.join("terrain.bin"), vec![0u8; w * w * 4]).unwrap();
-    let k = 16;
+    let k = 64;
     fs::write(
         dir.join("levels.bin"),
         le(&vec![5.0f32; k * k], f32::to_le_bytes),
@@ -607,7 +607,7 @@ fn storage(dir: &Path, w: usize, threads: usize) -> Value {
     json!({"schema": "fast-map-storage/1", "storage_areas_file": "areas.wkb",
         "storage_area_count": k * k, "levels_file": "levels.bin", "terrain_file": "terrain.bin",
         "width": w, "height": w, "geo_transform": [0., 1., 0., w as f64, 0., -1.],
-        "max_working_bytes": 4u64 << 30, "threads": threads.min(4)})
+        "max_working_bytes": 12u64 << 30, "threads": threads.min(4)})
 }
 
 /// One tiled source; the effective terrain is written as a 256x256-tiled DEFLATE GeoTIFF.
@@ -672,7 +672,7 @@ fn sloping_and_grouped_geotiffs_stay_within_the_request_threads() {
 #[test]
 fn storage_burns_stay_within_the_request_threads() {
     let _serial = serial();
-    let w = size() * 2;
+    let w = size() * 4;
     for threads in [1, 3] {
         let dir = scratch(&format!("storage-{threads}"));
         let request = storage(&dir.0, w, threads);

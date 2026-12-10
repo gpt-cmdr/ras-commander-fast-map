@@ -289,6 +289,12 @@ pub struct Request {
     pub storage_areas_file: Option<String>,
     #[serde(default)]
     pub storage_area_count: usize,
+    /// Optional execution backend (`"cpu"` default, `"auto"`, `"gpu"`, `"gpu_strict"`).
+    #[serde(default)]
+    pub accelerator: crate::gpu::Accelerator,
+    /// Optional explicit GPU memory ceiling in bytes (also bounded by `max_working_bytes` on UMA).
+    #[serde(default)]
+    pub gpu_budget_bytes: Option<u64>,
 }
 
 fn one_profile() -> usize {
@@ -346,6 +352,8 @@ struct RenderedProfile {
     depth: Vec<f32>,
     wse: Vec<f32>,
     velocity: Option<Vec<f32>>,
+    /// Horizontal clipping depth retained only when `reduce_max` uses horizontal clipping.
+    clip_depth: Option<Vec<f32>>,
     derived: Vec<Vec<f32>>,
     shear: Option<Vec<f32>>,
     shear_seconds: f64,
@@ -481,15 +489,14 @@ fn render(
             .as_ref()
             .ok_or_else(|| MapError::Invalid("storage-area profile values missing".into()))?;
         let values = crate::storage_area::values(&model::resolve(base, path), storage.count)?;
-        finite_pixels += crate::storage_area::apply(storage, &values, 0.0, &mut depth, &mut wse)?;
-        flooded_pixels += storage
-            .pixels
-            .iter()
-            .filter(|&&p| depth[p] > 0.0 && depth[p] <= 10000.0)
-            .count();
+        let (vis, fl) =
+            crate::storage_area::apply_with_flooded(storage, &values, 0.0, &mut depth, &mut wse)?;
+        finite_pixels += vis;
+        flooded_pixels += fl;
         storage_render_seconds = tick.elapsed().as_secs_f64();
     }
     let mut derived = Vec::new();
+    let mut clip_depth = None;
     let mut velocity_seconds = 0.0;
     let mut derived_seconds = 0.0;
     let velocity = match (normals, &profile.face_velocity_files) {
@@ -518,31 +525,29 @@ fn render(
                     )
                 })
                 .collect();
-            let horizontal;
-            let clip = match products.depth {
-                crate::velocity::VelocityDepth::Rendered => &depth,
-                crate::velocity::VelocityDepth::Horizontal => {
-                    horizontal = crate::velocity::horizontal_depth_in_pool(
-                        window,
-                        meshes,
-                        &cell_values,
-                        pool,
-                    )?;
-                    &horizontal
-                }
+            let horizontal = match products.depth {
+                crate::velocity::VelocityDepth::Rendered => None,
+                crate::velocity::VelocityDepth::Horizontal => Some(
+                    crate::velocity::horizontal_depth_in_pool(window, meshes, &cell_values, pool)?,
+                ),
             };
+            let clip = horizontal.as_deref().unwrap_or(&depth);
             let velocity =
                 crate::velocity::render_on_source_grid(&inputs, window, clip, pool, source_shape)?;
             velocity_seconds = velocity_tick.elapsed().as_secs_f64();
-            let derived_tick = Instant::now();
-            derived = crate::velocity::derive_all_in_pool(
-                products.names,
-                clip,
-                &velocity,
-                products.gravity,
-                pool,
-            )?;
-            derived_seconds = derived_tick.elapsed().as_secs_f64();
+            if products.reduce_max {
+                clip_depth = horizontal;
+            } else {
+                let derived_tick = Instant::now();
+                derived = crate::velocity::derive_all_in_pool(
+                    products.names,
+                    clip,
+                    &velocity,
+                    products.gravity,
+                    pool,
+                )?;
+                derived_seconds = derived_tick.elapsed().as_secs_f64();
+            }
             Some(velocity)
         }
         _ => None,
@@ -572,6 +577,7 @@ fn render(
         depth,
         wse,
         velocity,
+        clip_depth,
         derived,
         shear,
         shear_seconds,
@@ -633,6 +639,7 @@ struct DerivedPlan<'a> {
     depth: crate::velocity::VelocityDepth,
     names: &'a [String],
     gravity: f32,
+    reduce_max: bool,
 }
 
 /// Validates the velocity-derived controls before any read.
@@ -1630,6 +1637,37 @@ fn run_internal(
                 .ok_or_else(|| MapError::Budget("sloping parallel decoder plan overflow".into()))?,
         )
         .ok_or_else(|| MapError::Budget("sloping decoder plan overflow".into()))?;
+    let (gpu_admitted, gpu_budget, gpu_fallback) = if !req.accelerator.is_cpu_only() {
+        if !req.reduce_max || req.derived_products.is_empty() {
+            if req.accelerator == crate::gpu::Accelerator::GpuStrict {
+                return Err(MapError::Unsupported(
+                    "gpu_strict in sloping requires reduce_max with derived_products".into(),
+                ));
+            }
+            (
+                false,
+                0,
+                Some("sloping GPU path accelerates reduce_max derived_products only".into()),
+            )
+        } else {
+            let gpu_est = (count as u64)
+                .saturating_mul((2 + req.derived_products.len().max(1) as u64) * 4)
+                .saturating_add(65536);
+            crate::gpu::admit_budget(
+                req.accelerator,
+                req.gpu_budget_bytes,
+                req.max_working_bytes,
+                admitted,
+                gpu_est,
+                // Kill-Test 0B: per-step PCIe pixel upload is slower than fused AVX-512 CPU
+                // on discrete GPUs, so `auto` offloads only on UMA shared-memory iGPUs.
+                crate::gpu::is_uma() && count >= 131_072 && req.profiles.len() >= 8,
+            )?
+        }
+    } else {
+        (false, 0, None)
+    };
+    let _ = (gpu_admitted, gpu_budget);
     // Retain the serial plan. Each additional slot conservatively reserves
     // output/work arrays and the existing full geometry/hydraulic allowance.
     // This is planned admission, not an OS-enforced RSS limit.
@@ -1856,6 +1894,7 @@ fn run_internal(
                 depth: req.velocity_depth,
                 names: &req.derived_products,
                 gravity: req.gravity.unwrap_or(f32::NAN),
+                reduce_max: req.reduce_max,
             };
             let shear_plan = match &req.shear_stress {
                 Some(shear) => {
@@ -1909,7 +1948,23 @@ fn run_internal(
                 }
                 None => None,
             };
-            let mut maxima = if req.reduce_max {
+            #[cfg(feature = "gpu")]
+            let mut gpu_derived = if req.reduce_max && gpu_admitted {
+                Some(crate::gpu::DerivedMaxSession::new(
+                    req.accelerator,
+                    gpu_budget,
+                    count,
+                    &req.derived_products,
+                    plan.gravity,
+                )?)
+            } else {
+                None
+            };
+            #[cfg(feature = "gpu")]
+            let using_gpu_derived = gpu_derived.is_some();
+            #[cfg(not(feature = "gpu"))]
+            let using_gpu_derived = false;
+            let mut maxima = if req.reduce_max && !using_gpu_derived {
                 vec![vec![f32::NAN; count]; req.derived_products.len()]
             } else {
                 Vec::new()
@@ -2186,7 +2241,12 @@ fn run_internal(
                         &pool,
                     )?;
                     let ground_tick = Instant::now();
-                    crate::storage_area::read_ground(&mut pixels, &terrain, req.window)?;
+                    crate::storage_area::read_ground_in_pool(
+                        &mut pixels,
+                        &terrain,
+                        req.window,
+                        &pool,
+                    )?;
                     report["storage_ground_seconds"] = ground_tick.elapsed().as_secs_f64().into();
                     report["storage_areas"] = json!({
                         "method": crate::storage_area::method_record(),
@@ -2293,6 +2353,7 @@ fn run_internal(
                         depth,
                         wse,
                         velocity,
+                        clip_depth,
                         derived,
                         shear,
                         shear_seconds,
@@ -2300,7 +2361,7 @@ fn run_internal(
                         render_seconds,
                         finalize_seconds,
                         velocity_seconds,
-                        derived_seconds,
+                        mut derived_seconds,
                         storage_render_seconds,
                         hydraulic_reused,
                         finite_pixels,
@@ -2325,8 +2386,29 @@ fn run_internal(
                     let dir = out.join(&profile.id);
                     fs::create_dir(&dir)?;
                     if req.reduce_max {
-                        for (acc, values) in maxima.iter_mut().zip(&derived) {
-                            crate::velocity::accumulate_max_in_pool(acc, values, &pool);
+                        if let Some(vel) = velocity.as_deref() {
+                            let derived_tick = Instant::now();
+                            let clip = clip_depth.as_deref().unwrap_or(&depth);
+                            #[cfg(feature = "gpu")]
+                            let pushed_gpu = if let Some(gpu) = gpu_derived.as_mut() {
+                                gpu.push_step(clip, vel)?;
+                                true
+                            } else {
+                                false
+                            };
+                            #[cfg(not(feature = "gpu"))]
+                            let pushed_gpu = false;
+                            if !pushed_gpu {
+                                crate::velocity::accumulate_derived_max_in_pool(
+                                    &req.derived_products,
+                                    clip,
+                                    vel,
+                                    plan.gravity,
+                                    &mut maxima,
+                                    &pool,
+                                )?;
+                            }
+                            derived_seconds += derived_tick.elapsed().as_secs_f64();
                         }
                     } else if req.stream_outputs {
                         let stream_tick = Instant::now();
@@ -2445,6 +2527,18 @@ fn run_internal(
                 }
             }
             if req.reduce_max {
+                #[cfg(feature = "gpu")]
+                if let Some(gpu) = gpu_derived.take() {
+                    let (gpu_maxima, telemetry) = gpu.finish()?;
+                    maxima = gpu_maxima;
+                    report["gpu_telemetry"] = json!(telemetry);
+                }
+                if !req.accelerator.is_cpu_only() && report.get("gpu_telemetry").is_none() {
+                    report["gpu_telemetry"] = json!(crate::gpu::GpuTelemetry::cpu(
+                        req.accelerator,
+                        gpu_fallback.clone(),
+                    ));
+                }
                 let dir = out.join("max");
                 fs::create_dir(&dir)?;
                 for (name, values) in req.derived_products.iter().zip(&maxima) {

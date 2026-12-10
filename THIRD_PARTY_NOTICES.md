@@ -36,6 +36,17 @@ arithmetic reimplements the masked `AVERAGE` rule of GDAL's
 `GDALGetNoDataReplacementValue` (GDAL is MIT licensed), following the
 description of those functions in the `gdal_overview` port of later terrio
 releases (MIT); no GDAL or terrio source is copied and GDAL is not linked.
+Its opt-in `area_matched` overview resampling implements the wet-extent-preserving
+mean, coverage histogram threshold, 4-neighbor coherence and SplitMix64 dither
+rule from `ras2cng/cog.py` (CLB Engineering, MIT).
+
+Safe runtime-dispatched CPU SIMD (`AVX-512F/VL/DQ`, `AVX2+FMA`, `SSE2`, `NEON`)
+uses [`pulp` 0.22.3](https://github.com/sarah-quinones/pulp) (MIT), preserving
+`#![forbid(unsafe_code)]` in this crate. Optional GPU compute (`--features gpu`,
+disabled by default) uses [`wgpu` 30.0.2](https://github.com/gfx-rs/wgpu),
+[`bytemuck` 1.25.2](https://github.com/Lokathor/bytemuck) and
+[`pollster` 0.4.0](https://github.com/zesterer/pollster) (MIT / Apache-2.0 / Zlib),
+pure Rust with zero C/C++ build dependencies.
 
 Deterministic inundation-boundary integer union and AOI clipping use the
 unmodified [`clipper2-rust` 1.2.0](https://github.com/larsbrubaker/clipper2-rust)

@@ -86,5 +86,13 @@
       "url": "https://raw.githubusercontent.com/jblindsay/whitebox_next_gen/9ed3acb4ace2f2ded25ace58cf0157b6d5eacb72/crates/wbhdf/Cargo.toml",
       "sha256": "277f57fcbbdddb1f19c45caf2f4bf808b20b28205df0efd6b091bf35b852a49a"
     }
+  ],
+  "pulp-wasm-simd-flag-0.1.1": [
+    {
+      "path": "licenses/upstream/pulp-wasm-simd-flag-0.1.1/LICENSE",
+      "url": "https://github.com/sarah-quinones/pulp/blob/main/LICENSE",
+      "sha256": "d64f878c89bd5f1e5ada7e4aad57690b122727cf5229b7b87ea1980c188da1d9",
+      "note": "Workspace companion crate of pulp 0.22.3 (MIT); source archive omits the workspace root LICENSE file. Retained exact LICENSE text from pulp 0.22.3."
+    }
   ]
 }

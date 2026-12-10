@@ -231,6 +231,13 @@ fn capabilities_preserve_dispatch_schemas_flags_and_qualification_limits() {
             "terrain",
             "not_declared",
         ),
+        (
+            "plan_bundle",
+            "ras-commander-plan-bundle-request/1",
+            "plan-bundle",
+            "mapping",
+            "not_declared",
+        ),
     ];
     assert_eq!(entries.len(), dispatch.len());
     let mut seen = BTreeSet::new();

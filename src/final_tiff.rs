@@ -19,7 +19,10 @@
 //! binary32. Source validity is GDAL's Float32 nodata mask, which also treats values
 //! within about four units in the last place of the nodata value as nodata.
 //! No GDAL, Python or terrio code is involved in encoding.
-use crate::{MapError, native_output::FinalFormat};
+use crate::{
+    MapError,
+    native_output::{FinalFormat, OverviewResampling},
+};
 use rayon::prelude::*;
 use std::{
     fs::File,
@@ -44,6 +47,7 @@ pub struct Layout {
     pub nodata: f32,
     pub zlevel: u32,
     pub factors: Vec<usize>,
+    pub resampling: OverviewResampling,
 }
 
 impl Layout {
@@ -117,6 +121,7 @@ impl Layout {
             nodata: format.nodata as f32,
             zlevel: format.zlevel,
             factors: format.overview_factors.clone(),
+            resampling: format.overview_resampling,
         })
     }
 
@@ -157,6 +162,13 @@ impl Layout {
                 .checked_add(next)?
                 .checked_add(tiles.checked_mul(16)?)?
                 .checked_add(w.checked_mul(32)?)?;
+        }
+        if self.resampling == OverviewResampling::AreaMatched && !self.factors.is_empty() {
+            let w1 = self.width.div_ceil(2) as u64;
+            let h1 = self.height.div_ceil(2) as u64;
+            // Quarter-size level-1 sums (f64=8B) + weights_u8 (1B) + reduction weights (u64=8B) + keep (1B).
+            let am_bytes = w1.checked_mul(h1)?.checked_mul(18)?;
+            total = total.checked_add(am_bytes)?;
         }
         Some(total)
     }
@@ -325,12 +337,34 @@ impl Down {
                     .map_err(|e| MapError::Budget(format!("overview rows: {e}")))?;
                 values.resize((run - y) * dst_w, nodata);
                 let (cols, hull, replace) = (&self.cols, self.hull, replacement(nodata));
+                // Check once whether every column in hull is an exact aligned 2x2 span.
+                let aligned_cols = hull.0 < hull.1
+                    && cols[hull.0..hull.1].iter().enumerate().all(|(k, c)| {
+                        let d = hull.0 + k;
+                        c.s0 == d * 2 && c.s1 == d * 2 + 2 && c.first == 1.0 && c.last == 1.0
+                    });
                 pool.install(|| {
                     values
                         .par_chunks_mut(dst_w)
                         .enumerate()
                         .for_each(|(k, line)| {
                             let rows = span(y + k, ry, src_h);
+                            if aligned_cols
+                                && rows.s1 == rows.s0 + 2
+                                && rows.first == 1.0
+                                && rows.last == 1.0
+                                && let (Some(r0), Some(r1)) = (row(rows.s0), row(rows.s0 + 1))
+                            {
+                                crate::simd::overview_average_2x2_aligned_row(
+                                    r0,
+                                    r1,
+                                    &mut line[hull.0..hull.1],
+                                    hull.0,
+                                    nodata,
+                                    replace,
+                                );
+                                return;
+                            }
                             for (o, c) in line[hull.0..hull.1].iter_mut().zip(&cols[hull.0..hull.1])
                             {
                                 let mut count = 0_usize;
@@ -530,6 +564,210 @@ fn encode_ifd(tags: &[(u16, Tag)], at: u64, last: bool, big: bool) -> Vec<u8> {
 /// Largest classic TIFF this writer starts; anything that could grow past it is BigTIFF.
 const CLASSIC_LIMIT: u64 = 4_000_000_000;
 
+/// Quarter-size streaming accumulators for `area_matched` overviews (matching `ras2cng/cog.py`).
+struct AreaMatchedState {
+    w1: usize,
+    h1: usize,
+    sums: Vec<f64>,
+    weights: Vec<u8>,
+    area_ratios: Vec<f64>,
+}
+
+/// Deterministic SplitMix64 tie-break matching `ras2cng/cog.py::_dither`.
+#[inline]
+fn area_matched_dither(index: usize, factor: usize) -> u64 {
+    let salt = (factor as u64).wrapping_mul(0x2545_F491);
+    let mut x = (index as u64) ^ salt;
+    x = x.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 29;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 32;
+    x
+}
+
+/// 2x2 block sum with zero-padding of odd trailing rows/columns (`ras2cng/cog.py::_reduce_sum`).
+fn reduce_sum_2x2(
+    sums: &[f64],
+    weights: &[u64],
+    width: usize,
+    height: usize,
+) -> Result<(Vec<f64>, Vec<u64>, usize, usize), MapError> {
+    let dst_w = width.div_ceil(2);
+    let dst_h = height.div_ceil(2);
+    let n = dst_w
+        .checked_mul(dst_h)
+        .ok_or_else(|| MapError::Budget("area_matched overview size overflow".into()))?;
+    let mut out_sums = Vec::new();
+    out_sums
+        .try_reserve_exact(n)
+        .map_err(|e| MapError::Budget(format!("area_matched sums: {e}")))?;
+    out_sums.resize(n, 0.0_f64);
+    let mut out_weights = Vec::new();
+    out_weights
+        .try_reserve_exact(n)
+        .map_err(|e| MapError::Budget(format!("area_matched weights: {e}")))?;
+    out_weights.resize(n, 0_u64);
+
+    for dy in 0..dst_h {
+        let r0 = dy * 2;
+        let r1 = r0 + 1;
+        let has_r1 = r1 < height;
+        let dst_row = dy * dst_w;
+        for dx in 0..dst_w {
+            let c0 = dx * 2;
+            let c1 = c0 + 1;
+            let has_c1 = c1 < width;
+            let mut s = sums[r0 * width + c0];
+            let mut w = weights[r0 * width + c0];
+            if has_c1 {
+                s += sums[r0 * width + c1];
+                w += weights[r0 * width + c1];
+            }
+            if has_r1 {
+                s += sums[r1 * width + c0];
+                w += weights[r1 * width + c0];
+                if has_c1 {
+                    s += sums[r1 * width + c1];
+                    w += weights[r1 * width + c1];
+                }
+            }
+            out_sums[dst_row + dx] = s;
+            out_weights[dst_row + dx] = w;
+        }
+    }
+    Ok((out_sums, out_weights, dst_w, dst_h))
+}
+
+/// Wet-extent-preserving coarse pixel selector matching `ras2cng/cog.py::_select_area_matched`.
+fn select_area_matched(
+    weights: &[u64],
+    width: usize,
+    height: usize,
+    factor: usize,
+    base_valid: u64,
+) -> Result<(Vec<u8>, u64), MapError> {
+    let n = width * height;
+    let capacity = (factor as u64).saturating_mul(factor as u64);
+    // Match Python 3 `int(round(base_valid / capacity))` (round half to even).
+    let target = (base_valid as f64 / capacity as f64).round_ties_even() as u64;
+    let mut keep = Vec::new();
+    keep.try_reserve_exact(n)
+        .map_err(|e| MapError::Budget(format!("area_matched mask: {e}")))?;
+    keep.resize(n, 0_u8);
+    if target == 0 {
+        return Ok((keep, 0));
+    }
+    let mut wet_count = 0_u64;
+    for &w in weights {
+        if w > 0 {
+            wet_count += 1;
+        }
+    }
+    if wet_count == 0 {
+        return Ok((keep, 0));
+    }
+    if target >= wet_count {
+        for (k, &w) in keep.iter_mut().zip(weights) {
+            if w > 0 {
+                *k = 1;
+            }
+        }
+        return Ok((keep, wet_count));
+    }
+
+    // Solve exact coverage threshold from descending histogram.
+    let (threshold, accumulated) = if capacity <= 65_536 {
+        let mut counts = vec![0_u64; (capacity as usize) + 1];
+        for &w in weights {
+            if w > 0 {
+                counts[w as usize] += 1;
+            }
+        }
+        let mut acc = 0_u64;
+        let mut thr = 0_u64;
+        for level in (1..=capacity as usize).rev() {
+            if acc + counts[level] >= target {
+                thr = level as u64;
+                break;
+            }
+            acc += counts[level];
+        }
+        (thr, acc)
+    } else {
+        let mut counts = std::collections::BTreeMap::<u64, u64>::new();
+        for &w in weights {
+            if w > 0 {
+                *counts.entry(w).or_insert(0) += 1;
+            }
+        }
+        let mut acc = 0_u64;
+        let mut thr = 0_u64;
+        for (&level, &cnt) in counts.iter().rev() {
+            if acc + cnt >= target {
+                thr = level;
+                break;
+            }
+            acc += cnt;
+        }
+        (thr, acc)
+    };
+
+    let mut kept = 0_u64;
+    for (k, &w) in keep.iter_mut().zip(weights) {
+        if w > threshold {
+            *k = 1;
+            kept += 1;
+        }
+    }
+    let remaining = target.saturating_sub(accumulated) as usize;
+    if remaining == 0 {
+        return Ok((keep, kept));
+    }
+
+    let mut tie_indices: Vec<usize> = weights
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &w)| (w == threshold).then_some(i))
+        .collect();
+    if remaining >= tie_indices.len() {
+        for &idx in &tie_indices {
+            keep[idx] = 1;
+        }
+        return Ok((keep, kept + tie_indices.len() as u64));
+    }
+
+    // Rank tie pixels descending by 4-neighbor coherence against `keep`, then deterministic dither.
+    let mut ranked: Vec<(u8, u64, usize)> = Vec::with_capacity(tie_indices.len());
+    for idx in tie_indices.drain(..) {
+        let r = idx / width;
+        let c = idx % width;
+        let mut coh = 0_u8;
+        if r > 0 {
+            coh += keep[idx - width];
+        }
+        if r + 1 < height {
+            coh += keep[idx + width];
+        }
+        if c > 0 {
+            coh += keep[idx - 1];
+        }
+        if c + 1 < width {
+            coh += keep[idx + 1];
+        }
+        ranked.push((coh, area_matched_dither(idx, factor), idx));
+    }
+    // Partial select / sort descending by (coherence, dither, idx).
+    ranked.sort_unstable_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+    });
+    for &(_, _, idx) in &ranked[..remaining] {
+        keep[idx] = 1;
+    }
+    Ok((keep, kept + remaining as u64))
+}
+
 /// Incremental final-format writer. Product rows arrive from the top, complete and
 /// consecutive; the file is valid only after [`Writer::finish`].
 pub struct Writer {
@@ -539,6 +777,7 @@ pub struct Writer {
     layout: Layout,
     geo_keys: crate::crs::GeoKeys,
     levels: Vec<Level>,
+    area_matched: Option<AreaMatchedState>,
     shared: (u64, u64),
     rows_in: usize,
     valid: u64,
@@ -609,10 +848,18 @@ impl Writer {
                 v.resize(tiles, 0);
                 Ok(v)
             };
-            let down = sizes
-                .get(i + 1)
-                .map(|dst| Down::new((width, height), *dst, hull));
-            let next_hull = down.as_ref().map(|d| d.hull);
+            let down = if layout.resampling == OverviewResampling::Average {
+                sizes
+                    .get(i + 1)
+                    .map(|dst| Down::new((width, height), *dst, hull))
+            } else {
+                None
+            };
+            let next_hull = match &down {
+                Some(d) => Some(d.hull),
+                None if i + 1 < sizes.len() => Some((hull.0 / 2, hull.1.div_ceil(2))),
+                None => None,
+            };
             levels.push(Level {
                 width,
                 height,
@@ -631,6 +878,32 @@ impl Writer {
                 hull = h;
             }
         }
+        let area_matched =
+            if layout.resampling == OverviewResampling::AreaMatched && !layout.factors.is_empty() {
+                let w1 = layout.width.div_ceil(2);
+                let h1 = layout.height.div_ceil(2);
+                let n1 = w1
+                    .checked_mul(h1)
+                    .ok_or_else(|| MapError::Budget("area_matched level-1 size overflow".into()))?;
+                let mut sums = Vec::new();
+                sums.try_reserve_exact(n1)
+                    .map_err(|e| MapError::Budget(format!("area_matched sums: {e}")))?;
+                sums.resize(n1, 0.0_f64);
+                let mut weights = Vec::new();
+                weights
+                    .try_reserve_exact(n1)
+                    .map_err(|e| MapError::Budget(format!("area_matched weights: {e}")))?;
+                weights.resize(n1, 0_u8);
+                Some(AreaMatchedState {
+                    w1,
+                    h1,
+                    sums,
+                    weights,
+                    area_ratios: Vec::with_capacity(layout.factors.len()),
+                })
+            } else {
+                None
+            };
         let big = worst > CLASSIC_LIMIT;
         let mut file = BufWriter::with_capacity(
             1 << 20,
@@ -670,6 +943,7 @@ impl Writer {
             layout: layout.clone(),
             geo_keys,
             levels,
+            area_matched,
             shared,
             rows_in: 0,
             valid: 0,
@@ -704,7 +978,86 @@ impl Writer {
         if self.rows_in == self.layout.window_height {
             let below = self.layout.height - self.layout.row_offset - self.layout.window_height;
             self.feed(0, below, Source::Empty, pool)?;
+            if self.area_matched.is_some() {
+                self.flush_area_matched_overviews(pool)?;
+            }
         }
+        Ok(())
+    }
+
+    fn flush_area_matched_overviews(&mut self, pool: &rayon::ThreadPool) -> Result<(), MapError> {
+        let Some(state) = self.area_matched.take() else {
+            return Ok(());
+        };
+        let base_valid = self.valid;
+        let block = self.layout.block;
+        let nodata = self.layout.nodata;
+        let replace = replacement(nodata);
+        let mut area_ratios = Vec::with_capacity(self.layout.factors.len());
+
+        if base_valid == 0 {
+            for lvl_idx in 1..self.levels.len() {
+                let h = self.levels[lvl_idx].height;
+                self.feed(lvl_idx, h, Source::Empty, pool)?;
+            }
+            self.area_matched = Some(AreaMatchedState {
+                w1: state.w1,
+                h1: state.h1,
+                sums: Vec::new(),
+                weights: Vec::new(),
+                area_ratios,
+            });
+            return Ok(());
+        }
+
+        let mut sums = state.sums;
+        let mut weights: Vec<u64> = state.weights.into_iter().map(u64::from).collect();
+        let (mut cur_w, mut cur_h) = (state.w1, state.h1);
+
+        for lvl_idx in 1..self.levels.len() {
+            let factor = self.layout.factors[lvl_idx - 1];
+            if lvl_idx > 1 {
+                (sums, weights, cur_w, cur_h) = reduce_sum_2x2(&sums, &weights, cur_w, cur_h)?;
+            }
+            debug_assert_eq!(
+                (cur_w, cur_h),
+                (self.levels[lvl_idx].width, self.levels[lvl_idx].height)
+            );
+            let (keep, kept) = select_area_matched(&weights, cur_w, cur_h, factor, base_valid)?;
+            let ratio = (kept as f64 * (factor as f64) * (factor as f64)) / (base_valid as f64);
+            area_ratios.push(ratio);
+
+            let mut r0 = 0;
+            while r0 < cur_h {
+                let take = (cur_h - r0).min(block);
+                let mut strip = vec![nodata; take * cur_w];
+                pool.install(|| {
+                    strip
+                        .par_chunks_mut(cur_w)
+                        .enumerate()
+                        .for_each(|(dr, dst)| {
+                            let base = (r0 + dr) * cur_w;
+                            for (c, out_px) in dst.iter_mut().enumerate().take(cur_w) {
+                                let idx = base + c;
+                                if keep[idx] != 0 && weights[idx] > 0 {
+                                    let v = (sums[idx] / weights[idx] as f64) as f32;
+                                    *out_px = if v == nodata { replace } else { v };
+                                }
+                            }
+                        });
+                });
+                self.feed(lvl_idx, take, Source::Level(&strip), pool)?;
+                r0 += take;
+            }
+        }
+
+        self.area_matched = Some(AreaMatchedState {
+            w1: state.w1,
+            h1: state.h1,
+            sums: Vec::new(),
+            weights: Vec::new(),
+            area_ratios,
+        });
         Ok(())
     }
 
@@ -783,8 +1136,53 @@ impl Writer {
             }
             let lvl = &mut self.levels[level];
             let row0 = lvl.received;
+            let hull = lvl.hull;
             lvl.band_rows += take;
             lvl.received += take;
+            if level == 0
+                && !matches!(source, Source::Empty)
+                && lvl.band_data
+                && let Some(am) = self.area_matched.as_mut()
+            {
+                let src_band = &lvl.band[first * width..(first + take) * width];
+                let w1 = am.w1;
+                let dy0 = row0 / 2;
+                let dy1 = (row0 + take - 1) / 2;
+                let dx0 = hull.0 / 2;
+                let dx1 = hull.1.div_ceil(2);
+                let sums_slice = &mut am.sums[dy0 * w1..(dy1 + 1) * w1];
+                let weights_slice = &mut am.weights[dy0 * w1..(dy1 + 1) * w1];
+                pool.install(|| {
+                    sums_slice
+                        .par_chunks_mut(w1)
+                        .zip(weights_slice.par_chunks_mut(w1))
+                        .enumerate()
+                        .for_each(|(off, (s_row, w_row))| {
+                            let dy = dy0 + off;
+                            for sy in [dy * 2, dy * 2 + 1] {
+                                if sy < row0 || sy >= row0 + take {
+                                    continue;
+                                }
+                                let row_vals = &src_band[(sy - row0) * width..][..width];
+                                for dx in dx0..dx1 {
+                                    let c0 = dx * 2;
+                                    let v0 = row_vals[c0];
+                                    if !masked(v0, nodata) {
+                                        s_row[dx] += f64::from(v0);
+                                        w_row[dx] += 1;
+                                    }
+                                    if c0 + 1 < width {
+                                        let v1 = row_vals[c0 + 1];
+                                        if !masked(v1, nodata) {
+                                            s_row[dx] += f64::from(v1);
+                                            w_row[dx] += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                });
+            }
             let produced = match lvl.down.as_mut() {
                 None => Vec::new(),
                 Some(down) => {
@@ -943,13 +1341,40 @@ impl Writer {
                     tags.push((34737, Tag::Ascii(self.geo_keys.ascii.clone())));
                 }
                 if count > 1 {
-                    tags.push((
-                        42112,
-                        Tag::Ascii(
+                    let gdal_meta = match layout.resampling {
+                        OverviewResampling::Average => {
                             "<GDALMetadata>\n  <Item name=\"resampling\" domain=\"rio_overview\">average</Item>\n</GDALMetadata>\n"
-                                .into(),
-                        ),
-                    ));
+                                .to_string()
+                        }
+                        OverviewResampling::AreaMatched => {
+                            let factors_csv = layout
+                                .factors
+                                .iter()
+                                .map(usize::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let mut xml = format!(
+                                "<GDALMetadata>\n  <Item name=\"resampling\" domain=\"rio_overview\">area_matched_mean</Item>\n  <Item name=\"overview_method\">area_matched_mean</Item>\n  <Item name=\"overview_factors\">{factors_csv}</Item>\n  <Item name=\"overview_base_valid_pixels\">{}</Item>\n",
+                                self.valid
+                            );
+                            if let Some(am) = &self.area_matched
+                                && !am.area_ratios.is_empty()
+                            {
+                                let ratios_csv = am
+                                    .area_ratios
+                                    .iter()
+                                    .map(|r| format!("{r:.6}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                xml.push_str(&format!(
+                                    "  <Item name=\"overview_area_ratios\">{ratios_csv}</Item>\n"
+                                ));
+                            }
+                            xml.push_str("</GDALMetadata>\n");
+                            xml
+                        }
+                    };
+                    tags.push((42112, Tag::Ascii(gdal_meta)));
                 }
             }
             tags.push((42113, Tag::Ascii(nodata.clone())));
@@ -1456,6 +1881,125 @@ mod tests {
             assert_eq!(error.kind(), "invalid");
         }
         assert!(Layout::new(&format(None), 0, 4, window).is_err());
+    }
+
+    #[test]
+    fn area_matched_overviews_preserve_wet_area_and_are_thread_batch_invariant() {
+        let dir = directory("area_matched");
+        let (full_w, full_h) = (77_usize, 69_usize);
+        let (row_off, col_off) = (5_usize, 7_usize);
+        let (win_w, win_h) = (61_usize, 55_usize);
+        let nodata = -9999.0_f32;
+        // Create a thin sinuous flood channel + floodplain edge where GDAL AVERAGE
+        // inflates wet area by ~1.5-2.0x, while area_matched preserves ~1.00x.
+        let mut values = vec![f32::NAN; win_w * win_h];
+        let mut base_valid = 0_usize;
+        for r in 0..win_h {
+            let center = 25.0 + 10.0 * (r as f64 / 9.0).sin();
+            for c in 0..win_w {
+                let dist = (c as f64 - center).abs();
+                if dist < 4.3 || ((r + c) % 17 == 0 && dist < 12.0) {
+                    values[r * win_w + c] = 0.5 + (r as f32) * 0.03 + (c as f32) * 0.02;
+                    base_valid += 1;
+                }
+            }
+        }
+        let fmt = FinalFormat {
+            nodata: f64::from(nodata),
+            block_size: 16,
+            zlevel: 6,
+            full_grid: Some(FullGrid {
+                width: full_w,
+                height: full_h,
+                row_offset: row_off,
+                col_offset: col_off,
+                transform: [0.0, 10.0, 0.0, full_h as f64 * 10.0, 0.0, -10.0],
+            }),
+            overview_factors: vec![2, 4, 8],
+            overview_resampling: OverviewResampling::AreaMatched,
+        };
+        let win_transform = [
+            col_off as f64 * 10.0,
+            10.0,
+            0.0,
+            (full_h - row_off) as f64 * 10.0,
+            0.0,
+            -10.0,
+        ];
+        let layout = Layout::new(&fmt, win_w, win_h, win_transform).unwrap();
+        assert!(layout.planned_bytes(4).unwrap() > 0);
+
+        let p1 = dir.join("t1_full.tif");
+        let s1 = write(&p1, &values, &layout, 26915, &pool(1)).unwrap();
+        assert_eq!(s1.valid_pixels, base_valid as u64);
+
+        // Stream with 4 threads and odd row batches (3 rows at a time) -> exact byte equality!
+        let p4 = dir.join("t4_odd_batches.tif");
+        let mut w = Writer::create(&p4, &layout, 26915).unwrap();
+        let pool4 = pool(4);
+        for chunk in values.chunks(win_w * 3) {
+            w.write_rows(chunk, &pool4).unwrap();
+        }
+        let s4 = w.finish().unwrap();
+        assert_eq!(s1, s4);
+        assert_eq!(fs::read(&p1).unwrap(), fs::read(&p4).unwrap());
+
+        // Verify GDALMetadata contains area_matched_mean and area ratios near 1.0.
+        let raw_bytes = fs::read(&p1).unwrap();
+        let ascii = String::from_utf8_lossy(&raw_bytes);
+        assert!(ascii.contains("area_matched_mean"));
+        assert!(ascii.contains("overview_area_ratios"));
+        assert!(ascii.contains(&format!(
+            "<Item name=\"overview_base_valid_pixels\">{base_valid}</Item>"
+        )));
+
+        // Verify exact area-matched wet cell count at each overview factor using direct select_area_matched.
+        let mut full_grid = vec![nodata; full_w * full_h];
+        for r in 0..win_h {
+            for c in 0..win_w {
+                let v = values[r * win_w + c];
+                if !v.is_nan() {
+                    full_grid[(row_off + r) * full_w + (col_off + c)] = v;
+                }
+            }
+        }
+        let w1 = full_w.div_ceil(2);
+        let h1 = full_h.div_ceil(2);
+        let mut sums = vec![0.0_f64; w1 * h1];
+        let mut weights = vec![0_u64; w1 * h1];
+        for r in 0..full_h {
+            for c in 0..full_w {
+                let v = full_grid[r * full_w + c];
+                if !masked(v, nodata) {
+                    let idx = (r / 2) * w1 + (c / 2);
+                    sums[idx] += f64::from(v);
+                    weights[idx] += 1;
+                }
+            }
+        }
+        let (mut cur_w, mut cur_h) = (w1, h1);
+        for (i, &factor) in [2_usize, 4, 8].iter().enumerate() {
+            if i > 0 {
+                (sums, weights, cur_w, cur_h) =
+                    reduce_sum_2x2(&sums, &weights, cur_w, cur_h).unwrap();
+            }
+            let (_keep, kept) =
+                select_area_matched(&weights, cur_w, cur_h, factor, base_valid as u64).unwrap();
+            let ratio = (kept as f64 * (factor * factor) as f64) / base_valid as f64;
+            assert!(
+                (ratio - 1.0).abs() <= 0.12,
+                "factor={factor} area ratio drifted: {ratio}"
+            );
+        }
+
+        // All-nodata area_matched succeeds cleanly with shared nodata tiles.
+        let empty = vec![f32::NAN; win_w * win_h];
+        let pe = dir.join("empty.tif");
+        let se = write(&pe, &empty, &layout, 26915, &pool4).unwrap();
+        assert_eq!(se.valid_pixels, 0);
+        assert_eq!(se.tiles, se.shared_nodata_tiles);
+
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// Opt-in single observation of writer time on a mostly empty grid.
