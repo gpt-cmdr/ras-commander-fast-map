@@ -94,7 +94,7 @@ Measured with `cargo run --release --example accel_benchmark` on `CLB08`
 | GPU Kill-Test Workload | `v0.23.0` CPU (4T) | `v0.24.0` AVX-512 (4T) | `v0.24.0` GPU (`gpu_strict`) | Speedup | Parity Receipt |
 |---|---:|---:|---:|---|---|
 | **0A: `whole_simulation`** (`1024 × 1024`, 16,384 cells, 256 times, all 3 products) | 1.2779 s | 0.7955 s | **0.3010 s** (3.0 ms compute, 18.3 ms upload, 38.3 ms readback) | **2.64×** vs. 4T AVX-512 (**4.25×** vs. `v0.23.0` 4T) | **`0 ULP`, `0` mask diffs** |
-| **0B: `derived_reduce_max`** (`1M px × 64 steps`, `D×V`, `D×V²`, Froude) | 0.5522 s | **0.0778 s** | 0.3970 s (18.9 ms compute; PCIe 3.0 upload/drain bound) | 0.42× on discrete PCIe | `0 ULP` (96-bit int Froude); `"auto"` offloads only on UMA iGPUs |
+| **0B: `derived_reduce_max`** (`1M px × 64 steps`, `D×V`, `D×V²`, Froude) | 0.5522 s | **0.0778 s** (0.1662 s cold) | 0.3970 s (18.9 ms compute; PCIe 3.0 upload/drain bound) | 0.20× vs. warm 4T AVX-512 (0.42× vs. cold) on discrete PCIe | `0 ULP` (96-bit int Froude); `"auto"` offloads only on UMA iGPUs |
 | **0C: GPU Froude ULP Audit** (`1M` samples × 64 steps, `g = 32.174`) | Exact `f64` ref | Exact `f64` AVX-512 | Plain `f32`: 257,000 1-ULP diffs; **96-bit int (`vec3<u32>`): 0 diffs** | +8% shader cost vs. plain `f32` | **100.0000% `0 ULP` exact** |
 
 ---

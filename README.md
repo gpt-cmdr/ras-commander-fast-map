@@ -376,19 +376,28 @@ Inspect the `native_final_format` capability before sending it.
 | `overview_resampling` | string, default `"average"` | `"average"` (GDAL masked mean) or `"area_matched"` (`ras2cng` wet-area-preserving mean) |
 
 The file is a single-band Float32 GeoTIFF (BigTIFF when the uncompressed levels
-could pass 4 GB) with the EPSG code (or the request's verbatim `crs_geokeys`), the grid transform, `GDAL_NODATA` and, with
-overviews, the `rio_overview` `resampling=average` item. Window pixels keep the
-product's Float32 bits; only the invalid marker, placement, tiling, compression
-and overviews differ from the LZW route. `full_grid.transform` must equal the
-request window's transform at the given offsets (same pixel size bits, offsets
-within 1e-8 pixel); it is checked from the request alone, with the writer's
-planned buffers admitted before payload reads.
+could pass 4 GB) with the EPSG code (or the request's verbatim `crs_geokeys`),
+the grid transform, `GDAL_NODATA` and, with overviews, the `rio_overview`
+metadata item (`resampling=average` for `"average"`, or
+`resampling=area_matched_mean` plus `overview_method`, `overview_factors`,
+`overview_base_valid_pixels` and `overview_area_ratios` for `"area_matched"`).
+Window pixels keep the product's Float32 bits; only the invalid marker,
+placement, tiling, compression and overviews differ from the LZW route.
+`full_grid.transform` must equal the request window's transform at the given
+offsets (same pixel size bits, offsets within 1e-8 pixel); it is checked from
+the request alone, with the writer's planned buffers admitted before payload
+reads.
 
-Overviews reproduce GDAL `AVERAGE` overviews of a nodata raster as built by
+With `"overview_resampling": "average"` (the default), overviews reproduce GDAL
+`AVERAGE` overviews of a nodata raster as built by
 `build_overviews([2, 4], average)`: each level is resampled from the level
 before it, a pixel is the binary64 weighted mean of the valid source pixels it
 covers (fractional edge weights where a level's size is odd), rounded once to
 Float32, and a valid mean equal to the nodata value moves one Float32 step.
+With `"overview_resampling": "area_matched"`, each overview level computes
+valid-pixel means and selects cells using `ras2cng`'s coverage histogram,
+4-neighbor coherence, and deterministic SplitMix64 tie-break so total wet area
+matches the base raster instead of blooming along wet/dry edges.
 Like GDAL's nodata mask, values within about four units in the last place of
 the nodata value read as nodata; a valid product value that would read as
 nodata, or is infinite, is refused instead of losing a valid pixel.
