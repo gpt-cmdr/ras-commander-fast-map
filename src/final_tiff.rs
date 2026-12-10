@@ -166,8 +166,11 @@ impl Layout {
         if self.resampling == OverviewResampling::AreaMatched && !self.factors.is_empty() {
             let w1 = self.width.div_ceil(2) as u64;
             let h1 = self.height.div_ceil(2) as u64;
-            // Quarter-size level-1 sums (f64=8B) + weights_u8 (1B) + reduction weights (u64=8B) + keep (1B).
-            let am_bytes = w1.checked_mul(h1)?.checked_mul(18)?;
+            // Peak live scratch across level-1 accumulation, tie-ranking selection, and
+            // 2x2 cascading reductions: sums (f64=8B) + weights_u8 (1B) + weights (u64=8B)
+            // + keep (1B) + worst-case tie indices (usize) + tie scores (f64=8B).
+            let per_cell = 26_u64 + std::mem::size_of::<usize>() as u64;
+            let am_bytes = w1.checked_mul(h1)?.checked_mul(per_cell)?;
             total = total.checked_add(am_bytes)?;
         }
         Some(total)

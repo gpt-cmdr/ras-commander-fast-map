@@ -1637,37 +1637,6 @@ fn run_internal(
                 .ok_or_else(|| MapError::Budget("sloping parallel decoder plan overflow".into()))?,
         )
         .ok_or_else(|| MapError::Budget("sloping decoder plan overflow".into()))?;
-    let (gpu_admitted, gpu_budget, gpu_fallback) = if !req.accelerator.is_cpu_only() {
-        if !req.reduce_max || req.derived_products.is_empty() {
-            if req.accelerator == crate::gpu::Accelerator::GpuStrict {
-                return Err(MapError::Unsupported(
-                    "gpu_strict in sloping requires reduce_max with derived_products".into(),
-                ));
-            }
-            (
-                false,
-                0,
-                Some("sloping GPU path accelerates reduce_max derived_products only".into()),
-            )
-        } else {
-            let gpu_est = (count as u64)
-                .saturating_mul((2 + req.derived_products.len().max(1) as u64) * 4)
-                .saturating_add(65536);
-            crate::gpu::admit_budget(
-                req.accelerator,
-                req.gpu_budget_bytes,
-                req.max_working_bytes,
-                admitted,
-                gpu_est,
-                // Kill-Test 0B: per-step PCIe pixel upload is slower than fused AVX-512 CPU
-                // on discrete GPUs, so `auto` offloads only on UMA shared-memory iGPUs.
-                crate::gpu::is_uma() && count >= 131_072 && req.profiles.len() >= 8,
-            )?
-        }
-    } else {
-        (false, 0, None)
-    };
-    let _ = (gpu_admitted, gpu_budget);
     // Retain the serial plan. Each additional slot conservatively reserves
     // output/work arrays and the existing full geometry/hydraulic allowance.
     // This is planned admission, not an OS-enforced RSS limit.
@@ -1744,6 +1713,39 @@ fn run_internal(
         admitted,
         additional,
     )?;
+    // Admit GPU against the finalized CPU plan (including velocity, reduction,
+    // shear, and concurrent profile slots) so UMA headroom is never double-spent.
+    let (gpu_admitted, gpu_budget, gpu_fallback) = if !req.accelerator.is_cpu_only() {
+        if !req.reduce_max || req.derived_products.is_empty() {
+            if req.accelerator == crate::gpu::Accelerator::GpuStrict {
+                return Err(MapError::Unsupported(
+                    "gpu_strict in sloping requires reduce_max with derived_products".into(),
+                ));
+            }
+            (
+                false,
+                0,
+                Some("sloping GPU path accelerates reduce_max derived_products only".into()),
+            )
+        } else {
+            let gpu_est = (count as u64)
+                .saturating_mul((2 + req.derived_products.len().max(1) as u64) * 4)
+                .saturating_add(65536);
+            crate::gpu::admit_budget(
+                req.accelerator,
+                req.gpu_budget_bytes,
+                req.max_working_bytes,
+                admitted,
+                gpu_est,
+                // Kill-Test 0B: per-step PCIe pixel upload is slower than fused AVX-512 CPU
+                // on discrete GPUs, so `auto` offloads only on UMA shared-memory iGPUs.
+                crate::gpu::is_uma() && count >= 131_072 && req.profiles.len() >= 8,
+            )?
+        }
+    } else {
+        (false, 0, None)
+    };
+    let _ = (gpu_admitted, gpu_budget);
     // Release an incompatible previous model only now that this request is
     // admitted, so a terrain or budget refusal above keeps it for the next
     // compatible request. A staged subset loaded under the same key (a hash

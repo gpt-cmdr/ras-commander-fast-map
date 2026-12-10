@@ -14,6 +14,14 @@
 //! window as the 2D cells. Layouts whose native ordering is not qualified are
 //! refused rather than guessed: a storage-area pixel that is also owned by a
 //! 2D cell, or a pixel inside two storage areas.
+//!
+//! The parallel scanline polygon rasterizer below adapts the ring normalization
+//! and edge-crossing scanline walk from `terrio::ops::rasterize` (CLB fork
+//! 0.10.0, derived from GDAL v3.13.3 `alg/llrasterize.cpp`):
+//! - SPDX-FileCopyrightText: Copyright (c) 2000, 2005, Frank Warmerdam <warmerdam@pobox.com>
+//! - SPDX-FileCopyrightText: Copyright (c) 2008-2015, Even Rouault <even dot rouault at spatialys dot com>
+//! - SPDX-FileCopyrightText: Copyright (c) 2026 Qiusheng Wu and Terrio contributors
+//! - SPDX-License-Identifier: MIT
 use crate::{MapError, terrain::NativeTerrain};
 use rayon::prelude::*;
 use std::path::Path;
@@ -395,6 +403,41 @@ fn block_row_ranges(
     ranges
 }
 
+/// Bounded concurrency gate so parallel terrain tile readers never pin more
+/// decoded tiles simultaneously than the fixed tile cache can hold.
+pub(crate) struct ReadSlots {
+    state: std::sync::Mutex<usize>,
+    ready: std::sync::Condvar,
+}
+
+pub(crate) struct ReadSlotGuard<'a>(&'a ReadSlots);
+
+impl Drop for ReadSlotGuard<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.0.state.lock().unwrap();
+        *avail += 1;
+        self.0.ready.notify_one();
+    }
+}
+
+impl ReadSlots {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(limit.max(1)),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> ReadSlotGuard<'_> {
+        let mut avail = self.state.lock().unwrap();
+        while *avail == 0 {
+            avail = self.ready.wait(avail).unwrap();
+        }
+        *avail -= 1;
+        ReadSlotGuard(self)
+    }
+}
+
 fn fill_block_row_ground(
     pixels: &[usize],
     ground: &mut [f32],
@@ -404,7 +447,6 @@ fn fill_block_row_ground(
 ) -> Result<(), MapError> {
     let [col, row, width, _] = window;
     let (bw, _) = terrain.block;
-    // Collect distinct block columns touched by this block row without sorting all pixels.
     let mut min_bx = usize::MAX;
     let mut max_bx = 0_usize;
     for &p in pixels {
@@ -416,26 +458,33 @@ fn fill_block_row_ground(
         return Ok(());
     }
     let span = max_bx - min_bx + 1;
-    let mut cached: Vec<Option<(terrio::Window, std::sync::Arc<[f32]>)>> = vec![None; span];
-    for (&p, g_slot) in pixels.iter().zip(ground.iter_mut()) {
-        let r = row + p / width;
-        let c = col + p % width;
-        let bx = c / bw;
-        let entry = &mut cached[bx - min_bx];
-        let (win, block) = match entry {
-            Some(pair) => pair,
-            None => {
-                let blk = terrain.get_block(bx, by)?;
-                let win = terrain.block_window(bx, by);
-                entry.insert((win, blk))
-            }
-        };
-        if let Some(value) = terrain.classify(block[(r - win.y) * win.width + c - win.x]) {
-            if !value.is_finite() {
-                return Err(MapError::Terrain("nonfinite storage-area terrain".into()));
-            }
-            *g_slot = value as f32;
+    // Group block-row pixel indices by block column so each decoded tile is
+    // filled and immediately released before loading the next tile (at most one
+    // tile pinned per active worker).
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); span];
+    for (idx, &p) in pixels.iter().enumerate() {
+        let bx = (col + p % width) / bw;
+        buckets[bx - min_bx].push(idx);
+    }
+    for (rel_bx, indices) in buckets.into_iter().enumerate() {
+        if indices.is_empty() {
+            continue;
         }
+        let bx = min_bx + rel_bx;
+        let block = terrain.get_block(bx, by)?;
+        let win = terrain.block_window(bx, by);
+        for idx in indices {
+            let p = pixels[idx];
+            let r = row + p / width;
+            let c = col + p % width;
+            if let Some(value) = terrain.classify(block[(r - win.y) * win.width + c - win.x]) {
+                if !value.is_finite() {
+                    return Err(MapError::Terrain("nonfinite storage-area terrain".into()));
+                }
+                ground[idx] = value as f32;
+            }
+        }
+        drop(block);
     }
     Ok(())
 }
@@ -461,13 +510,18 @@ pub fn read_ground(
     Ok(())
 }
 
-/// Parallel version of [`read_ground`] decoding terrain block rows on `pool`.
+/// Parallel version of [`read_ground`] decoding terrain block rows on `pool`,
+/// bounding concurrent tile loads to the terrain cache's capacity.
 pub fn read_ground_in_pool(
     pixels: &mut StorageAreaPixels,
     terrain: &NativeTerrain,
     window: [usize; 4],
     pool: &rayon::ThreadPool,
 ) -> Result<(), MapError> {
+    let concurrency = terrain.read_concurrency(pool.current_num_threads());
+    if concurrency <= 1 {
+        return read_ground(pixels, terrain, window);
+    }
     let [_, row, width, _] = window;
     let (_, bh) = terrain.block;
     let ranges = block_row_ranges(&pixels.pixels, row, width, bh);
@@ -481,10 +535,12 @@ pub fn read_ground_in_pool(
         cursor = end;
         tasks.push((by, &pixels.pixels[start..end], slice));
     }
+    let slots = ReadSlots::new(concurrency);
     pool.install(|| {
-        tasks
-            .into_par_iter()
-            .try_for_each(|(by, pix, gnd)| fill_block_row_ground(pix, gnd, terrain, window, by))
+        tasks.into_par_iter().try_for_each(|(by, pix, gnd)| {
+            let _guard = slots.acquire();
+            fill_block_row_ground(pix, gnd, terrain, window, by)
+        })
     })
 }
 

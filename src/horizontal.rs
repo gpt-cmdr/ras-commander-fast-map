@@ -212,6 +212,12 @@ pub(crate) fn evaluate_for_test(
 /// Receives the prepared window once, then each profile's raw values in
 /// request order, instead of rendered products being delivered.
 pub(crate) trait Consumer: Send {
+    /// Called after horizontal CPU admission (`horizontal_cpu_bytes`) and
+    /// before any pixel reads or directory creation, so the consumer can
+    /// finalize combined UMA GPU admission against the full CPU plan.
+    fn admit_horizontal_plan(&mut self, _horizontal_cpu_bytes: u64) -> Result<(), MapError> {
+        Ok(())
+    }
     /// Window ownership (0 = none, else cell position + 1) and terrain
     /// (NaN = nodata), after AOI masking, and the storage-area pixels when the
     /// request has storage areas.
@@ -303,24 +309,6 @@ pub(crate) fn run_with(
             "horizontal array plan exceeds budget".into(),
         ));
     }
-    let gpu_est_bytes = (count as u64)
-        .saturating_mul(16)
-        .saturating_add((req.cell_count.max(1) as u64) * 4)
-        .saturating_add(65536);
-    let (gpu_admitted, gpu_budget, gpu_fallback) =
-        if consumer.is_none() && !req.accelerator.is_cpu_only() {
-            crate::gpu::admit_budget(
-                req.accelerator,
-                req.gpu_budget_bytes,
-                req.max_working_bytes,
-                planned,
-                gpu_est_bytes,
-                count >= 262_144 && req.profiles.len() >= 4,
-            )?
-        } else {
-            (false, 0, None)
-        };
-    let _ = (gpu_admitted, gpu_budget);
     let terrain_path = model::resolve(base, &req.terrain);
     let terrain = NativeTerrain::open_crs(
         terrain_path
@@ -361,6 +349,11 @@ pub(crate) fn run_with(
     let geometry_plan = geometry_bytes
         .checked_mul(12)
         .ok_or_else(|| MapError::Budget("geometry size overflow".into()))?;
+    let read_concurrency = terrain.read_concurrency(req.threads);
+    let decoder_transient = terrain
+        .decoder_transient_bytes_per_load()
+        .checked_mul(read_concurrency as u64)
+        .ok_or_else(|| MapError::Budget("terrain transient size overflow".into()))?;
     let admitted = planned
         .checked_add(geometry_plan)
         .ok_or_else(|| MapError::Budget("geometry plan overflow".into()))?
@@ -372,13 +365,35 @@ pub(crate) fn run_with(
             req.threads,
         )?)
         .ok_or_else(|| MapError::Budget("AOI plan overflow".into()))?
-        .checked_add(terrain.decoder_transient_bytes_per_load())
+        .checked_add(decoder_transient)
         .ok_or_else(|| MapError::Budget("terrain transient size overflow".into()))?;
     if admitted > req.max_working_bytes {
         return Err(MapError::Budget(
             "terrain decode plan exceeds budget".into(),
         ));
     }
+    let cell_table_bytes = (req.cell_count.max(1) as u64).saturating_mul(4);
+    let gpu_est_bytes = (count as u64)
+        .saturating_mul(16)
+        .saturating_add(cell_table_bytes)
+        .saturating_add(65536);
+    let (gpu_admitted, gpu_budget, gpu_fallback) = if let Some(c) = consumer.as_deref_mut() {
+        c.admit_horizontal_plan(admitted)?;
+        (false, 0, None)
+    } else if !req.accelerator.is_cpu_only() {
+        crate::gpu::admit_budget_with_binding(
+            req.accelerator,
+            req.gpu_budget_bytes,
+            req.max_working_bytes,
+            admitted,
+            gpu_est_bytes,
+            cell_table_bytes,
+            count >= 262_144 && req.profiles.len() >= 4,
+        )?
+    } else {
+        (false, 0, None)
+    };
+    let _ = (gpu_admitted, gpu_budget);
     // Check all lengths before reading pixel arrays.
     let owner_path = model::resolve(base, &req.owner_file);
     if req.geometry_file.is_some() == !req.owner_file.is_empty()
@@ -492,33 +507,42 @@ pub(crate) fn run_with(
                 stripes.push((row + offset, dest));
                 offset += rows;
             }
-            pool.install(|| {
-                stripes
-                    .into_par_iter()
-                    .try_for_each(|(first, dest)| -> Result<(), MapError> {
-                        let last = first + dest.len() / width;
-                        for by in first / bh..=(last - 1) / bh {
-                            for bx in col / bw..=(col + width - 1) / bw {
-                                let block = terrain.get_block(bx, by)?;
-                                let win = terrain.block_window(bx, by);
-                                for r in first.max(win.y)..last.min(win.y + win.height) {
-                                    for c in col.max(win.x)..(col + width).min(win.x + win.width) {
-                                        let v = block[(r - win.y) * win.width + c - win.x];
-                                        if let Some(value) = terrain.classify(v) {
-                                            if !value.is_finite() {
-                                                return Err(MapError::Terrain(
-                                                    "unmasked infinite terrain".into(),
-                                                ));
-                                            }
-                                            dest[(r - first) * width + c - col] = value as f32;
-                                        }
+            let read_stripe = |(first, dest): (usize, &mut [f32])| -> Result<(), MapError> {
+                let last = first + dest.len() / width;
+                for by in first / bh..=(last - 1) / bh {
+                    for bx in col / bw..=(col + width - 1) / bw {
+                        let block = terrain.get_block(bx, by)?;
+                        let win = terrain.block_window(bx, by);
+                        for r in first.max(win.y)..last.min(win.y + win.height) {
+                            for c in col.max(win.x)..(col + width).min(win.x + win.width) {
+                                let v = block[(r - win.y) * win.width + c - win.x];
+                                if let Some(value) = terrain.classify(v) {
+                                    if !value.is_finite() {
+                                        return Err(MapError::Terrain(
+                                            "unmasked infinite terrain".into(),
+                                        ));
                                     }
+                                    dest[(r - first) * width + c - col] = value as f32;
                                 }
                             }
                         }
-                        Ok(())
+                    }
+                }
+                Ok(())
+            };
+            if read_concurrency <= 1 {
+                for stripe in stripes {
+                    read_stripe(stripe)?;
+                }
+            } else {
+                let slots = crate::storage_area::ReadSlots::new(read_concurrency);
+                pool.install(|| {
+                    stripes.into_par_iter().try_for_each(|stripe| {
+                        let _guard = slots.acquire();
+                        read_stripe(stripe)
                     })
-            })?;
+                })?;
+            }
             report["terrain_prepare_seconds"] = terrain_started.elapsed().as_secs_f64().into();
             let storage_pixels = req
                 .storage_areas_file

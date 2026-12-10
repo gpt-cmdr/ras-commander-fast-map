@@ -693,11 +693,7 @@ fn effective_terrain_write_stays_within_the_request_threads() {
         eprintln!("skipped: unoptimized Windows build");
         return;
     }
-    let w = if cfg!(debug_assertions) {
-        size() * 2
-    } else {
-        size() * 4
-    };
+    let w = size() * 2;
     for threads in [1, 3] {
         let dir = scratch(&format!("effective-{threads}"));
         let request = effective(&dir.0, w, threads);

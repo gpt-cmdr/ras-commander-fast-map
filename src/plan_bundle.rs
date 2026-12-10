@@ -416,7 +416,19 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
     let cache = 64_u64 << 20;
     let base_per_pixel: u64 = 16 // owner(4) + ground(4) + depth(4) + wse(4)
         + if want_vel || !derived_names.is_empty() { 4 } else { 0 }
-        + if need_derived_max { (derived_names.len() as u64) * 4 } else { 0 }
+        + if (want_vel || !derived_names.is_empty())
+            && req.velocity_depth == VelocityDepth::Horizontal
+        {
+            4
+        } else {
+            0
+        }
+        + if !derived_names.is_empty() {
+            (derived_names.len() as u64) * 4
+        } else {
+            0
+        }
+        + if need_ws { 1 } else { 0 }
         + if has_storage { 28 } else { 0 };
     let mut planned = (count as u64)
         .checked_mul(base_per_pixel)
@@ -548,56 +560,87 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
 
     let ter_tick = Instant::now();
     let mut ground = vec![sloping::NODATA; count];
+    // Preserve exact terrain validity independently of `sloping::NODATA` so
+    // valid elevations equal to -9999.0 remain valid in whole-simulation.
+    let mut ground_valid = if need_ws {
+        vec![0_u8; count]
+    } else {
+        Vec::new()
+    };
     let (bw, bh) = terrain.block;
+    let read_concurrency = terrain.read_concurrency(req.threads);
     let mut remaining = ground.as_mut_slice();
+    let mut valid_remaining = ground_valid.as_mut_slice();
     let mut stripes = Vec::new();
     for (offset, rows) in source_row_stripes(row, height, bh) {
-        let (dest, rest) = remaining.split_at_mut(rows * width);
+        let len = rows * width;
+        let (dest, rest) = remaining.split_at_mut(len);
         remaining = rest;
-        stripes.push((row + offset, dest));
+        let vdest = if need_ws {
+            let (vd, vr) = valid_remaining.split_at_mut(len);
+            valid_remaining = vr;
+            vd
+        } else {
+            &mut []
+        };
+        stripes.push((row + offset, dest, vdest));
     }
-    pool.install(|| {
-        stripes
-            .into_par_iter()
-            .try_for_each(|(first, dest)| -> Result<(), MapError> {
-                let last = first + dest.len() / width;
-                for by in first / bh..=(last - 1) / bh {
-                    for bx in col / bw..=(col + width - 1) / bw {
-                        let win = terrain.block_window(bx, by);
-                        let r0 = first.max(win.y);
-                        let r1 = last.min(win.y + win.height);
-                        let c0 = col.max(win.x);
-                        let c1 = (col + width).min(win.x + win.width);
-                        if !(r0..r1).any(|r| {
-                            owner[(r - row) * width + c0 - col..(r - row) * width + c1 - col]
-                                .iter()
-                                .any(|&lbl| lbl != 0)
-                        }) {
-                            continue;
-                        }
-                        let block = terrain.get_block(bx, by)?;
-                        for r in r0..r1 {
-                            for c in c0..c1 {
-                                if owner[(r - row) * width + c - col] == 0 {
-                                    continue;
+    let read_stripe =
+        |(first, dest, vdest): (usize, &mut [f32], &mut [u8])| -> Result<(), MapError> {
+            let last = first + dest.len() / width;
+            for by in first / bh..=(last - 1) / bh {
+                for bx in col / bw..=(col + width - 1) / bw {
+                    let win = terrain.block_window(bx, by);
+                    let r0 = first.max(win.y);
+                    let r1 = last.min(win.y + win.height);
+                    let c0 = col.max(win.x);
+                    let c1 = (col + width).min(win.x + win.width);
+                    if !(r0..r1).any(|r| {
+                        owner[(r - row) * width + c0 - col..(r - row) * width + c1 - col]
+                            .iter()
+                            .any(|&lbl| lbl != 0)
+                    }) {
+                        continue;
+                    }
+                    let block = terrain.get_block(bx, by)?;
+                    for r in r0..r1 {
+                        for c in c0..c1 {
+                            if owner[(r - row) * width + c - col] == 0 {
+                                continue;
+                            }
+                            if let Some(val) =
+                                terrain.classify(block[(r - win.y) * win.width + c - win.x])
+                            {
+                                if !val.is_finite() {
+                                    return Err(MapError::Terrain(
+                                        "nonfinite plan-bundle terrain".into(),
+                                    ));
                                 }
-                                if let Some(val) =
-                                    terrain.classify(block[(r - win.y) * win.width + c - win.x])
-                                {
-                                    if !val.is_finite() {
-                                        return Err(MapError::Terrain(
-                                            "nonfinite plan-bundle terrain".into(),
-                                        ));
-                                    }
-                                    dest[(r - first) * width + c - col] = val as f32;
+                                let idx = (r - first) * width + c - col;
+                                dest[idx] = val as f32;
+                                if !vdest.is_empty() {
+                                    vdest[idx] = 1;
                                 }
                             }
                         }
                     }
                 }
-                Ok(())
+            }
+            Ok(())
+        };
+    if read_concurrency <= 1 {
+        for stripe in stripes {
+            read_stripe(stripe)?;
+        }
+    } else {
+        let slots = crate::storage_area::ReadSlots::new(read_concurrency);
+        pool.install(|| {
+            stripes.into_par_iter().try_for_each(|stripe| {
+                let _guard = slots.acquire();
+                read_stripe(stripe)
             })
-    })?;
+        })?;
+    }
     let terrain_prepare_seconds = ter_tick.elapsed().as_secs_f64();
 
     let storage_tick = Instant::now();
@@ -632,17 +675,17 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
         owner_cells: &req.owner_cells,
     };
     let weight_budget = (32_u64 << 20).min(req.max_working_bytes.saturating_sub(planned));
-    let weights = if weight_budget > 0 && req.options.render_mode != sloping::RenderMode::WithFaces
-    {
-        Some(sloping::PixelWeights::prepare(
-            &stencils,
-            &window,
-            weight_budget as usize,
-            &pool,
-        )?)
-    } else {
-        None
-    };
+    let mut weights =
+        if weight_budget > 0 && req.options.render_mode != sloping::RenderMode::WithFaces {
+            Some(sloping::PixelWeights::prepare(
+                &stencils,
+                &window,
+                weight_budget as usize,
+                &pool,
+            )?)
+        } else {
+            None
+        };
 
     // Create output directory now that all inputs, terrain, ownership, and budgets are validated.
     fs::create_dir(out)?;
@@ -811,19 +854,24 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
         }
     }
     let max_profile_seconds = max_tick.elapsed().as_secs_f64();
+    // Release the pixel-weight cache early when no later stage reuses it, and
+    // charge its actual bytes to subsequent GPU admission when kept resident.
+    if !need_derived_max {
+        weights = None;
+    }
+    let resident_cpu = planned.saturating_add(weights.as_ref().map_or(0, |w| w.bytes() as u64));
 
     // --- Stage 3: Whole-simulation products on resident owner/ground/storage ---
     let ws_tick = Instant::now();
     let mut ws_meta = Value::Null;
     if need_ws {
-        // Convert sloping::NODATA (-9999.0) back to f32::NAN for horizontal/whole_simulation plot contract.
         let mut ws_ground = vec![f32::NAN; count];
         pool.install(|| {
             ws_ground
                 .par_iter_mut()
-                .zip(ground.par_iter())
-                .for_each(|(dst, &g)| {
-                    if g != sloping::NODATA && g.is_finite() {
+                .zip(ground.par_iter().zip(ground_valid.par_iter()))
+                .for_each(|(dst, (&g, &valid))| {
+                    if valid != 0 {
                         *dst = g;
                     }
                 });
@@ -847,7 +895,7 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
             req.threshold,
             &ws_products,
             req.max_working_bytes,
-            planned,
+            resident_cpu,
             req.accelerator,
             req.gpu_budget_bytes,
             &pool,
@@ -919,7 +967,7 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
                 req.accelerator,
                 req.gpu_budget_bytes,
                 req.max_working_bytes,
-                planned,
+                resident_cpu,
                 gpu_est,
                 crate::gpu::is_uma() && count >= 131_072 && req.timesteps.len() >= 8,
             )?

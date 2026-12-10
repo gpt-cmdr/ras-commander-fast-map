@@ -325,6 +325,10 @@ struct Accumulator {
     /// Bytes the extrema may still use (duration only).
     extrema_budget: u64,
     accelerator: crate::gpu::Accelerator,
+    gpu_budget_requested: Option<u64>,
+    max_working_bytes: u64,
+    base_cpu_bytes: u64,
+    window_pixels: usize,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     gpu_admitted: bool,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
@@ -342,6 +346,37 @@ struct Accumulator {
 }
 
 impl horizontal::Consumer for Accumulator {
+    fn admit_horizontal_plan(&mut self, horizontal_cpu_bytes: u64) -> Result<(), MapError> {
+        if self.accelerator.is_cpu_only() {
+            return Ok(());
+        }
+        let stride = (self.n_cells + self.n_storage).max(1) as u64;
+        let gate_bytes = (self.n_cells.max(1) as u64).saturating_mul(4);
+        let one_step_bytes = stride.saturating_mul(4);
+        let gpu_est_bytes = (self.window_pixels as u64)
+            .saturating_mul(24)
+            .saturating_add(gate_bytes)
+            .saturating_add(
+                stride
+                    .saturating_mul(self.n_times.min(32) as u64)
+                    .saturating_mul(4),
+            )
+            .saturating_add(65536);
+        let (admitted, budget, fallback) = crate::gpu::admit_budget_with_binding(
+            self.accelerator,
+            self.gpu_budget_requested,
+            self.max_working_bytes,
+            self.base_cpu_bytes.saturating_add(horizontal_cpu_bytes),
+            gpu_est_bytes,
+            gate_bytes.max(one_step_bytes),
+            self.window_pixels >= 16_384 && self.n_times >= 16,
+        )?;
+        self.gpu_admitted = admitted;
+        self.gpu_budget = budget;
+        self.gpu_fallback = fallback;
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         owner: &[u32],
@@ -576,7 +611,7 @@ where
     let series = (n_cells as u64)
         .checked_add(n_storage as u64)
         .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
-    let extrema_budget = if duration {
+    let (reserve, extrema_budget) = if duration {
         let per_cell = std::mem::size_of::<Extrema>() as u64;
         let floor = series
             .checked_mul(per_cell + 16)
@@ -588,23 +623,29 @@ where
         if reserve < floor {
             return Err(MapError::Budget("duration extrema exceed budget".into()));
         }
-        reserve - floor
+        (reserve, reserve - floor)
     } else {
-        0
+        (0, 0)
     };
     let stride = (n_cells + n_storage).max(1) as u64;
+    let gate_bytes = (n_cells.max(1) as u64).saturating_mul(4);
+    let one_step_bytes = stride.saturating_mul(4);
     let gpu_est_bytes = (count as u64)
         .saturating_mul(24)
-        .saturating_add((n_cells.max(1) as u64) * 4)
+        .saturating_add(gate_bytes)
         .saturating_add(stride.saturating_mul(n.min(32) as u64).saturating_mul(4))
         .saturating_add(65536);
+    let total_cpu_plan = cpu_planned_bytes
+        .saturating_add(own)
+        .saturating_add(reserve);
     let (gpu_admitted, gpu_budget, gpu_fallback) = if !accelerator.is_cpu_only() {
-        crate::gpu::admit_budget(
+        crate::gpu::admit_budget_with_binding(
             accelerator,
             gpu_budget_bytes,
             max_working_bytes,
-            cpu_planned_bytes.saturating_add(own),
+            total_cpu_plan,
             gpu_est_bytes,
+            gate_bytes.max(one_step_bytes),
             count >= 16_384 && n >= 16,
         )?
     } else {
@@ -779,24 +820,6 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
         h.accelerator
     };
     let effective_gpu_budget = req.gpu_budget_bytes.or(h.gpu_budget_bytes);
-    let stride = (h.cell_count + h.storage_area_count).max(1) as u64;
-    let gpu_est_bytes = (count as u64)
-        .saturating_mul(24)
-        .saturating_add((h.cell_count.max(1) as u64) * 4)
-        .saturating_add(stride.saturating_mul(n.min(32) as u64).saturating_mul(4))
-        .saturating_add(65536);
-    let (gpu_admitted, gpu_budget, gpu_fallback) = if !effective_accel.is_cpu_only() {
-        crate::gpu::admit_budget(
-            effective_accel,
-            effective_gpu_budget,
-            h.max_working_bytes,
-            own.saturating_add(reserve),
-            gpu_est_bytes,
-            count >= 16_384 && n >= 16,
-        )?
-    } else {
-        (false, 0, None)
-    };
     let horizontal_req = horizontal::Request {
         max_working_bytes: budget - reserve,
         accelerator: crate::gpu::Accelerator::Cpu,
@@ -813,9 +836,10 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
         },
         extrema_budget,
         accelerator: effective_accel,
-        gpu_admitted,
-        gpu_budget,
-        gpu_fallback,
+        gpu_budget_requested: effective_gpu_budget,
+        max_working_bytes: h.max_working_bytes,
+        base_cpu_bytes: own.saturating_add(reserve),
+        window_pixels: count,
         n_cells: h.cell_count,
         n_storage: h.storage_area_count,
         n_times: n,

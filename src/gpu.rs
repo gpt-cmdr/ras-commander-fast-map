@@ -104,6 +104,29 @@ pub fn admit_budget(
     needed_gpu_bytes: u64,
     min_auto_work: bool,
 ) -> Result<(bool, u64, Option<String>), MapError> {
+    admit_budget_with_binding(
+        requested,
+        gpu_budget_bytes,
+        max_working_bytes,
+        cpu_planned_bytes,
+        needed_gpu_bytes,
+        0,
+        min_auto_work,
+    )
+}
+
+/// Like [`admit_budget`], also validating that the largest unsplit storage
+/// buffer binding (`max_single_binding_bytes`) fits the device's
+/// `max_storage_buffer_binding_size` limit before admitting the GPU path.
+pub fn admit_budget_with_binding(
+    requested: Accelerator,
+    gpu_budget_bytes: Option<u64>,
+    max_working_bytes: u64,
+    cpu_planned_bytes: u64,
+    needed_gpu_bytes: u64,
+    max_single_binding_bytes: u64,
+    min_auto_work: bool,
+) -> Result<(bool, u64, Option<String>), MapError> {
     if requested.is_cpu_only() {
         return Ok((false, 0, None));
     }
@@ -126,6 +149,7 @@ pub fn admit_budget(
             max_working_bytes,
             cpu_planned_bytes,
             needed_gpu_bytes,
+            max_single_binding_bytes,
             min_auto_work,
         );
         reject(
@@ -145,6 +169,15 @@ pub fn admit_budget(
                 0,
                 Some("workload below auto GPU break-even threshold".into()),
             ));
+        }
+        let max_binding = ctx.limits.max_storage_buffer_binding_size;
+        if max_single_binding_bytes > max_binding {
+            return reject(
+                format!(
+                    "GPU storage buffer binding ({max_single_binding_bytes} B) exceeds device limit ({max_binding} B)"
+                ),
+                false,
+            );
         }
         let is_uma = ctx.is_uma();
         let effective_budget = if is_uma {
@@ -317,6 +350,12 @@ mod gpu_impl {
         }
 
         let adapter_limits = adapter.limits();
+        if adapter_limits.max_storage_buffers_per_shader_stage < 6 {
+            return Err(format!(
+                "adapter '{}' exposes only {} storage buffers per shader stage (need at least 6)",
+                info.name, adapter_limits.max_storage_buffers_per_shader_stage
+            ));
+        }
         let required_limits = wgpu::Limits {
             max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
             max_buffer_size: adapter_limits.max_buffer_size,
@@ -337,6 +376,7 @@ mod gpu_impl {
         .map_err(|e| format!("request_device failed: {e}"))?;
 
         let limits = device.limits();
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
         let whole_sim_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("whole_sim_wgsl"),
@@ -392,6 +432,10 @@ mod gpu_impl {
                 compilation_options: Default::default(),
                 cache: None,
             });
+
+        if let Some(err) = pollster::block_on(validation_scope.pop()) {
+            return Err(format!("GPU pipeline validation failed: {err}"));
+        }
 
         Ok(GpuContext {
             device,
@@ -630,10 +674,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let n_mapped = source.len();
             assert_eq!(n_mapped, ground.len());
             let stride = (n_cells + n_storage).max(1);
-            let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
-            let max_batch_by_binding = (max_binding / (stride * 4)).max(1);
+            let max_binding = ctx.limits.max_storage_buffer_binding_size;
+            let gate_bytes = (gate.len().max(1) as u64).saturating_mul(4);
+            let one_step_bytes = (stride as u64).saturating_mul(4);
+            if gate_bytes > max_binding || one_step_bytes > max_binding {
+                return Err(MapError::Unsupported(format!(
+                    "whole-simulation GPU binding ({} B) exceeds device limit ({max_binding} B)",
+                    gate_bytes.max(one_step_bytes)
+                )));
+            }
+            let max_batch_by_binding = (max_binding / one_step_bytes) as usize;
             let batch_cap = n_times.clamp(1, 32).min(max_batch_by_binding);
-            let slab_cap = (max_binding / 16).clamp(1, DEFAULT_MAX_SLAB_PIXELS);
+            let slab_cap = ((max_binding / 16) as usize).clamp(1, DEFAULT_MAX_SLAB_PIXELS);
 
             let upload_start = Instant::now();
             let mut source_packed = Vec::with_capacity(n_mapped);
@@ -746,16 +798,30 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             if self.n_mapped == 0 {
                 return Ok(());
             }
+            if values.len() != self.n_cells {
+                return Err(MapError::Invalid(
+                    "whole-simulation GPU cell count mismatch".into(),
+                ));
+            }
+            match storage {
+                Some(levels) if levels.len() != self.n_storage => {
+                    return Err(MapError::Invalid(
+                        "storage-area profile values length mismatch".into(),
+                    ));
+                }
+                None if self.n_storage > 0 => {
+                    return Err(MapError::Internal(
+                        "storage-area profile values missing".into(),
+                    ));
+                }
+                _ => {}
+            }
             if self.batch_len == 0 {
                 self.batch_base_pos = position as u32;
             }
             self.batch_host.extend_from_slice(values);
             if let Some(levels) = storage {
                 self.batch_host.extend_from_slice(levels);
-            } else if self.n_storage > 0 {
-                return Err(MapError::Internal(
-                    "storage-area profile values missing".into(),
-                ));
             }
             if self.n_cells + self.n_storage == 0 {
                 self.batch_host.push(0.0);
@@ -1269,8 +1335,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
 
-            let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
-            let slab_cap = (max_binding / 4).clamp(1, DEFAULT_MAX_SLAB_PIXELS * 2);
+            let max_binding = ctx.limits.max_storage_buffer_binding_size;
+            let slab_cap = ((max_binding / 4) as usize).clamp(1, DEFAULT_MAX_SLAB_PIXELS * 2);
             let t_up = Instant::now();
             let mut slabs = Vec::new();
             let mut offset = 0;
@@ -1596,8 +1662,14 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             let ctx = context().map_err(MapError::Unsupported)?;
             let n_pixels = owner.len();
             assert_eq!(n_pixels, ground.len());
-            let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
-            let slab_cap = (max_binding / 4).clamp(1, DEFAULT_MAX_SLAB_PIXELS * 2);
+            let max_binding = ctx.limits.max_storage_buffer_binding_size;
+            let values_bytes = (n_cells.max(1) as u64).saturating_mul(4);
+            if values_bytes > max_binding {
+                return Err(MapError::Unsupported(format!(
+                    "horizontal GPU cell table ({values_bytes} B) exceeds device binding limit ({max_binding} B)"
+                )));
+            }
+            let slab_cap = ((max_binding / 4) as usize).clamp(1, DEFAULT_MAX_SLAB_PIXELS * 2);
 
             let t_up = Instant::now();
             let mut slabs = Vec::new();

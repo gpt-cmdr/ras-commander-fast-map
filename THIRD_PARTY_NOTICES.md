@@ -29,6 +29,13 @@ data; their MIT/Apache notices are retained in `licenses/`.
 The engine does not link GDAL. The surrounding Python workflow
 continues to use rasterio and its raster stack for preparation and file output.
 
+The parallel storage-area polygon rasterizer in `src/storage_area.rs` adapts the
+ring normalization and scanline edge-walk algorithm from `terrio::ops::rasterize`
+(CLB fork 0.10.0, derived from GDAL v3.13.3 `alg/llrasterize.cpp`), retaining
+the MIT license and copyright notices of Frank Warmerdam (2000, 2005), Even
+Rouault (2008-2015), and Qiusheng Wu and Terrio contributors (2026) in
+`src/storage_area.rs` and `licenses/dependencies/terrio-0.10.0/`.
+
 The opt-in final delivery GeoTIFF writer is this project's own code. Its tile
 compression uses `flate2` with the pure-Rust `zlib-rs` backend. Its overview
 arithmetic reimplements the masked `AVERAGE` rule of GDAL's
