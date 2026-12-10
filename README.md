@@ -33,11 +33,16 @@ mapping at speeds that support real-time, life-saving flood forecasting.
 Three-warm-sample alternating medians on `CLB08` (Intel Core i9-11900KF, 4 CPUs
 pinned for both HEC-RAS `7.0.1` `RasMap.store_all_maps` and `ras-commander
 0.126.0` `RasFim`, fresh native PostProcessing cache per run, `sloping` render
-mode) on the official **BaldEagleCrkMulti2D** 20-ft model (`p05` pure 2D:
-26,265 cells, 433 output times; `p04` 2D + `Reservoir Pool` storage area:
-15,503 cells, 865 output times). Every product passed **exact `0` mask and `0`
-Float32 bit equality** (`max_abs = 0.0`) against both HEC-RAS `7.0.1` and
-`v0.23.0` across 15 full GeoTIFF comparisons:
+mode) on the official **BaldEagleCrkMulti2D** 20-ft model computed fresh in
+HEC-RAS `7.0.1` (`p05` pure 2D: 26,265 cells, 433 output times; `p04` 2D +
+`Reservoir Pool` storage area: 15,503 cells, 865 output times). Wall-clock
+timers wrap each API call in an already-imported Python process (covering
+subprocess startup, HDF/PostProcessing preparation, mapping, and GeoTIFF
+delivery; excluding `init_ras_project()` and post-run parity checks). Every
+product passed **exact `0` mask and `0` Float32 bit equality** (`max_abs = 0.0`)
+against both HEC-RAS `7.0.1` and `v0.23.0` across 15 full GeoTIFF comparisons
+(the fresh `7.0.1` `p05` solver run produces `968,379` wet Max pixels vs.
+`973,902` in the historical pre-computed `p05` HDF cited below):
 
 | Workload (`BaldEagleCrkMulti2D`, 20-ft terrain, 4 CPUs) | HEC-RAS `7.0.1` | Fast-Map `v0.23.0` (vs. `7.0.1`) | Fast-Map `v0.24.0` (vs. `7.0.1`) | `v0.24.0` vs. `v0.23.0` |
 |---|---:|---:|---:|---:|
