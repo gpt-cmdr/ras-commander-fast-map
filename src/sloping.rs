@@ -1371,6 +1371,14 @@ impl PreparedProfile {
     pub fn is_wet(&self, cell: usize) -> bool {
         self.wet[cell]
     }
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn local_values(&self, cell: usize) -> &[f32] {
+        &self.local_values[cell]
+    }
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn horizontal(&self, cell: usize) -> Option<f32> {
+        self.horizontal[cell]
+    }
 }
 
 pub fn prepare_profile(
@@ -1391,6 +1399,19 @@ pub fn prepare_profile_with_options(
     pool: &rayon::ThreadPool,
     options: Options,
 ) -> Result<PreparedProfile, MapError> {
+    prepare_profile_with_faces(mesh, stencils, values, tolerance, pool, options).map(|(p, _)| p)
+}
+
+/// Like [`prepare_profile_with_options`], also returning the reconstructed face
+/// water states so downstream velocity reconstruction avoids recomputing `mesh.reconstruct`.
+pub(crate) fn prepare_profile_with_faces(
+    mesh: &Mesh,
+    stencils: &[Option<CellStencil>],
+    values: &[f32],
+    tolerance: f32,
+    pool: &rayon::ThreadPool,
+    options: Options,
+) -> Result<(PreparedProfile, Vec<FaceWater>), MapError> {
     options.validate()?;
     if stencils.len() != mesh.cells.len() {
         return Err(MapError::Invalid("sloping stencil count mismatch".into()));
@@ -1508,15 +1529,18 @@ pub fn prepare_profile_with_options(
         .zip(values)
         .map(|(cell, &value)| !cell.virtual_cell && value > cell.minimum + tolerance)
         .collect();
-    Ok(PreparedProfile {
-        local_values,
-        face_values,
-        depth_weights,
-        horizontal,
-        wet,
-        options,
-        bounded,
-    })
+    Ok((
+        PreparedProfile {
+            local_values,
+            face_values,
+            depth_weights,
+            horizontal,
+            wet,
+            options,
+            bounded,
+        },
+        reconstructed.faces,
+    ))
 }
 
 /// Margin of the same-profile out-of-range test: a 0.5 screening margin plus the
@@ -1914,6 +1938,326 @@ impl PixelWeights {
     fn get(&self, index: usize, len: usize) -> Option<&[f32]> {
         (index < self.values.len() / self.stride && len <= self.stride)
             .then(|| &self.values[index * self.stride..index * self.stride + len])
+    }
+}
+
+/// Compact CSR cell-grouped SoA weights for all owned pixels in one window.
+/// Shared by gather-free CPU SIMD (`pulp`) and resident GPU sloping pipelines.
+/// Face rendering (`RenderMode::WithFaces`) keeps its original scratch/history path.
+pub(crate) struct OwnedCellWeights {
+    pub(crate) window_len: usize,
+    pub(crate) owned_pixels: usize,
+    /// Owner cell addresses `[mesh, cell]` (copied from `window.owner_cells`).
+    pub(crate) owner_cells: Vec<[usize; 2]>,
+    /// CSR pixel offsets per owner cell (`len = owner_cells.len() + 1`).
+    pub(crate) cell_offsets: Vec<u32>,
+    /// Window pixel index (`0..window_len`) of each owned pixel, grouped by owner cell.
+    pub(crate) pixel_index: Vec<u32>,
+    /// Cached terrain elevation at `pixel_index[p]` (unit-stride for SIMD and GPU).
+    pub(crate) terrain: Vec<f32>,
+    /// Corner count `n` of each owner cell (`0` if the cell has no stencil).
+    pub(crate) cell_corners: Vec<u16>,
+    /// Offset into `weights` per owner cell (`len = owner_cells.len() + 1`).
+    /// For cell `c` with `len = cell_offsets[c + 1] - cell_offsets[c]` and `n = cell_corners[c]`:
+    /// corner `k` weights live at `weights[weight_offsets[c] + k * len .. + (k + 1) * len]`.
+    pub(crate) weight_offsets: Vec<usize>,
+    /// Flat SoA WSE corner weights (`f32`).
+    pub(crate) weights: Vec<f32>,
+}
+
+impl OwnedCellWeights {
+    /// Exact byte size of `OwnedCellWeights` if constructed for `window` without allocating.
+    pub(crate) fn estimate_bytes(
+        stencils: &[Vec<Option<CellStencil>>],
+        window: &RasterWindow<'_>,
+    ) -> Result<u64, MapError> {
+        let n_cells = window.owner_cells.len();
+        let mut counts = vec![0_u64; n_cells];
+        let mut owned = 0_u64;
+        for &lbl in window.owner {
+            if lbl != 0 {
+                let c = lbl as usize - 1;
+                if c >= n_cells {
+                    return Err(MapError::Invalid("sloping owner label out of range".into()));
+                }
+                counts[c] += 1;
+                owned += 1;
+            }
+        }
+        let mut w_floats = 0_u64;
+        for (c, &[mesh, cell]) in window.owner_cells.iter().enumerate() {
+            if mesh >= stencils.len() || cell >= stencils[mesh].len() {
+                return Err(MapError::Invalid("invalid cached pixel addresses".into()));
+            }
+            if let Some(s) = &stencils[mesh][cell] {
+                w_floats = w_floats
+                    .checked_add(counts[c].saturating_mul(s.polygon.points.len() as u64))
+                    .ok_or_else(|| MapError::Budget("owned weight estimate overflow".into()))?;
+            }
+        }
+        let pixel_bytes = owned.saturating_mul(8); // pixel_index (u32) + terrain (f32)
+        let weight_bytes = w_floats.saturating_mul(4);
+        let cell_meta = (n_cells as u64 + 1).saturating_mul(32);
+        Ok(pixel_bytes
+            .saturating_add(weight_bytes)
+            .saturating_add(cell_meta))
+    }
+
+    pub(crate) fn prepare(
+        stencils: &[Vec<Option<CellStencil>>],
+        window: &RasterWindow<'_>,
+        pool: &rayon::ThreadPool,
+    ) -> Result<Self, MapError> {
+        window.validate_native_grid()?;
+        let n_cells = window.owner_cells.len();
+        if window.width == 0
+            || window
+                .owner_cells
+                .iter()
+                .any(|&[mesh, cell]| mesh >= stencils.len() || cell >= stencils[mesh].len())
+        {
+            return Err(MapError::Invalid("invalid cached pixel addresses".into()));
+        }
+        let mut counts = vec![0_u32; n_cells];
+        let mut owned_pixels = 0_usize;
+        for &lbl in window.owner {
+            if lbl != 0 {
+                let c = lbl as usize - 1;
+                if c >= n_cells {
+                    return Err(MapError::Invalid("sloping owner label out of range".into()));
+                }
+                counts[c] += 1;
+                owned_pixels += 1;
+            }
+        }
+        let mut cell_offsets = Vec::with_capacity(n_cells + 1);
+        let mut cursor = 0_u32;
+        cell_offsets.push(0);
+        for &cnt in &counts {
+            cursor = cursor
+                .checked_add(cnt)
+                .ok_or_else(|| MapError::Budget("owned pixel count exceeds u32".into()))?;
+            cell_offsets.push(cursor);
+        }
+        let mut write_pos = cell_offsets[..n_cells].to_vec();
+        let mut pixel_index = vec![0_u32; owned_pixels];
+        let mut terrain = vec![NODATA; owned_pixels];
+        for (i, &lbl) in window.owner.iter().enumerate() {
+            if lbl != 0 {
+                let c = lbl as usize - 1;
+                let dst = write_pos[c] as usize;
+                write_pos[c] += 1;
+                pixel_index[dst] = i as u32;
+                terrain[dst] = window.terrain[i];
+            }
+        }
+        let mut cell_corners = Vec::with_capacity(n_cells);
+        let mut weight_offsets = Vec::with_capacity(n_cells + 1);
+        let mut w_total = 0_usize;
+        weight_offsets.push(0);
+        for (c, &[mesh, cell]) in window.owner_cells.iter().enumerate() {
+            let n = stencils[mesh][cell]
+                .as_ref()
+                .map_or(0, |s| s.polygon.points.len());
+            let n16 = u16::try_from(n)
+                .map_err(|_| MapError::Invalid("cell polygon corner count exceeds u16".into()))?;
+            cell_corners.push(n16);
+            let len = counts[c] as usize;
+            w_total =
+                w_total
+                    .checked_add(n.checked_mul(len).ok_or_else(|| {
+                        MapError::Budget("owned weight buffer size overflow".into())
+                    })?)
+                    .ok_or_else(|| MapError::Budget("owned weight buffer size overflow".into()))?;
+            weight_offsets.push(w_total);
+        }
+
+        let mut weights = vec![0.0_f32; w_total];
+        // Split `weights` into disjoint per-cell mutable slices so Rayon fills them with zero unsafe.
+        let mut cell_slices: Vec<(usize, &mut [f32])> = Vec::with_capacity(n_cells);
+        let mut rest = weights.as_mut_slice();
+        for c in 0..n_cells {
+            let seg = weight_offsets[c + 1] - weight_offsets[c];
+            let (head, tail) = rest.split_at_mut(seg);
+            rest = tail;
+            if seg > 0 {
+                cell_slices.push((c, head));
+            }
+        }
+        let owner_cells = window.owner_cells.to_vec();
+        pool.install(|| {
+            cell_slices.into_par_iter().try_for_each_init(
+                || WeightScratch::new(0),
+                |scratch, (c, out_w)| -> Result<(), MapError> {
+                    let [mesh, cell] = owner_cells[c];
+                    let stencil = stencils[mesh][cell].as_ref().unwrap();
+                    let n = stencil.polygon.points.len();
+                    let off = cell_offsets[c] as usize;
+                    let len = cell_offsets[c + 1] as usize - off;
+                    scratch.resize(n);
+                    for p in 0..len {
+                        let win_i = pixel_index[off + p] as usize;
+                        let w = stencil.window_weights(window, win_i, scratch)?;
+                        for k in 0..n {
+                            out_w[k * len + p] = w[k];
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+
+        Ok(Self {
+            window_len: window.owner.len(),
+            owned_pixels,
+            owner_cells,
+            cell_offsets,
+            pixel_index,
+            terrain,
+            cell_corners,
+            weight_offsets,
+            weights,
+        })
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.pixel_index.len() * 4
+            + self.terrain.len() * 4
+            + self.weights.len() * 4
+            + self.cell_offsets.len() * 4
+            + self.weight_offsets.len() * std::mem::size_of::<usize>()
+            + self.cell_corners.len() * 2
+            + self.owner_cells.len() * std::mem::size_of::<[usize; 2]>()
+    }
+
+    /// Gather-free AVX-512 / AVX2 / NEON SIMD plain-corner render in compact owned-pixel order.
+    /// Bit-identical (`0 ULP`) to `render_profile` at every owned pixel.
+    pub(crate) fn render_owned_simd(
+        &self,
+        profiles: &[PreparedProfile],
+        tolerance: f32,
+        pool: &rayon::ThreadPool,
+        need_wse: bool,
+        nodata_fill: f32,
+    ) -> (Vec<f32>, Option<Vec<f32>>) {
+        let mut depth = vec![nodata_fill; self.owned_pixels];
+        let mut wse = need_wse.then(|| vec![nodata_fill; self.owned_pixels]);
+        let n_cells = self.owner_cells.len();
+
+        type OwnedRenderTask<'a> = (usize, &'a mut [f32], Option<&'a mut [f32]>);
+        let mut tasks: Vec<OwnedRenderTask<'_>> = Vec::with_capacity(n_cells);
+        let mut d_rest = depth.as_mut_slice();
+        let mut w_rest = wse.as_deref_mut();
+        for c in 0..n_cells {
+            let len = (self.cell_offsets[c + 1] - self.cell_offsets[c]) as usize;
+            let (d_head, d_tail) = d_rest.split_at_mut(len);
+            d_rest = d_tail;
+            let w_head = if let Some(wr) = w_rest.take() {
+                let (h, t) = wr.split_at_mut(len);
+                w_rest = Some(t);
+                Some(h)
+            } else {
+                None
+            };
+            if len > 0 {
+                tasks.push((c, d_head, w_head));
+            }
+        }
+
+        pool.install(|| {
+            tasks.into_par_iter().for_each(|(c, d_out, w_out)| {
+                let [mesh, cell] = self.owner_cells[c];
+                if !profiles[mesh].wet[cell] {
+                    return;
+                }
+                let off = self.cell_offsets[c] as usize;
+                let len = d_out.len();
+                let ter = &self.terrain[off..off + len];
+                if let Some(val) = profiles[mesh].horizontal[cell] {
+                    crate::simd::sloping_horizontal_cell(
+                        val,
+                        ter,
+                        tolerance,
+                        d_out,
+                        w_out,
+                        nodata_fill,
+                    );
+                    return;
+                }
+                let n = self.cell_corners[c] as usize;
+                if n == 0 {
+                    return;
+                }
+                let w_start = self.weight_offsets[c];
+                let w_end = self.weight_offsets[c + 1];
+                crate::simd::sloping_paint_cell_soa(
+                    &profiles[mesh].local_values[cell],
+                    &self.weights[w_start..w_end],
+                    ter,
+                    tolerance,
+                    d_out,
+                    w_out,
+                    nodata_fill,
+                );
+            });
+        });
+
+        (depth, wse)
+    }
+
+    /// Horizontal clipping depth (`VelocityDepth::Horizontal`) in compact owned-pixel order,
+    /// bit-identical to `velocity::horizontal_depth_in_pool`.
+    pub(crate) fn render_owned_horizontal_depth(
+        &self,
+        meshes: &[Mesh],
+        cell_values: &[Vec<f32>],
+        pool: &rayon::ThreadPool,
+    ) -> Result<Vec<f32>, MapError> {
+        let mut depth = vec![f32::NAN; self.owned_pixels];
+        let n_cells = self.owner_cells.len();
+        let mut tasks: Vec<(usize, &mut [f32])> = Vec::with_capacity(n_cells);
+        let mut d_rest = depth.as_mut_slice();
+        for c in 0..n_cells {
+            let len = (self.cell_offsets[c + 1] - self.cell_offsets[c]) as usize;
+            let (d_head, d_tail) = d_rest.split_at_mut(len);
+            d_rest = d_tail;
+            if len > 0 {
+                tasks.push((c, d_head));
+            }
+        }
+        pool.install(|| {
+            tasks
+                .into_par_iter()
+                .try_for_each(|(c, d_out)| -> Result<(), MapError> {
+                    let [m, cell] = self.owner_cells[c];
+                    let value = *cell_values
+                        .get(m)
+                        .and_then(|v| v.get(cell))
+                        .ok_or_else(|| MapError::Internal("horizontal depth cell".into()))?;
+                    if value <= meshes[m].cells[cell].minimum + 0.001_f32 {
+                        return Ok(());
+                    }
+                    let off = self.cell_offsets[c] as usize;
+                    let ter = &self.terrain[off..off + d_out.len()];
+                    for (j, &g) in ter.iter().enumerate() {
+                        if let Some(delta) = crate::horizontal::plot(value, g)? {
+                            d_out[j] = delta;
+                        }
+                    }
+                    Ok(())
+                })
+        })?;
+        Ok(depth)
+    }
+
+    /// Scatters a compact owned-pixel buffer back into full window layout (`window_len`).
+    pub(crate) fn scatter_to_window(&self, owned: &[f32], fill: f32) -> Vec<f32> {
+        assert_eq!(owned.len(), self.owned_pixels);
+        let mut out = vec![fill; self.window_len];
+        for (&win_i, &val) in self.pixel_index.iter().zip(owned) {
+            out[win_i as usize] = val;
+        }
+        out
     }
 }
 

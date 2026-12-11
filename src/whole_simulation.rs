@@ -328,6 +328,7 @@ struct Accumulator {
     gpu_budget_requested: Option<u64>,
     max_working_bytes: u64,
     base_cpu_bytes: u64,
+    horizontal_cpu_bytes: u64,
     window_pixels: usize,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     gpu_admitted: bool,
@@ -347,15 +348,17 @@ struct Accumulator {
 
 impl horizontal::Consumer for Accumulator {
     fn admit_horizontal_plan(&mut self, horizontal_cpu_bytes: u64) -> Result<(), MapError> {
+        self.horizontal_cpu_bytes = horizontal_cpu_bytes;
         if self.accelerator.is_cpu_only() {
             return Ok(());
         }
+        // Validate adapter availability, binding limit for per-step tables, and
+        // minimum budget before reading terrain; exact mapped-pixel buffer
+        // admission runs in `prepare` once `owner` is burned.
         let stride = (self.n_cells + self.n_storage).max(1) as u64;
         let gate_bytes = (self.n_cells.max(1) as u64).saturating_mul(4);
         let one_step_bytes = stride.saturating_mul(4);
-        let gpu_est_bytes = (self.window_pixels as u64)
-            .saturating_mul(24)
-            .saturating_add(gate_bytes)
+        let min_gpu_bytes = gate_bytes
             .saturating_add(
                 stride
                     .saturating_mul(self.n_times.min(32) as u64)
@@ -367,7 +370,7 @@ impl horizontal::Consumer for Accumulator {
             self.gpu_budget_requested,
             self.max_working_bytes,
             self.base_cpu_bytes.saturating_add(horizontal_cpu_bytes),
-            gpu_est_bytes,
+            min_gpu_bytes,
             gate_bytes.max(one_step_bytes),
             self.window_pixels >= 16_384 && self.n_times >= 16,
         )?;
@@ -407,19 +410,46 @@ impl horizontal::Consumer for Accumulator {
         }
         #[cfg(feature = "gpu")]
         if self.gpu_admitted && !self.index.is_empty() {
-            self.gpu_session = Some(crate::gpu::WholeSimSession::new(
+            let stride = (self.n_cells + self.n_storage).max(1) as u64;
+            let gate_bytes = (self.n_cells.max(1) as u64).saturating_mul(4);
+            let one_step_bytes = stride.saturating_mul(4);
+            let exact_gpu_bytes = (self.index.len() as u64)
+                .saturating_mul(24)
+                .saturating_add(gate_bytes)
+                .saturating_add(
+                    stride
+                        .saturating_mul(self.n_times.min(32) as u64)
+                        .saturating_mul(4),
+                )
+                .saturating_add(65536);
+            let (admitted, budget, fallback) = crate::gpu::admit_budget_with_binding(
                 self.accelerator,
-                self.gpu_budget,
-                &self.source,
-                &self.ground,
-                &self.gate,
-                self.storage_start,
-                self.n_cells,
-                self.n_storage,
-                self.threshold,
-                self.n_times,
-            )?);
-            return Ok(());
+                self.gpu_budget_requested,
+                self.max_working_bytes,
+                self.base_cpu_bytes
+                    .saturating_add(self.horizontal_cpu_bytes),
+                exact_gpu_bytes,
+                gate_bytes.max(one_step_bytes),
+                self.index.len() >= 16_384 && self.n_times >= 16,
+            )?;
+            self.gpu_admitted = admitted;
+            self.gpu_budget = budget;
+            self.gpu_fallback = fallback;
+            if admitted {
+                self.gpu_session = Some(crate::gpu::WholeSimSession::new(
+                    self.accelerator,
+                    self.gpu_budget,
+                    &self.source,
+                    &self.ground,
+                    &self.gate,
+                    self.storage_start,
+                    self.n_cells,
+                    self.n_storage,
+                    self.threshold,
+                    self.n_times,
+                )?);
+                return Ok(());
+            }
         }
         self.acc = SoaAcc::new(self.index.len());
         Ok(())

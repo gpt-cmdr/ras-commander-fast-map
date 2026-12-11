@@ -235,7 +235,8 @@ fn probe_capabilities() -> Value {
             "qualified_kernels": [
                 "whole_simulation",
                 "derived_reduce_max",
-                "horizontal_eval"
+                "horizontal_eval",
+                "sloping_derived_max"
             ],
             "froude_precision": "exact_96bit_int_0ulp"
         }),
@@ -258,6 +259,8 @@ fn probe_capabilities() -> Value {
 // Real wgpu implementation (only compiled with --features gpu)
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "gpu")]
+pub(crate) use gpu_impl::SlopingDerivedMaxSession;
 #[cfg(feature = "gpu")]
 pub use gpu_impl::{DerivedMaxSession, HorizontalSession, WholeSimOutput, WholeSimSession};
 
@@ -283,6 +286,7 @@ mod gpu_impl {
         pub derived_max_ds_pipeline: wgpu::ComputePipeline,
         pub derived_max_f32_pipeline: wgpu::ComputePipeline,
         pub horizontal_pipeline: wgpu::ComputePipeline,
+        pub sloping_derived_max_pipeline: Option<wgpu::ComputePipeline>,
     }
 
     impl GpuContext {
@@ -433,6 +437,25 @@ mod gpu_impl {
                 cache: None,
             });
 
+        let sloping_derived_max_pipeline = if limits.max_storage_buffers_per_shader_stage >= 8 {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("sloping_derived_max_wgsl"),
+                source: wgpu::ShaderSource::Wgsl(SLOPING_DERIVED_MAX_WGSL.into()),
+            });
+            Some(
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some("sloping_derived_max_pipeline"),
+                    layout: None,
+                    module: &shader,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    cache: None,
+                }),
+            )
+        } else {
+            None
+        };
+
         if let Some(err) = pollster::block_on(validation_scope.pop()) {
             return Err(format!("GPU pipeline validation failed: {err}"));
         }
@@ -446,6 +469,7 @@ mod gpu_impl {
             derived_max_ds_pipeline,
             derived_max_f32_pipeline,
             horizontal_pipeline,
+            sloping_derived_max_pipeline,
         })
     }
 
@@ -657,6 +681,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 .saturating_add(65536)
         }
 
+        #[allow(clippy::too_many_arguments)]
         #[allow(clippy::too_many_arguments)]
         pub fn new(
             requested: Accelerator,
@@ -1289,6 +1314,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 .saturating_add(65536)
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             requested: Accelerator,
             budget_bytes: u64,
@@ -1651,6 +1677,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 .saturating_add(65536)
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn new(
             requested: Accelerator,
             budget_bytes: u64,
@@ -1876,6 +1903,947 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         pub fn telemetry(&self) -> GpuTelemetry {
             self.telemetry.clone()
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Kernel 4: Resident Plain-Corner Sloping + Velocity + Derived Reduce Max
+    // -----------------------------------------------------------------------
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Pod, Zeroable)]
+    struct SlopingDerivedParams {
+        n_pixels: u32,
+        n_cells: u32,
+        batch_len: u32,
+        mask: u32, // bit 0: dv, bit 1: dv2, bit 2: froude
+        vel_weights_base: u32,
+        wse_step_stride: u32,
+        vel_base: u32,
+        vel_step_stride: u32,
+        tolerance: f32,
+        gravity: f32,
+        dispatch_x_threads: u32,
+        zero_u32: u32,
+    }
+
+    const SLOPING_DERIVED_MAX_WGSL: &str = r#"
+struct Params {
+    n_pixels: u32,
+    n_cells: u32,
+    batch_len: u32,
+    mask: u32,
+    vel_weights_base: u32,
+    wse_step_stride: u32,
+    vel_base: u32,
+    vel_step_stride: u32,
+    tolerance: f32,
+    gravity: f32,
+    dispatch_x_threads: u32,
+    zero_u32: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+@group(0) @binding(1) var<storage, read> pixel_meta: array<vec2<u32>>;
+@group(0) @binding(2) var<storage, read> cell_meta: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read> weights: array<f32>;
+@group(0) @binding(4) var<storage, read> batch_cell_hdr: array<vec2<u32>>;
+@group(0) @binding(5) var<storage, read> batch_scalars: array<f32>;
+@group(0) @binding(6) var<storage, read_write> max_dv: array<f32>;
+@group(0) @binding(7) var<storage, read_write> max_dv2: array<f32>;
+@group(0) @binding(8) var<storage, read_write> max_froude: array<f32>;
+
+fn is_nan_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
+}
+
+fn is_finite_f32(x: f32) -> bool {
+    return (bitcast<u32>(x) & 0x7fffffffu) < 0x7f800000u;
+}
+
+// Runtime uniform XOR with zero prevents shader compilers (SPIR-V/DXIL/Metal)
+// from contracting `a * b + c` into FMA, preserving exact IEEE-754 binary32
+// separate-rounding (`0 ULP` parity with CPU scalar/SIMD).
+fn no_fma_mul(a: f32, b: f32) -> f32 {
+    return bitcast<f32>(bitcast<u32>(a * b) ^ params.zero_u32);
+}
+
+fn mul32x32(a: u32, b: u32) -> vec2<u32> {
+    let a0 = a & 0xffffu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xffffu;
+    let b1 = b >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);
+    let lo = (p00 & 0xffffu) | (mid << 16u);
+    let hi = p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+    return vec2<u32>(lo, hi);
+}
+
+fn mul64x32(a: vec2<u32>, b: u32) -> vec3<u32> {
+    let p0 = mul32x32(a.x, b);
+    let p1 = mul32x32(a.y, b);
+    let w1 = p0.y + p1.x;
+    let c1 = select(0u, 1u, w1 < p0.y);
+    let w2 = p1.y + c1;
+    return vec3<u32>(p0.x, w1, w2);
+}
+
+fn cmp64(a: vec2<u32>, b: vec2<u32>) -> i32 {
+    if (a.y != b.y) { return select(-1, 1, a.y > b.y); }
+    if (a.x != b.x) { return select(-1, 1, a.x > b.x); }
+    return 0;
+}
+
+fn shl64_u32(v: u32, s: u32) -> vec2<u32> {
+    if (s == 0u) {
+        return vec2<u32>(v, 0u);
+    }
+    if (s < 32u) {
+        return vec2<u32>(v << s, v >> (32u - s));
+    }
+    return vec2<u32>(0u, v << (s - 32u));
+}
+
+fn cmp_sqrt_mid(m25: u32, em: i32, ms: u32, es: i32) -> i32 {
+    let shift = es - 2 * em;
+    if (shift < 0) {
+        return 1;
+    }
+    if (shift >= 40) {
+        return -1;
+    }
+    let lhs = mul32x32(m25, m25);
+    let rhs = shl64_u32(ms, u32(shift));
+    return cmp64(lhs, rhs);
+}
+
+// Exact 0-ULP IEEE-754 f32 sqrt(s), provably bit-identical to f64::from(s).sqrt() as f32.
+fn sqrt_f32_exact(s: f32) -> f32 {
+    let s_bits = bitcast<u32>(s);
+    let s_abs = s_bits & 0x7fffffffu;
+    if (s_abs > 0x7f800000u || ((s_bits & 0x80000000u) != 0u && s_abs != 0u)) {
+        return bitcast<f32>(0x7fc00000u);
+    }
+    if (s_abs == 0u || s_abs == 0x7f800000u) {
+        return s;
+    }
+    var ms: u32;
+    var es: i32;
+    let s_exp = s_abs >> 23u;
+    if (s_exp == 0u) {
+        let lz = countLeadingZeros(s_abs) - 8u;
+        ms = s_abs << lz;
+        es = -149 - i32(lz);
+    } else {
+        ms = (s_abs & 0x7fffffu) | 0x800000u;
+        es = i32(s_exp) - 150;
+    }
+    var q_bits = bitcast<u32>(sqrt(s)) & 0x7fffffffu;
+    if (q_bits < 0x00800000u || q_bits >= 0x7f800000u) {
+        return bitcast<f32>(q_bits);
+    }
+    for (var iter: u32 = 0u; iter < 4u; iter = iter + 1u) {
+        let q_exp = q_bits >> 23u;
+        let mq = (q_bits & 0x7fffffu) | 0x800000u;
+        let eq = i32(q_exp) - 150;
+        let c_hi = cmp_sqrt_mid(mq * 2u + 1u, eq - 1, ms, es);
+        if (c_hi < 0 || (c_hi == 0 && (q_bits & 1u) != 0u)) {
+            q_bits = q_bits + 1u;
+            if (q_bits >= 0x7f800000u) { break; }
+            continue;
+        }
+        var m_lo: u32;
+        var e_lo: i32;
+        if (mq == 0x800000u) {
+            m_lo = 0x1ffffffu;
+            e_lo = eq - 2;
+        } else {
+            m_lo = mq * 2u - 1u;
+            e_lo = eq - 1;
+        }
+        let c_lo = cmp_sqrt_mid(m_lo, e_lo, ms, es);
+        if (c_lo > 0 || (c_lo == 0 && (q_bits & 1u) != 0u)) {
+            q_bits = q_bits - 1u;
+            if (q_bits < 0x00800000u) { break; }
+            continue;
+        }
+        break;
+    }
+    return bitcast<f32>(q_bits);
+}
+
+fn cmp96(a: vec3<u32>, b: vec3<u32>) -> i32 {
+    if (a.z != b.z) { return select(-1, 1, a.z > b.z); }
+    if (a.y != b.y) { return select(-1, 1, a.y > b.y); }
+    if (a.x != b.x) { return select(-1, 1, a.x > b.x); }
+    return 0;
+}
+
+fn shl96(v2: vec2<u32>, s: u32) -> vec3<u32> {
+    if (s == 0u) {
+        return vec3<u32>(v2.x, v2.y, 0u);
+    }
+    if (s < 32u) {
+        let rs = 32u - s;
+        return vec3<u32>(v2.x << s, (v2.y << s) | (v2.x >> rs), v2.y >> rs);
+    }
+    if (s == 32u) {
+        return vec3<u32>(0u, v2.x, v2.y);
+    }
+    let k = s - 32u;
+    let rk = 32u - k;
+    return vec3<u32>(0u, v2.x << k, (v2.y << k) | (v2.x >> rk));
+}
+
+fn cmp_mid_vs_exact(m25: u32, em: i32, mgd: u32, egd: i32, v2: vec2<u32>, ev2: i32) -> i32 {
+    let e_lhs = 2 * em + egd;
+    let shift = ev2 - e_lhs;
+    if (shift < 0) {
+        return 1;
+    }
+    if (shift >= 48) {
+        return -1;
+    }
+    let m2 = mul32x32(m25, m25);
+    let lhs = mul64x32(m2, mgd);
+    let rhs = shl96(v2, u32(shift));
+    return cmp96(lhs, rhs);
+}
+
+fn froude_ds(d: f32, v: f32, g: f32) -> f32 {
+    let gd = g * d;
+    let gd_bits = bitcast<u32>(gd);
+    let gd_abs = gd_bits & 0x7fffffffu;
+    if (gd_abs > 0x7f800000u || ((gd_bits & 0x80000000u) != 0u && gd_abs != 0u)) {
+        return bitcast<f32>(0x7fc00000u);
+    }
+    let v_bits = bitcast<u32>(v);
+    let v_sign = v_bits & 0x80000000u;
+    let v_abs = v_bits & 0x7fffffffu;
+    if (gd_abs == 0u) {
+        if (v_abs == 0u) {
+            return bitcast<f32>(0x7fc00000u);
+        }
+        return bitcast<f32>(v_sign | 0x7f800000u);
+    }
+    if (gd_abs == 0x7f800000u) {
+        if (v_abs == 0x7f800000u) {
+            return bitcast<f32>(0x7fc00000u);
+        }
+        return bitcast<f32>(v_sign);
+    }
+    if (v_abs == 0u || v_abs == 0x7f800000u) {
+        return v;
+    }
+    var mv: u32;
+    var ev: i32;
+    let v_exp = v_abs >> 23u;
+    if (v_exp == 0u) {
+        let lz = countLeadingZeros(v_abs) - 8u;
+        mv = v_abs << lz;
+        ev = -149 - i32(lz);
+    } else {
+        mv = (v_abs & 0x7fffffu) | 0x800000u;
+        ev = i32(v_exp) - 150;
+    }
+    var mgd: u32;
+    var egd: i32;
+    let gd_exp = gd_abs >> 23u;
+    if (gd_exp == 0u) {
+        let lz = countLeadingZeros(gd_abs) - 8u;
+        mgd = gd_abs << lz;
+        egd = -149 - i32(lz);
+    } else {
+        mgd = (gd_abs & 0x7fffffu) | 0x800000u;
+        egd = i32(gd_exp) - 150;
+    }
+    let av = bitcast<f32>(v_abs);
+    var q_bits = bitcast<u32>(av / sqrt(gd)) & 0x7fffffffu;
+    if (q_bits < 0x00800000u || q_bits >= 0x7f800000u) {
+        return bitcast<f32>(q_bits | v_sign);
+    }
+    let v2 = mul32x32(mv, mv);
+    let ev2 = 2 * ev;
+    for (var iter: u32 = 0u; iter < 4u; iter = iter + 1u) {
+        let q_exp = q_bits >> 23u;
+        let mq = (q_bits & 0x7fffffu) | 0x800000u;
+        let eq = i32(q_exp) - 150;
+        let c_hi = cmp_mid_vs_exact(mq * 2u + 1u, eq - 1, mgd, egd, v2, ev2);
+        if (c_hi < 0 || (c_hi == 0 && (q_bits & 1u) != 0u)) {
+            q_bits = q_bits + 1u;
+            if (q_bits >= 0x7f800000u) { break; }
+            continue;
+        }
+        var m_lo: u32;
+        var e_lo: i32;
+        if (mq == 0x800000u) {
+            m_lo = 0x1ffffffu;
+            e_lo = eq - 2;
+        } else {
+            m_lo = mq * 2u - 1u;
+            e_lo = eq - 1;
+        }
+        let c_lo = cmp_mid_vs_exact(m_lo, e_lo, mgd, egd, v2, ev2);
+        if (c_lo > 0 || (c_lo == 0 && (q_bits & 1u) != 0u)) {
+            q_bits = q_bits - 1u;
+            if (q_bits < 0x00800000u) { break; }
+            continue;
+        }
+        break;
+    }
+    return bitcast<f32>(q_bits | v_sign);
+}
+
+fn update_max(cur: f32, cand: f32) -> f32 {
+    if (is_nan_f32(cand)) {
+        return cur;
+    }
+    if (is_nan_f32(cur) || cand > cur) {
+        return cand;
+    }
+    return cur;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.y * params.dispatch_x_threads + gid.x;
+    if (idx >= params.n_pixels) {
+        return;
+    }
+    let pm = pixel_meta[idx];
+    let local_c = pm.x;
+    let ter = bitcast<f32>(pm.y);
+    let cm = cell_meta[local_c];
+    let cell_pix_off = cm.x;
+    let cell_len = cm.y;
+    let wse_w_off = cm.z;
+    let corner_off = cm.w;
+    let local_p = idx - cell_pix_off;
+    let vel_w_off = params.vel_weights_base + 2u * wse_w_off;
+
+    let ter_fin = is_finite_f32(ter);
+    let ter_ok = ter_fin && (ter != -9999.0);
+    let ter_plus_tol = ter + params.tolerance;
+
+    var cur_dv = select(bitcast<f32>(0x7fc00000u), max_dv[idx], (params.mask & 1u) != 0u);
+    var cur_dv2 = select(bitcast<f32>(0x7fc00000u), max_dv2[idx], (params.mask & 2u) != 0u);
+    var cur_fr = select(bitcast<f32>(0x7fc00000u), max_froude[idx], (params.mask & 4u) != 0u);
+
+    for (var b: u32 = 0u; b < params.batch_len; b = b + 1u) {
+        let hdr = batch_cell_hdr[b * params.n_cells + local_c];
+        let flags = hdr.x;
+        if ((flags & 1u) == 0u || !ter_ok) {
+            continue;
+        }
+        let n = (flags >> 8u) & 0xffffu;
+        let is_horiz = (flags & 2u) != 0u;
+        var depth: f32 = bitcast<f32>(0x7fc00000u);
+        if (is_horiz) {
+            let val = bitcast<f32>(hdr.y);
+            if (is_finite_f32(val) && val != -9999.0 && val >= ter_plus_tol) {
+                let d_cand = val - ter;
+                if (is_finite_f32(d_cand)) {
+                    depth = d_cand;
+                }
+            }
+        } else if (n > 0u) {
+            let c_base = b * params.wse_step_stride + corner_off;
+            let anchor = batch_scalars[c_base];
+            var delta: f32 = 0.0;
+            var cnt: u32 = 0u;
+            for (var k: u32 = 0u; k < n; k = k + 1u) {
+                let diff = batch_scalars[c_base + k] - anchor;
+                if (diff != -9999.0) {
+                    cnt = cnt + 1u;
+                    let w = weights[wse_w_off + k * cell_len + local_p];
+                    let prod = no_fma_mul(w, diff);
+                    delta = delta + prod;
+                }
+            }
+            if (cnt > 0u) {
+                let wse = delta + anchor;
+                if (is_finite_f32(wse) && wse != -9999.0 && wse >= ter_plus_tol) {
+                    depth = wse - ter;
+                }
+            }
+        }
+        if (is_nan_f32(depth) || depth <= 0.0 || n == 0u) {
+            continue;
+        }
+        let m = n * 2u;
+        let v_base = params.vel_base + b * params.vel_step_stride + corner_off * 4u;
+        var vx: f32 = 0.0;
+        var vy: f32 = 0.0;
+        for (var k: u32 = 0u; k < m; k = k + 1u) {
+            let w = weights[vel_w_off + k * cell_len + local_p];
+            let nx = batch_scalars[v_base + k * 2u];
+            let ny = batch_scalars[v_base + k * 2u + 1u];
+            let px = no_fma_mul(nx, w);
+            let py = no_fma_mul(ny, w);
+            vx = vx + px;
+            vy = vy + py;
+        }
+        let sq = no_fma_mul(vx, vx) + no_fma_mul(vy, vy);
+        let vel = sqrt_f32_exact(sq);
+        if (is_nan_f32(vel)) {
+            continue;
+        }
+        let dv = depth * vel;
+        if ((params.mask & 1u) != 0u) {
+            cur_dv = update_max(cur_dv, dv);
+        }
+        if ((params.mask & 2u) != 0u) {
+            cur_dv2 = update_max(cur_dv2, dv * vel);
+        }
+        if ((params.mask & 4u) != 0u) {
+            cur_fr = update_max(cur_fr, froude_ds(depth, vel, params.gravity));
+        }
+    }
+
+    if ((params.mask & 1u) != 0u) {
+        max_dv[idx] = cur_dv;
+    }
+    if ((params.mask & 2u) != 0u) {
+        max_dv2[idx] = cur_dv2;
+    }
+    if ((params.mask & 4u) != 0u) {
+        max_froude[idx] = cur_fr;
+    }
+}
+"#;
+
+    struct SlopingDerivedSlab {
+        cell_start: usize,
+        cell_end: usize,
+        pix_start: usize,
+        pix_len: usize,
+        wse_w_len: usize,
+        corner_total: usize,
+        pixel_meta_buf: wgpu::Buffer,
+        cell_meta_buf: wgpu::Buffer,
+        weights_buf: wgpu::Buffer,
+        batch_hdr_buf: wgpu::Buffer,
+        batch_scalars_buf: wgpu::Buffer,
+        max_dv_buf: wgpu::Buffer,
+        max_dv2_buf: wgpu::Buffer,
+        max_froude_buf: wgpu::Buffer,
+        pending_hdr: Vec<[u32; 2]>,
+        pending_wse: Vec<f32>,
+        pending_vel: Vec<f32>,
+    }
+
+    /// Resident GPU session for plain-corner sloping + velocity + derived `reduce_max`.
+    /// Uploads owned pixels, terrain, and WSE/velocity SoA weights once at session start;
+    /// streams only compact per-cell corner WSE and node velocity scalars per timestep.
+    pub(crate) struct SlopingDerivedMaxSession {
+        ctx: &'static GpuContext,
+        slabs: Vec<SlopingDerivedSlab>,
+        params_buf: wgpu::Buffer,
+        owned_pixels: usize,
+        product_order: Vec<String>,
+        mask: u32,
+        gravity: f32,
+        tolerance: f32,
+        batch_cap: usize,
+        pending_steps: usize,
+        telemetry: GpuTelemetry,
+    }
+
+    impl SlopingDerivedMaxSession {
+        /// Estimate GPU VRAM footprint (resident geometry + accumulators + batch buffers).
+        pub fn estimate_bytes(
+            owned: &crate::sloping::OwnedCellWeights,
+            n_products: usize,
+            batch_cap: usize,
+        ) -> u64 {
+            let n_pix = owned.owned_pixels as u64;
+            let n_cells = owned.owner_cells.len() as u64;
+            let total_corners: u64 = owned.cell_corners.iter().map(|&n| u64::from(n)).sum();
+            let weights_bytes = (owned.weights.len() as u64).saturating_mul(12); // wse (4) + vel (8)
+            let pixel_meta = n_pix.saturating_mul(8);
+            let cell_meta = n_cells.saturating_mul(16);
+            let accum = n_pix.saturating_mul(4 * n_products.max(1) as u64);
+            let batch_hdr = (batch_cap as u64).saturating_mul(n_cells.saturating_mul(8));
+            let batch_scalars = (batch_cap as u64).saturating_mul(total_corners.saturating_mul(20)); // wse (4) + vel (16)
+            weights_bytes
+                .saturating_add(pixel_meta)
+                .saturating_add(cell_meta)
+                .saturating_add(accum)
+                .saturating_add(batch_hdr)
+                .saturating_add(batch_scalars)
+                .saturating_add(65536)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn new(
+            requested: Accelerator,
+            budget_bytes: u64,
+            owned: &crate::sloping::OwnedCellWeights,
+            vel_weights: &crate::velocity::VelocityWeights,
+            products: &[String],
+            gravity: f32,
+            tolerance: f32,
+            batch_cap: usize,
+        ) -> Result<Self, MapError> {
+            let ctx = context().map_err(MapError::Unsupported)?;
+            if ctx.sloping_derived_max_pipeline.is_none() {
+                return Err(MapError::Unsupported(
+                    "GPU adapter exposes fewer than 8 storage buffers per stage".into(),
+                ));
+            }
+            if !vel_weights.all_cached() {
+                return Err(MapError::Unsupported(
+                    "resident GPU sloping requires fully cached velocity weights".into(),
+                ));
+            }
+            let mut mask = 0_u32;
+            for name in products {
+                match name.as_str() {
+                    "depth_x_velocity" => mask |= 1,
+                    "depth_x_velocity_squared" => mask |= 2,
+                    "froude" => mask |= 4,
+                    other => {
+                        return Err(MapError::Unsupported(format!(
+                            "unknown derived product '{other}' for GPU sloping"
+                        )));
+                    }
+                }
+            }
+            let batch_cap = batch_cap.clamp(1, 16);
+            let max_binding = ctx.limits.max_storage_buffer_binding_size as usize;
+            let max_wse_floats_per_slab = (max_binding / 12).max(1);
+            let max_pix_per_slab = (max_binding / 8).clamp(1, DEFAULT_MAX_SLAB_PIXELS);
+
+            let t_up = Instant::now();
+            let n_cells = owned.owner_cells.len();
+            let mut slabs = Vec::new();
+            let mut allocated = 0_u64;
+            let mut c_start = 0_usize;
+            while c_start < n_cells {
+                let pix_start = owned.cell_offsets[c_start] as usize;
+                let w_start = owned.weight_offsets[c_start];
+                let mut c_end = c_start;
+                let mut corner_total = 0_usize;
+                while c_end < n_cells {
+                    let next_pix = owned.cell_offsets[c_end + 1] as usize - pix_start;
+                    let next_w = owned.weight_offsets[c_end + 1] - w_start;
+                    let next_corners = corner_total + owned.cell_corners[c_end] as usize;
+                    let hdr_bytes = batch_cap * (c_end + 1 - c_start) * 8;
+                    let scalar_bytes = batch_cap * next_corners * 20;
+                    if c_end > c_start
+                        && (next_pix > max_pix_per_slab
+                            || next_w > max_wse_floats_per_slab
+                            || hdr_bytes > max_binding
+                            || scalar_bytes > max_binding)
+                    {
+                        break;
+                    }
+                    corner_total = next_corners;
+                    c_end += 1;
+                }
+                let pix_end = owned.cell_offsets[c_end] as usize;
+                let pix_len = pix_end - pix_start;
+                let w_end = owned.weight_offsets[c_end];
+                let wse_w_len = w_end - w_start;
+                if pix_len == 0 {
+                    c_start = c_end;
+                    continue;
+                }
+                let slab_cells = c_end - c_start;
+                let mut pixel_meta: Vec<[u32; 2]> = Vec::with_capacity(pix_len);
+                let mut cell_meta: Vec<[u32; 4]> = Vec::with_capacity(slab_cells);
+                let mut c_corner_off = 0_u32;
+                for c in c_start..c_end {
+                    let local_c = (c - c_start) as u32;
+                    let p0 = owned.cell_offsets[c] as usize - pix_start;
+                    let p1 = owned.cell_offsets[c + 1] as usize - pix_start;
+                    let clen = (p1 - p0) as u32;
+                    let w_off = (owned.weight_offsets[c] - w_start) as u32;
+                    cell_meta.push([p0 as u32, clen, w_off, c_corner_off]);
+                    c_corner_off += u32::from(owned.cell_corners[c]);
+                    for p in owned.cell_offsets[c] as usize..owned.cell_offsets[c + 1] as usize {
+                        pixel_meta.push([local_c, owned.terrain[p].to_bits()]);
+                    }
+                }
+                let mut combined_weights = Vec::with_capacity(wse_w_len * 3);
+                combined_weights.extend_from_slice(&owned.weights[w_start..w_end]);
+                combined_weights.extend_from_slice(&vel_weights.weights[w_start * 2..w_end * 2]);
+                if combined_weights.is_empty() {
+                    combined_weights.push(0.0);
+                }
+
+                let pixel_meta_buf =
+                    ctx.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("sloping_pixel_meta"),
+                            contents: bytemuck::cast_slice(&pixel_meta),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        });
+                let cell_meta_buf =
+                    ctx.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("sloping_cell_meta"),
+                            contents: bytemuck::cast_slice(&cell_meta),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        });
+                let weights_buf =
+                    ctx.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("sloping_weights"),
+                            contents: bytemuck::cast_slice(&combined_weights),
+                            usage: wgpu::BufferUsages::STORAGE,
+                        });
+                let hdr_bytes = (batch_cap * slab_cells.max(1) * 8) as u64;
+                let batch_hdr_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sloping_batch_hdr"),
+                    size: hdr_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let scalar_bytes = (batch_cap * corner_total.max(1) * 20) as u64;
+                let batch_scalars_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("sloping_batch_scalars"),
+                    size: scalar_bytes,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+
+                let nan_init = vec![f32::NAN; pix_len];
+                let make_acc = |bit: u32, label: &str| -> (wgpu::Buffer, u64) {
+                    if (mask & bit) != 0 {
+                        let b = ctx
+                            .device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some(label),
+                                contents: bytemuck::cast_slice(&nan_init),
+                                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                            });
+                        (b, (pix_len * 4) as u64)
+                    } else {
+                        let b = ctx
+                            .device
+                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some(label),
+                                contents: bytemuck::cast_slice(&[f32::NAN]),
+                                usage: wgpu::BufferUsages::STORAGE,
+                            });
+                        (b, 4)
+                    }
+                };
+                let (max_dv_buf, b_dv) = make_acc(1, "sloping_max_dv");
+                let (max_dv2_buf, b_dv2) = make_acc(2, "sloping_max_dv2");
+                let (max_froude_buf, b_fr) = make_acc(4, "sloping_max_froude");
+
+                allocated += (pixel_meta.len() * 8) as u64
+                    + (cell_meta.len() * 16) as u64
+                    + (combined_weights.len() * 4) as u64
+                    + hdr_bytes
+                    + scalar_bytes
+                    + b_dv
+                    + b_dv2
+                    + b_fr;
+
+                slabs.push(SlopingDerivedSlab {
+                    cell_start: c_start,
+                    cell_end: c_end,
+                    pix_start,
+                    pix_len,
+                    wse_w_len,
+                    corner_total,
+                    pixel_meta_buf,
+                    cell_meta_buf,
+                    weights_buf,
+                    batch_hdr_buf,
+                    batch_scalars_buf,
+                    max_dv_buf,
+                    max_dv2_buf,
+                    max_froude_buf,
+                    pending_hdr: Vec::with_capacity(batch_cap * slab_cells),
+                    pending_wse: Vec::with_capacity(batch_cap * corner_total),
+                    pending_vel: Vec::with_capacity(batch_cap * corner_total * 4),
+                });
+                c_start = c_end;
+            }
+            let params_buf = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("sloping_derived_params"),
+                size: std::mem::size_of::<SlopingDerivedParams>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            allocated += std::mem::size_of::<SlopingDerivedParams>() as u64;
+            let mut telemetry = ctx.telemetry_base(requested, allocated, budget_bytes);
+            telemetry.upload_ms += t_up.elapsed().as_secs_f64() * 1e3;
+
+            Ok(Self {
+                ctx,
+                slabs,
+                params_buf,
+                owned_pixels: owned.owned_pixels,
+                product_order: products.to_vec(),
+                mask,
+                gravity,
+                tolerance,
+                batch_cap,
+                pending_steps: 0,
+                telemetry,
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn push_step(
+            &mut self,
+            owned: &crate::sloping::OwnedCellWeights,
+            meshes: &[crate::sloping::Mesh],
+            stencils: &[Vec<Option<crate::sloping::CellStencil>>],
+            prepared: &[crate::sloping::PreparedProfile],
+            nodes: &[crate::velocity::Nodes],
+            horiz_cell_values: Option<&[Vec<f32>]>,
+        ) -> Result<(), MapError> {
+            let t_pack = Instant::now();
+            for slab in &mut self.slabs {
+                for c in slab.cell_start..slab.cell_end {
+                    let [m, cell] = owned.owner_cells[c];
+                    let n = owned.cell_corners[c] as usize;
+                    let (wet, is_horiz, horiz_val) = if let Some(cv) = horiz_cell_values {
+                        let v = cv[m][cell];
+                        let w = !v.is_nan() && v > meshes[m].cells[cell].minimum + 0.001_f32;
+                        (w, true, v)
+                    } else {
+                        let w = prepared[m].is_wet(cell);
+                        match prepared[m].horizontal(cell) {
+                            Some(hv) => (w, true, hv),
+                            None => (w, false, 0.0_f32),
+                        }
+                    };
+                    let flags = u32::from(wet) | (u32::from(is_horiz) << 1) | ((n as u32) << 8);
+                    slab.pending_hdr.push([flags, horiz_val.to_bits()]);
+                    if n > 0 {
+                        if wet && !is_horiz {
+                            let lv = prepared[m].local_values(cell);
+                            if lv.len() == n {
+                                slab.pending_wse.extend_from_slice(lv);
+                            } else {
+                                slab.pending_wse.resize(slab.pending_wse.len() + n, 0.0);
+                            }
+                        } else {
+                            slab.pending_wse.resize(slab.pending_wse.len() + n, 0.0);
+                        }
+                        if wet {
+                            if let Some(stencil) = &stencils[m][cell] {
+                                for [vertex, slot] in stencil.corner_slots() {
+                                    let v = nodes[m].corners[vertex][slot];
+                                    slab.pending_vel.push(v[0]);
+                                    slab.pending_vel.push(v[1]);
+                                }
+                                for f in stencil.face_ids() {
+                                    let v = nodes[m].faces[f]
+                                        [usize::from(meshes[m].faces[f].cells[0] != cell)];
+                                    slab.pending_vel.push(v[0]);
+                                    slab.pending_vel.push(v[1]);
+                                }
+                            } else {
+                                slab.pending_vel.resize(slab.pending_vel.len() + n * 4, 0.0);
+                            }
+                        } else {
+                            slab.pending_vel.resize(slab.pending_vel.len() + n * 4, 0.0);
+                        }
+                    }
+                }
+            }
+            self.pending_steps += 1;
+            self.telemetry.upload_ms += t_pack.elapsed().as_secs_f64() * 1e3;
+            if self.pending_steps >= self.batch_cap {
+                self.flush_batch()?;
+            }
+            Ok(())
+        }
+
+        fn flush_batch(&mut self) -> Result<(), MapError> {
+            if self.pending_steps == 0 {
+                return Ok(());
+            }
+            let pipeline = self.ctx.sloping_derived_max_pipeline.as_ref().unwrap();
+            let bgl = pipeline.get_bind_group_layout(0);
+            let batch_len = self.pending_steps as u32;
+            let mut scalars_scratch = Vec::new();
+            for slab in &mut self.slabs {
+                let t_up = Instant::now();
+                self.ctx.queue.write_buffer(
+                    &slab.batch_hdr_buf,
+                    0,
+                    bytemuck::cast_slice(&slab.pending_hdr),
+                );
+                scalars_scratch.clear();
+                scalars_scratch.extend_from_slice(&slab.pending_wse);
+                let vel_base = scalars_scratch.len() as u32;
+                scalars_scratch.extend_from_slice(&slab.pending_vel);
+                if !scalars_scratch.is_empty() {
+                    self.ctx.queue.write_buffer(
+                        &slab.batch_scalars_buf,
+                        0,
+                        bytemuck::cast_slice(&scalars_scratch),
+                    );
+                }
+                self.telemetry.upload_ms += t_up.elapsed().as_secs_f64() * 1e3;
+
+                let t_cmp = Instant::now();
+                let (dx, dy) = dispatch_dims(slab.pix_len);
+                let params = SlopingDerivedParams {
+                    n_pixels: slab.pix_len as u32,
+                    n_cells: (slab.cell_end - slab.cell_start) as u32,
+                    batch_len,
+                    mask: self.mask,
+                    vel_weights_base: slab.wse_w_len as u32,
+                    wse_step_stride: slab.corner_total as u32,
+                    vel_base,
+                    vel_step_stride: (slab.corner_total * 4) as u32,
+                    tolerance: self.tolerance,
+                    gravity: self.gravity,
+                    dispatch_x_threads: dx * WORKGROUP_SIZE,
+                    zero_u32: 0,
+                };
+                self.ctx
+                    .queue
+                    .write_buffer(&self.params_buf, 0, bytemuck::bytes_of(&params));
+                let bg = self
+                    .ctx
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("sloping_derived_bg"),
+                        layout: &bgl,
+                        entries: &[
+                            wgpu::BindGroupEntry {
+                                binding: 0,
+                                resource: self.params_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 1,
+                                resource: slab.pixel_meta_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: slab.cell_meta_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: slab.weights_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: slab.batch_hdr_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: slab.batch_scalars_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: slab.max_dv_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: slab.max_dv2_buf.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: slab.max_froude_buf.as_entire_binding(),
+                            },
+                        ],
+                    });
+                let mut encoder =
+                    self.ctx
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("sloping_derived_enc"),
+                        });
+                {
+                    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                        label: Some("sloping_derived_pass"),
+                        timestamp_writes: None,
+                    });
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.dispatch_workgroups(dx, dy, 1);
+                }
+                self.ctx.queue.submit(Some(encoder.finish()));
+                self.telemetry.dispatches += 1;
+                self.telemetry.compute_ms += t_cmp.elapsed().as_secs_f64() * 1e3;
+
+                slab.pending_hdr.clear();
+                slab.pending_wse.clear();
+                slab.pending_vel.clear();
+            }
+            self.pending_steps = 0;
+            Ok(())
+        }
+
+        pub fn finish(mut self) -> Result<(Vec<Vec<f32>>, GpuTelemetry), MapError> {
+            self.flush_batch()?;
+            let t_rb = Instant::now();
+            let mut dv = if (self.mask & 1) != 0 {
+                vec![f32::NAN; self.owned_pixels]
+            } else {
+                Vec::new()
+            };
+            let mut dv2 = if (self.mask & 2) != 0 {
+                vec![f32::NAN; self.owned_pixels]
+            } else {
+                Vec::new()
+            };
+            let mut fr = if (self.mask & 4) != 0 {
+                vec![f32::NAN; self.owned_pixels]
+            } else {
+                Vec::new()
+            };
+            for slab in &self.slabs {
+                let bytes = (slab.pix_len * 4) as u64;
+                if (self.mask & 1) != 0 {
+                    let part: Vec<f32> = readback_buffer(
+                        &self.ctx.device,
+                        &self.ctx.queue,
+                        &slab.max_dv_buf,
+                        bytes,
+                        "sloping_dv_rb",
+                    )?;
+                    dv[slab.pix_start..slab.pix_start + slab.pix_len].copy_from_slice(&part);
+                }
+                if (self.mask & 2) != 0 {
+                    let part: Vec<f32> = readback_buffer(
+                        &self.ctx.device,
+                        &self.ctx.queue,
+                        &slab.max_dv2_buf,
+                        bytes,
+                        "sloping_dv2_rb",
+                    )?;
+                    dv2[slab.pix_start..slab.pix_start + slab.pix_len].copy_from_slice(&part);
+                }
+                if (self.mask & 4) != 0 {
+                    let part: Vec<f32> = readback_buffer(
+                        &self.ctx.device,
+                        &self.ctx.queue,
+                        &slab.max_froude_buf,
+                        bytes,
+                        "sloping_fr_rb",
+                    )?;
+                    fr[slab.pix_start..slab.pix_start + slab.pix_len].copy_from_slice(&part);
+                }
+            }
+            self.telemetry.readback_ms += t_rb.elapsed().as_secs_f64() * 1e3;
+
+            let mut out = Vec::with_capacity(self.product_order.len());
+            for name in &self.product_order {
+                match name.as_str() {
+                    "depth_x_velocity" => out.push(dv.clone()),
+                    "depth_x_velocity_squared" => out.push(dv2.clone()),
+                    "froude" => out.push(fr.clone()),
+                    _ => unreachable!(),
+                }
+            }
+            Ok((out, self.telemetry))
         }
     }
 }
@@ -2157,6 +3125,304 @@ mod tests {
             if !cpu_d[i].is_nan() {
                 assert_eq!(gpu_d[i].to_bits(), cpu_d[i].to_bits());
                 assert_eq!(gpu_w[i].to_bits(), cpu_w[i].to_bits());
+            }
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_sloping_derived_max_matches_cpu_bit_for_bit() {
+        let caps = capabilities();
+        if caps["available"] != true {
+            return;
+        }
+        use crate::{sloping, velocity};
+        // 2x2 unit square mesh (4 physical cells, 12 faces, 9 vertices).
+        let mut cells = Vec::new();
+        for _ in 0..4 {
+            cells.push(sloping::Cell {
+                minimum: 0.0,
+                virtual_cell: false,
+            });
+        }
+        // Build vertices (3x3 grid) and faces.
+        let vid = |c: usize, r: usize| r * 3 + c;
+        let mut face_defs: Vec<([usize; 2], [usize; 2], f32, [f32; 2], bool)> = Vec::new();
+        // Vertical faces (normal +x)
+        for r in 0..2 {
+            for c in 0..3 {
+                let left = if c == 0 { None } else { Some(r * 2 + (c - 1)) };
+                let right = if c == 2 { None } else { Some(r * 2 + c) };
+                let (ca, cb, perim) = match (left, right) {
+                    (Some(a), Some(b)) => (a, b, false),
+                    (Some(a), None) => {
+                        let v_idx = cells.len();
+                        cells.push(sloping::Cell {
+                            minimum: 0.0,
+                            virtual_cell: true,
+                        });
+                        (a, v_idx, true)
+                    }
+                    (None, Some(b)) => {
+                        let v_idx = cells.len();
+                        cells.push(sloping::Cell {
+                            minimum: 0.0,
+                            virtual_cell: true,
+                        });
+                        (b, v_idx, true)
+                    }
+                    (None, None) => unreachable!(),
+                };
+                face_defs.push(([ca, cb], [vid(c, r), vid(c, r + 1)], 1.0, [1.0, 0.0], perim));
+            }
+        }
+        // Horizontal faces (normal +y)
+        for r in 0..3 {
+            for c in 0..2 {
+                let bot = if r == 0 { None } else { Some((r - 1) * 2 + c) };
+                let top = if r == 2 { None } else { Some(r * 2 + c) };
+                let (ca, cb, perim) = match (bot, top) {
+                    (Some(a), Some(b)) => (a, b, false),
+                    (Some(a), None) => {
+                        let v_idx = cells.len();
+                        cells.push(sloping::Cell {
+                            minimum: 0.0,
+                            virtual_cell: true,
+                        });
+                        (a, v_idx, true)
+                    }
+                    (None, Some(b)) => {
+                        let v_idx = cells.len();
+                        cells.push(sloping::Cell {
+                            minimum: 0.0,
+                            virtual_cell: true,
+                        });
+                        (b, v_idx, true)
+                    }
+                    (None, None) => unreachable!(),
+                };
+                face_defs.push(([ca, cb], [vid(c, r), vid(c + 1, r)], 1.0, [0.0, 1.0], perim));
+            }
+        }
+        let mut faces = Vec::new();
+        let mut normals = Vec::new();
+        let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); 9];
+        let mut cell_faces: Vec<Vec<usize>> = vec![Vec::new(); cells.len()];
+        for (fi, &(fc, fv, len, n, perim)) in face_defs.iter().enumerate() {
+            let p0 = [(fv[0] % 3) as f64, (fv[0] / 3) as f64];
+            let p1 = [(fv[1] % 3) as f64, (fv[1] / 3) as f64];
+            faces.push(sloping::Face {
+                cells: fc,
+                vertices: fv,
+                application: [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5],
+                minimum: 0.0,
+                perimeter: perim,
+            });
+            normals.push(velocity::FaceNormal {
+                normal: n,
+                length: len,
+            });
+            vert_faces[fv[0]].push(fi);
+            vert_faces[fv[1]].push(fi);
+            cell_faces[fc[0]].push(fi);
+            if !cells[fc[1]].virtual_cell {
+                cell_faces[fc[1]].push(fi);
+            }
+        }
+        // Order each physical cell's faces CCW around the cell center.
+        for c_idx in 0..4 {
+            let cx = (c_idx % 2) as f64 + 0.5;
+            let cy = (c_idx / 2) as f64 + 0.5;
+            cell_faces[c_idx].sort_by(|&a, &b| {
+                let ang = |fi: usize| {
+                    let ap = faces[fi].application;
+                    (ap[1] - cy).atan2(ap[0] - cx)
+                };
+                ang(a).total_cmp(&ang(b))
+            });
+        }
+        let mut corners = Vec::new();
+        for (vi, vf) in vert_faces.into_iter().enumerate() {
+            let pt = [(vi % 3) as f64, (vi / 3) as f64];
+            // Sort incident faces CCW by angle of far endpoint.
+            let mut ordered = vf;
+            ordered.sort_by(|&a, &b| {
+                let ang = |fi: usize| {
+                    let fv = faces[fi].vertices;
+                    let other = if fv[0] == vi { fv[1] } else { fv[0] };
+                    let op = [(other % 3) as f64, (other / 3) as f64];
+                    (op[1] - pt[1]).atan2(op[0] - pt[0])
+                };
+                ang(a).total_cmp(&ang(b))
+            });
+            let k = ordered.len();
+            let ccw: Vec<usize> = (0..k).map(|i| (i + 1) % k).collect();
+            let cw: Vec<usize> = (0..k).map(|i| (i + k - 1) % k).collect();
+            corners.push(sloping::Corner {
+                point: pt,
+                faces: ordered,
+                ccw,
+                cw,
+            });
+        }
+        let mesh = sloping::Mesh {
+            cells,
+            faces,
+            corners,
+        };
+        let mut stencils = sloping::prepare_stencils(&mesh, &cell_faces).unwrap();
+        for c_idx in 0..4 {
+            let cx = (c_idx % 2) as f64 + 0.5;
+            let cy = (c_idx / 2) as f64 + 0.5;
+            if let Some(st) = stencils[c_idx].as_mut() {
+                let x0 = (c_idx % 2) as f64;
+                let y0 = (c_idx / 2) as f64;
+                st.physical_ring = vec![
+                    [x0, y0],
+                    [x0 + 1.0, y0],
+                    [x0 + 1.0, y0 + 1.0],
+                    [x0, y0 + 1.0],
+                    [x0, y0],
+                ];
+                let _ = (cx, cy);
+            }
+        }
+        let width = 32;
+        let height = 32;
+        let transform = [0.0, 2.0 / width as f64, 0.0, 2.0, 0.0, -2.0 / height as f64];
+        let mut owner = vec![0_u32; width * height];
+        let mut terrain = vec![0.0_f32; width * height];
+        for r in 0..height {
+            for c in 0..width {
+                let x = transform[0] + (c as f64 + 0.5) * transform[1];
+                let y = transform[3] + (r as f64 + 0.5) * transform[5];
+                let cx = if x < 1.0 { 0 } else { 1 };
+                let cy = if y < 1.0 { 0 } else { 1 };
+                owner[r * width + c] = (cy * 2 + cx + 1) as u32;
+                terrain[r * width + c] = 0.25 + ((r * 7 + c * 11) % 23) as f32 * 0.08;
+            }
+        }
+        let owner_cells = vec![[0, 0], [0, 1], [0, 2], [0, 3]];
+        let window = sloping::RasterWindow::new(
+            transform,
+            [32, 32],
+            [width, height],
+            transform,
+            &owner,
+            &terrain,
+            &owner_cells,
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let owned =
+            sloping::OwnedCellWeights::prepare(std::slice::from_ref(&stencils), &window, &pool)
+                .unwrap();
+        let vel_cache =
+            velocity::VelocityMeshCache::prepare(&mesh, &stencils, &normals, &pool).unwrap();
+        let vel_weights = velocity::VelocityWeights::prepare(
+            std::slice::from_ref(&mesh),
+            std::slice::from_ref(&stencils),
+            &window,
+            &owned,
+            [width, height],
+            &pool,
+        )
+        .unwrap();
+
+        let products: Vec<String> = velocity::DERIVED.iter().map(|s| (*s).to_string()).collect();
+        let gravity = 32.174_f32;
+        let mut gpu_session = SlopingDerivedMaxSession::new(
+            Accelerator::GpuStrict,
+            64 << 20,
+            &owned,
+            &vel_weights,
+            &products,
+            gravity,
+            0.001,
+            3,
+        )
+        .unwrap();
+        let mut cpu_max = vec![vec![f32::NAN; width * height]; 3];
+
+        for step in 0..7 {
+            let mut wse = vec![0.0_f32; mesh.cells.len()];
+            for c in 0..4 {
+                wse[c] = 0.8 + step as f32 * 0.35 + c as f32 * 0.21;
+            }
+            let fv: Vec<f32> = (0..mesh.faces.len())
+                .map(|f| ((step + f) % 5) as f32 * 0.7 - 1.1)
+                .collect();
+            let (prep, fw) = sloping::prepare_profile_with_faces(
+                &mesh,
+                &stencils,
+                &wse,
+                0.001,
+                &pool,
+                sloping::Options::default(),
+            )
+            .unwrap();
+            let (mut d_cpu, mut w_cpu) = sloping::render_profile(
+                std::slice::from_ref(&stencils),
+                std::slice::from_ref(&prep),
+                &window,
+                0.001,
+                &pool,
+            )
+            .unwrap();
+            crate::finalize::apply(&mut d_cpu, &mut w_cpu, &pool);
+            let v_cpu = velocity::render_on_source_grid(
+                &[(&mesh, &stencils, &wse, &normals, &fv)],
+                &window,
+                &d_cpu,
+                &pool,
+                [width, height],
+            )
+            .unwrap();
+            velocity::accumulate_derived_max_in_pool(
+                &products,
+                &d_cpu,
+                &v_cpu,
+                gravity,
+                &mut cpu_max,
+                &pool,
+            )
+            .unwrap();
+
+            let nodes =
+                velocity::reconstruct_cached(&mesh, &vel_cache, &fw, &normals, &fv, &pool).unwrap();
+            gpu_session
+                .push_step(
+                    &owned,
+                    std::slice::from_ref(&mesh),
+                    std::slice::from_ref(&stencils),
+                    std::slice::from_ref(&prep),
+                    std::slice::from_ref(&nodes),
+                    None,
+                )
+                .unwrap();
+        }
+        let (gpu_owned_max, telem) = gpu_session.finish().unwrap();
+        assert_eq!(telem.executed, "gpu");
+        assert!(telem.dispatches >= 3);
+        for p_idx in 0..3 {
+            let gpu_full = owned.scatter_to_window(&gpu_owned_max[p_idx], f32::NAN);
+            for i in 0..width * height {
+                assert_eq!(
+                    gpu_full[i].is_nan(),
+                    cpu_max[p_idx][i].is_nan(),
+                    "mask diff prod={p_idx} px={i}"
+                );
+                if !cpu_max[p_idx][i].is_nan() {
+                    assert_eq!(
+                        gpu_full[i].to_bits(),
+                        cpu_max[p_idx][i].to_bits(),
+                        "bit diff prod={p_idx} px={i}: gpu={} cpu={}",
+                        gpu_full[i],
+                        cpu_max[p_idx][i]
+                    );
+                }
             }
         }
     }

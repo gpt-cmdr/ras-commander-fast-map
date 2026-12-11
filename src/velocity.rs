@@ -547,6 +547,170 @@ pub fn reconstruct(
     Ok(Nodes { faces, corners })
 }
 
+#[derive(Clone, Copy)]
+struct FaceSideGeom {
+    neighbours: Option<(usize, usize)>,
+    coef: Coef,
+}
+
+/// Static mesh-level geometry cache for velocity reconstruction: precomputes
+/// each face's ring neighbours, 2x2 least-squares inverse (`Coef`), and
+/// inverse face polyline lengths once per mesh instead of once per timestep.
+pub(crate) struct VelocityMeshCache {
+    sides: Vec<[FaceSideGeom; 2]>,
+    inv_length: Vec<f32>,
+}
+
+impl VelocityMeshCache {
+    pub(crate) fn prepare(
+        mesh: &Mesh,
+        stencils: &[Option<CellStencil>],
+        normals: &[FaceNormal],
+        pool: &rayon::ThreadPool,
+    ) -> Result<Self, MapError> {
+        let nf = mesh.faces.len();
+        if normals.len() != nf || stencils.len() != mesh.cells.len() {
+            return Err(MapError::Invalid("velocity input dimensions".into()));
+        }
+        let cell_faces: Vec<Vec<usize>> = stencils
+            .iter()
+            .map(|s| s.as_ref().map_or_else(Vec::new, |s| s.face_ids().collect()))
+            .collect();
+        let make_side = |cell: usize, f: usize| -> FaceSideGeom {
+            let ring = &cell_faces[cell];
+            let Some(pos) = ring.iter().position(|&id| id == f) else {
+                return FaceSideGeom {
+                    neighbours: None,
+                    coef: Coef::default(),
+                };
+            };
+            let n = ring.len();
+            let cw = ring[(pos + n - 1) % n];
+            let ccw = ring[(pos + 1) % n];
+            let mut coef = Coef::default();
+            coef.add(normals[cw].normal, 1.0);
+            coef.add(normals[ccw].normal, 1.0);
+            coef.add(normals[f].normal, 1.0);
+            coef.complete();
+            FaceSideGeom {
+                neighbours: Some((cw, ccw)),
+                coef,
+            }
+        };
+        let sides: Vec<[FaceSideGeom; 2]> = pool.install(|| {
+            mesh.faces
+                .par_iter()
+                .enumerate()
+                .map(|(f, face)| [make_side(face.cells[0], f), make_side(face.cells[1], f)])
+                .collect()
+        });
+        let inv_length: Vec<f32> = normals.iter().map(|n| 1.0_f32 / n.length).collect();
+        Ok(Self { sides, inv_length })
+    }
+}
+
+/// Parallel cached velocity node reconstruction (`0 ULP` bit-identical to [`reconstruct`]).
+pub(crate) fn reconstruct_cached(
+    mesh: &Mesh,
+    cache: &VelocityMeshCache,
+    water: &[FaceWater],
+    normals: &[FaceNormal],
+    velocity: &[f32],
+    pool: &rayon::ThreadPool,
+) -> Result<Nodes, MapError> {
+    let nf = mesh.faces.len();
+    if water.len() != nf || normals.len() != nf || velocity.len() != nf || cache.sides.len() != nf {
+        return Err(MapError::Invalid("velocity input dimensions".into()));
+    }
+    let connected = |f: usize| water[f].connection.connected();
+    let eval_side = |geom: FaceSideGeom, f: usize| -> [f32; 2] {
+        let n = normals[f].normal;
+        let u = velocity[f];
+        let Some((cw, ccw)) = geom.neighbours else {
+            return [u * n[0], u * n[1]];
+        };
+        let t = [n[1], -n[0]];
+        let mut along = 0.0_f32;
+        if connected(cw) || connected(ccw) {
+            let mut bx = normals[cw].normal[0] * velocity[cw];
+            let mut by = normals[cw].normal[1] * velocity[cw];
+            bx += normals[ccw].normal[0] * velocity[ccw];
+            by += normals[ccw].normal[1] * velocity[ccw];
+            bx += n[0] * u;
+            by += n[1] * u;
+            let v = geom.coef.solve(bx, by);
+            along = v[0] * t[0] + v[1] * t[1];
+        }
+        [u * n[0] + along * t[0], u * n[1] + along * t[1]]
+    };
+    let (faces, corners) = pool.install(|| {
+        let faces: Vec<[[f32; 2]; 2]> = (0..nf)
+            .into_par_iter()
+            .map(|f| {
+                let s = cache.sides[f];
+                let a = eval_side(s[0], f);
+                let b = eval_side(s[1], f);
+                if connected(f) {
+                    let m = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+                    [m, m]
+                } else {
+                    [a, b]
+                }
+            })
+            .collect();
+        let corners: Vec<Vec<[f32; 2]>> = mesh
+            .corners
+            .par_iter()
+            .enumerate()
+            .map(|(vertex, corner)| {
+                let k = corner.faces.len();
+                if corner
+                    .faces
+                    .iter()
+                    .all(|&f| water[f].values == [crate::sloping::NODATA; 2])
+                {
+                    return vec![[0.0, 0.0]; k];
+                }
+                let at_a = |f: usize| mesh.faces[f].vertices[0] == vertex;
+                (0..k)
+                    .map(|slot| {
+                        let (start, end) = arc(corner, slot, connected);
+                        let (mut x, mut y, mut total) = (0.0_f32, 0.0_f32, 0.0_f32);
+                        let mut i = start;
+                        loop {
+                            let f = corner.faces[i];
+                            let w = cache.inv_length[f];
+                            let v = if i == start && !at_a(f) {
+                                faces[f][1]
+                            } else {
+                                faces[f][0]
+                            };
+                            x += v[0] * w;
+                            y += v[1] * w;
+                            total += w;
+                            i = corner.ccw[i];
+                            if i == end {
+                                break;
+                            }
+                        }
+                        let f = corner.faces[end];
+                        if !connected(f) {
+                            let w = cache.inv_length[f];
+                            let v = if at_a(f) { faces[f][1] } else { faces[f][0] };
+                            x += v[0] * w;
+                            y += v[1] * w;
+                            total += w;
+                        }
+                        [x / total, y / total]
+                    })
+                    .collect()
+            })
+            .collect();
+        (faces, corners)
+    });
+    Ok(Nodes { faces, corners })
+}
+
 /// Velocity magnitude at `point` inside `stencil`'s cell `cell`.
 pub fn pixel(
     stencil: &CellStencil,
@@ -872,18 +1036,13 @@ impl SourceLattice {
     }
 }
 
-/// Square cells use a raster-row fast path: normalize the first covered
-/// centre, then step in normalized coordinates. Subtracting the cell origin
-/// independently at each centre changes Float32 ties at large coordinates.
-fn square_pixel(
+fn square_pixel_weights(
     stencil: &CellStencil,
-    cell: usize,
     mesh: &Mesh,
-    nodes: &Nodes,
     lattice: SourceLattice,
     col: usize,
     row: usize,
-) -> Option<f32> {
+) -> Option<[f32; 8]> {
     let [left, bottom, right, top] = stencil.square_bounds()?;
     let gt = lattice.tile_transform(col / lattice.tile, row / lattice.tile);
     let mut first_col = ((left - gt[0]) / gt[1]).floor() as i64;
@@ -943,7 +1102,349 @@ fn square_pixel(
         weights[next] -= donation;
         weights[4 + i] = donation * 2.0;
     }
+    Some(weights)
+}
+
+/// Square cells use a raster-row fast path: normalize the first covered
+/// centre, then step in normalized coordinates. Subtracting the cell origin
+/// independently at each centre changes Float32 ties at large coordinates.
+fn square_pixel(
+    stencil: &CellStencil,
+    cell: usize,
+    mesh: &Mesh,
+    nodes: &Nodes,
+    lattice: SourceLattice,
+    col: usize,
+    row: usize,
+) -> Option<f32> {
+    let weights = square_pixel_weights(stencil, mesh, lattice, col, row)?;
     Some(paint(stencil, cell, mesh, nodes, &weights))
+}
+
+/// Compact CSR cell-grouped SoA donated velocity weights aligned 1-to-1 with
+/// `sloping::OwnedCellWeights` (`2 * n` weights per owned pixel: `n` corners
+/// then `n` faces). Includes exact square-cell and source-tile history-replayed
+/// weights so multi-timestep velocity rendering is a pure `binary32` SIMD/GPU pass.
+pub(crate) struct VelocityWeights {
+    /// Flat SoA donated weights (`len == 2 * owned.weights.len()`).
+    /// For owner cell `c` with `len = cell_offsets[c+1] - cell_offsets[c]` and `n = cell_corners[c]`:
+    /// node `k in 0..2*n` weights live at `weights[2 * weight_offsets[c] + k * len .. + (k + 1) * len]`.
+    pub(crate) weights: Vec<f32>,
+    /// Cells whose history-sensitive fallback could not be eagerly replayed (e.g. missing physical ring
+    /// or non-square lattice); rendered via the original scalar path if ever wet.
+    pub(crate) uncached: Vec<bool>,
+    lattice: Option<SourceLattice>,
+}
+
+impl VelocityWeights {
+    pub(crate) fn estimate_bytes(
+        owned: &crate::sloping::OwnedCellWeights,
+    ) -> Result<u64, MapError> {
+        let w_bytes = (owned.weights.len() as u64)
+            .checked_mul(8)
+            .ok_or_else(|| MapError::Budget("velocity weight estimate overflow".into()))?;
+        Ok(w_bytes.saturating_add(owned.owner_cells.len() as u64))
+    }
+
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    pub(crate) fn all_cached(&self) -> bool {
+        !self.uncached.iter().any(|&u| u)
+    }
+
+    pub(crate) fn prepare(
+        meshes: &[Mesh],
+        stencils: &[Vec<Option<CellStencil>>],
+        window: &crate::sloping::RasterWindow<'_>,
+        owned: &crate::sloping::OwnedCellWeights,
+        source_shape: [usize; 2],
+        pool: &rayon::ThreadPool,
+    ) -> Result<Self, MapError> {
+        let lattice =
+            match SourceLattice::new(window.source_transform, window.source_tile, source_shape) {
+                Ok(l) => Some(l),
+                Err(MapError::Unsupported(_)) => None,
+                Err(e) => return Err(e),
+            };
+        let n_cells = owned.owner_cells.len();
+        let w_len = owned
+            .weights
+            .len()
+            .checked_mul(2)
+            .ok_or_else(|| MapError::Budget("velocity weight buffer overflow".into()))?;
+        let mut weights = vec![0.0_f32; w_len];
+        let mut uncached = vec![false; n_cells];
+        let width = window.width;
+        let gt = window.source_transform;
+        let col = ((window.transform[0] - gt[0]) / gt[1]).round() as usize;
+        let row = ((window.transform[3] - gt[3]) / gt[5]).round() as usize;
+
+        let mut tasks: Vec<(usize, &mut [f32], &mut bool)> = Vec::with_capacity(n_cells);
+        let mut w_rest = weights.as_mut_slice();
+        for (c, flag_slot) in uncached.iter_mut().enumerate() {
+            let seg = (owned.weight_offsets[c + 1] - owned.weight_offsets[c]) * 2;
+            let (head, tail) = w_rest.split_at_mut(seg);
+            w_rest = tail;
+            if seg > 0 {
+                tasks.push((c, head, flag_slot));
+            }
+        }
+
+        pool.install(|| {
+            tasks.into_par_iter().try_for_each_init(
+                || WeightScratch::new(0),
+                |scratch, (c, out_w, uncached_flag)| -> Result<(), MapError> {
+                    let [m, cell] = owned.owner_cells[c];
+                    let Some(stencil) = &stencils[m][cell] else {
+                        return Ok(());
+                    };
+                    let n = owned.cell_corners[c] as usize;
+                    let off = owned.cell_offsets[c] as usize;
+                    let len = owned.cell_offsets[c + 1] as usize - off;
+                    let pix_slice = &owned.pixel_index[off..off + len];
+                    let mut flagged = false;
+                    for p in 0..len {
+                        let win_i = pix_slice[p] as usize;
+                        if let Some(w8) = lattice.and_then(|lat| {
+                            square_pixel_weights(
+                                stencil,
+                                &meshes[m],
+                                lat,
+                                col + win_i % width,
+                                row + win_i / width,
+                            )
+                        }) {
+                            for k in 0..8 {
+                                out_w[k * len + p] = w8[k];
+                            }
+                            continue;
+                        }
+                        let pt = [
+                            window.transform[0]
+                                + ((win_i % width) as f64 + 0.5) * window.transform[1],
+                            window.transform[3]
+                                + ((win_i / width) as f64 + 0.5) * window.transform[5],
+                        ];
+                        let pt = lattice.map_or(pt, |lat| {
+                            lat.point(col + win_i % width, row + win_i / width)
+                        });
+                        let w = stencil.donated_weights(pt, scratch)?;
+                        for k in 0..(2 * n) {
+                            out_w[k * len + p] = w[k];
+                        }
+                        if stencil.history_sensitive(scratch) {
+                            flagged = true;
+                        }
+                    }
+                    if flagged {
+                        if let Some(lat) = lattice
+                            && !stencil.physical_ring.is_empty()
+                        {
+                            let ring = &stencil.physical_ring;
+                            let [tw, th] = window.source_tile;
+                            let fold = |axis: usize, f: fn(f64, f64) -> f64, start: f64| {
+                                ring.iter().map(|p| p[axis]).fold(start, f)
+                            };
+                            let (minx, maxx) = (
+                                fold(0, f64::min, f64::INFINITY),
+                                fold(0, f64::max, f64::NEG_INFINITY),
+                            );
+                            let (miny, maxy) = (
+                                fold(1, f64::min, f64::INFINITY),
+                                fold(1, f64::max, f64::NEG_INFINITY),
+                            );
+                            let c0 = (((minx - gt[0]) / gt[1]).floor() as i64)
+                                .max(col as i64)
+                                .max(0) as usize;
+                            let c1 = (((maxx - gt[0]) / gt[1]).ceil() as i64)
+                                .min((col + width) as i64)
+                                .max(0) as usize;
+                            let r0 = (((maxy - gt[3]) / gt[5]).floor() as i64)
+                                .max(row as i64)
+                                .max(0) as usize;
+                            let r1 = (((miny - gt[3]) / gt[5]).ceil() as i64)
+                                .min((row + window.height) as i64)
+                                .max(0) as usize;
+                            if c0 < c1 && r0 < r1 {
+                                for ty in r0 / th..=(r1 - 1) / th {
+                                    for tx in c0 / tw..=(c1 - 1) / tw {
+                                        let tile_gt = lat.tile_transform(tx, ty);
+                                        let burned = crate::ownership::burn_ring(
+                                            ring,
+                                            terrio::ops::rasterize::Grid {
+                                                geo_transform: tile_gt,
+                                                cols: tw,
+                                                rows: th,
+                                                crs: Default::default(),
+                                            },
+                                        )?;
+                                        let mut r_scratch = WeightScratch::new(n);
+                                        let mut native_index = 0;
+                                        for (bi, &inside) in burned.iter().enumerate() {
+                                            if inside == 0 {
+                                                continue;
+                                            }
+                                            if native_index % 256 == 0 {
+                                                r_scratch.clear_donation_history();
+                                            }
+                                            native_index += 1;
+                                            let pt = [
+                                                tile_gt[0] + ((bi % tw) as f64 + 0.5) * tile_gt[1],
+                                                tile_gt[3] + ((bi / tw) as f64 + 0.5) * tile_gt[5],
+                                            ];
+                                            let w = stencil.donated_weights_with_history(
+                                                pt,
+                                                &mut r_scratch,
+                                                true,
+                                            )?;
+                                            let (gc, gr) = (tx * tw + bi % tw, ty * th + bi / tw);
+                                            if (col..col + width).contains(&gc)
+                                                && (row..row + window.height).contains(&gr)
+                                            {
+                                                let win_i = ((gr - row) * width + gc - col) as u32;
+                                                if let Ok(p) = pix_slice.binary_search(&win_i) {
+                                                    for k in 0..(2 * n) {
+                                                        out_w[k * len + p] = w[k];
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            *uncached_flag = true;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+
+        Ok(Self {
+            weights,
+            uncached,
+            lattice,
+        })
+    }
+
+    /// Gather-free AVX-512 / AVX2 / NEON SIMD velocity render in compact owned-pixel order.
+    /// Bit-identical (`0 ULP`) to `render_on_source_grid` at every owned pixel.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_owned_simd(
+        &self,
+        meshes: &[Mesh],
+        stencils: &[Vec<Option<CellStencil>>],
+        nodes: &[Nodes],
+        owned: &crate::sloping::OwnedCellWeights,
+        clip_depth_owned: &[f32],
+        window: &crate::sloping::RasterWindow<'_>,
+        pool: &rayon::ThreadPool,
+    ) -> Result<Vec<f32>, MapError> {
+        assert_eq!(clip_depth_owned.len(), owned.owned_pixels);
+        let mut vel = vec![f32::NAN; owned.owned_pixels];
+        let n_cells = owned.owner_cells.len();
+        let width = window.width;
+        let gt = window.source_transform;
+        let col = ((window.transform[0] - gt[0]) / gt[1]).round() as usize;
+        let row = ((window.transform[3] - gt[3]) / gt[5]).round() as usize;
+
+        let mut tasks: Vec<(usize, &mut [f32])> = Vec::with_capacity(n_cells);
+        let mut v_rest = vel.as_mut_slice();
+        for c in 0..n_cells {
+            let len = (owned.cell_offsets[c + 1] - owned.cell_offsets[c]) as usize;
+            let (head, tail) = v_rest.split_at_mut(len);
+            v_rest = tail;
+            if len > 0 {
+                tasks.push((c, head));
+            }
+        }
+
+        pool.install(|| {
+            tasks.into_par_iter().try_for_each_init(
+                || (WeightScratch::new(0), Vec::<[f32; 2]>::new()),
+                |(scratch, node_xy), (c, v_out)| -> Result<(), MapError> {
+                    let off = owned.cell_offsets[c] as usize;
+                    let len = v_out.len();
+                    let clip = &clip_depth_owned[off..off + len];
+                    if !clip.iter().any(|&d| d > 0.0) {
+                        return Ok(());
+                    }
+                    let [m, cell] = owned.owner_cells[c];
+                    let Some(stencil) = &stencils[m][cell] else {
+                        return Ok(());
+                    };
+                    if !self.uncached[c] {
+                        let n = owned.cell_corners[c] as usize;
+                        if n == 0 {
+                            return Ok(());
+                        }
+                        node_xy.clear();
+                        node_xy.reserve(2 * n);
+                        for [vertex, slot] in stencil.corner_slots() {
+                            node_xy.push(nodes[m].corners[vertex][slot]);
+                        }
+                        for f in stencil.face_ids() {
+                            node_xy.push(
+                                nodes[m].faces[f][usize::from(meshes[m].faces[f].cells[0] != cell)],
+                            );
+                        }
+                        let w_start = owned.weight_offsets[c] * 2;
+                        let w_end = owned.weight_offsets[c + 1] * 2;
+                        crate::simd::velocity_paint_cell_soa(
+                            node_xy,
+                            &self.weights[w_start..w_end],
+                            clip,
+                            v_out,
+                        );
+                        return Ok(());
+                    }
+                    // Exact scalar fallback for uncached history-sensitive cells.
+                    let pix_slice = &owned.pixel_index[off..off + len];
+                    let mut needs_replay = false;
+                    for p in 0..len {
+                        let d = clip[p];
+                        if d.is_nan() || d <= 0.0 {
+                            continue;
+                        }
+                        let win_i = pix_slice[p] as usize;
+                        let pt = [
+                            window.transform[0]
+                                + ((win_i % width) as f64 + 0.5) * window.transform[1],
+                            window.transform[3]
+                                + ((win_i / width) as f64 + 0.5) * window.transform[5],
+                        ];
+                        let pt = self.lattice.map_or(pt, |lat| {
+                            lat.point(col + win_i % width, row + win_i / width)
+                        });
+                        v_out[p] = pixel(stencil, cell, &meshes[m], &nodes[m], pt, scratch)?;
+                        if stencil.history_sensitive(scratch) {
+                            needs_replay = true;
+                        }
+                    }
+                    if needs_replay {
+                        for (win_i, value) in replay_cell_on_lattice(
+                            stencil,
+                            cell,
+                            &meshes[m],
+                            &nodes[m],
+                            gt,
+                            window.source_tile,
+                            [col, row, window.width, window.height],
+                            self.lattice,
+                        )? {
+                            if let Ok(p) = pix_slice.binary_search(&(win_i as u32))
+                                && clip[p] > 0.0
+                            {
+                                v_out[p] = value;
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        })?;
+        Ok(vel)
+    }
 }
 
 /// Experimental qualification entry point using the full original source grid.
@@ -960,6 +1461,39 @@ pub fn render_on_source_grid(
         Err(MapError::Unsupported(_)) => render(meshes, window, depth, pool),
         Err(error) => Err(error),
     }
+}
+
+/// Like [`render_on_source_grid`], reusing precomputed `FaceWater` and
+/// [`VelocityMeshCache`] to avoid recomputing `mesh.reconstruct` and `Coef`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn render_on_source_grid_cached(
+    meshes: &[(
+        &Mesh,
+        &[Option<CellStencil>],
+        &[FaceWater],
+        &VelocityMeshCache,
+        &[FaceNormal],
+        &[f32],
+    )],
+    window: &crate::sloping::RasterWindow<'_>,
+    depth: &[f32],
+    pool: &rayon::ThreadPool,
+    source_shape: [usize; 2],
+) -> Result<Vec<f32>, MapError> {
+    let lattice =
+        match SourceLattice::new(window.source_transform, window.source_tile, source_shape) {
+            Ok(l) => Some(l),
+            Err(MapError::Unsupported(_)) => None,
+            Err(error) => return Err(error),
+        };
+    let mut nodes = Vec::with_capacity(meshes.len());
+    for &(mesh, _stencils, water, cache, normals, velocity) in meshes {
+        nodes.push(reconstruct_cached(
+            mesh, cache, water, normals, velocity, pool,
+        )?);
+    }
+    let refs: Vec<(&Mesh, &[Option<CellStencil>])> = meshes.iter().map(|m| (m.0, m.1)).collect();
+    render_nodes_impl(&refs, &nodes, window, depth, pool, lattice)
 }
 
 /// Velocity magnitude for a rendered window: drawn where `depth > 0` (NaN
@@ -993,6 +1527,19 @@ fn render_impl(
             .collect();
         nodes.push(reconstruct(mesh, &rings, &water, normals, velocity)?);
     }
+    let refs: Vec<(&Mesh, &[Option<CellStencil>])> = meshes.iter().map(|m| (m.0, m.1)).collect();
+    render_nodes_impl(&refs, &nodes, window, depth, pool, lattice)
+}
+
+#[allow(clippy::type_complexity)]
+fn render_nodes_impl(
+    meshes: &[(&Mesh, &[Option<CellStencil>])],
+    nodes: &[Nodes],
+    window: &crate::sloping::RasterWindow<'_>,
+    depth: &[f32],
+    pool: &rayon::ThreadPool,
+    lattice: Option<SourceLattice>,
+) -> Result<Vec<f32>, MapError> {
     if depth.len() != window.width * window.height {
         return Err(MapError::Internal("velocity window size mismatch".into()));
     }
