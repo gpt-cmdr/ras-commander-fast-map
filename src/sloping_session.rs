@@ -396,7 +396,10 @@ fn render(
     pool: &rayon::ThreadPool,
     options: sloping::Options,
     weights: Option<&sloping::PixelWeights>,
+    owned_wse: Option<&sloping::OwnedCellWeights>,
     normals: Option<&[Vec<crate::velocity::FaceNormal>]>,
+    vel_caches: Option<&[crate::velocity::VelocityMeshCache]>,
+    owned_vel: Option<&crate::velocity::VelocityWeights>,
     foreign: &[usize],
     hydraulic_cache: Option<&Mutex<Retained<String, Vec<sloping::PreparedProfile>>>>,
     pinned: Option<&PinnedHydraulics>,
@@ -431,16 +434,27 @@ fn render(
     });
     let hydraulic_reused = cached.is_some();
     let mut new_prepared = Vec::new();
+    let mut face_waters: Vec<Vec<sloping::FaceWater>> = Vec::new();
     let mut cell_values = Vec::new();
     if !hydraulic_reused {
         for ((mesh, stencil), filename) in meshes.iter().zip(stencils).zip(&profile.values_files) {
             let wse = values(&model::resolve(base, filename), mesh.cells.len())?;
             // Only a staged mesh without owner cells has no faces; nothing reads it.
-            new_prepared.push(if mesh.faces.is_empty() {
-                sloping::PreparedProfile::unread(options)
+            if mesh.faces.is_empty() {
+                new_prepared.push(sloping::PreparedProfile::unread(options));
+                if normals.is_some() && options.corner_fit_bound.is_none() {
+                    face_waters.push(Vec::new());
+                }
+            } else if normals.is_some() && options.corner_fit_bound.is_none() {
+                let (prep, fw) =
+                    sloping::prepare_profile_with_faces(mesh, stencil, &wse, 0.001, pool, options)?;
+                new_prepared.push(prep);
+                face_waters.push(fw);
             } else {
-                sloping::prepare_profile_with_options(mesh, stencil, &wse, 0.001, pool, options)?
-            });
+                new_prepared.push(sloping::prepare_profile_with_options(
+                    mesh, stencil, &wse, 0.001, pool, options,
+                )?);
+            }
             if needs_cells {
                 cell_values.push(wse);
             }
@@ -465,8 +479,17 @@ fn render(
     let mut corner_bound = corner_bound_record(options, &prepared);
     let hydraulic_seconds = tick.elapsed().as_secs_f64();
     let tick = Instant::now();
-    let (mut depth, mut wse) =
-        sloping::render_profile_cached(stencils, &prepared, window, 0.001, pool, weights)?;
+    let (mut depth, mut wse) = if let Some(owned) =
+        owned_wse.filter(|_| options.render_mode != sloping::RenderMode::WithFaces)
+    {
+        let (d_own, w_own) = owned.render_owned_simd(&prepared, 0.001, pool, true, sloping::NODATA);
+        (
+            owned.scatter_to_window(&d_own, sloping::NODATA),
+            owned.scatter_to_window(w_own.as_deref().unwrap(), sloping::NODATA),
+        )
+    } else {
+        sloping::render_profile_cached(stencils, &prepared, window, 0.001, pool, weights)?
+    };
     let render_seconds = tick.elapsed().as_secs_f64();
     let tick = Instant::now();
     let (mut finite_pixels, mut flooded_pixels) =
@@ -509,22 +532,6 @@ fn render(
                     mesh.faces.len(),
                 )?);
             }
-            let inputs: Vec<_> = meshes
-                .iter()
-                .zip(stencils)
-                .zip(&cell_values)
-                .zip(normals)
-                .zip(&face_velocity)
-                .map(|((((mesh, stencil), wse), normal), velocity)| {
-                    (
-                        mesh,
-                        stencil.as_slice(),
-                        wse.as_slice(),
-                        normal.as_slice(),
-                        velocity.as_slice(),
-                    )
-                })
-                .collect();
             let horizontal = match products.depth {
                 crate::velocity::VelocityDepth::Rendered => None,
                 crate::velocity::VelocityDepth::Horizontal => Some(
@@ -532,8 +539,82 @@ fn render(
                 ),
             };
             let clip = horizontal.as_deref().unwrap_or(&depth);
-            let velocity =
-                crate::velocity::render_on_source_grid(&inputs, window, clip, pool, source_shape)?;
+            let velocity = if let (Some(caches), true) =
+                (vel_caches, face_waters.len() == meshes.len())
+            {
+                if let (Some(owned), Some(vel_w)) = (owned_wse, owned_vel) {
+                    let mut nodes = Vec::with_capacity(meshes.len());
+                    for (((mesh, fw), cache), (normal, fv)) in meshes
+                        .iter()
+                        .zip(&face_waters)
+                        .zip(caches)
+                        .zip(normals.iter().zip(&face_velocity))
+                    {
+                        nodes.push(crate::velocity::reconstruct_cached(
+                            mesh, cache, fw, normal, fv, pool,
+                        )?);
+                    }
+                    let clip_owned: Vec<f32> = owned
+                        .pixel_index
+                        .iter()
+                        .map(|&idx| clip[idx as usize])
+                        .collect();
+                    let vel_owned = vel_w.render_owned_simd(
+                        meshes,
+                        stencils,
+                        &nodes,
+                        owned,
+                        &clip_owned,
+                        window,
+                        pool,
+                    )?;
+                    owned.scatter_to_window(&vel_owned, f32::NAN)
+                } else {
+                    let cached_inputs: Vec<_> = meshes
+                        .iter()
+                        .zip(stencils)
+                        .zip(&face_waters)
+                        .zip(caches)
+                        .zip(normals)
+                        .zip(&face_velocity)
+                        .map(|(((((mesh, stencil), fw), cache), normal), velocity)| {
+                            (
+                                mesh,
+                                stencil.as_slice(),
+                                fw.as_slice(),
+                                cache,
+                                normal.as_slice(),
+                                velocity.as_slice(),
+                            )
+                        })
+                        .collect();
+                    crate::velocity::render_on_source_grid_cached(
+                        &cached_inputs,
+                        window,
+                        clip,
+                        pool,
+                        source_shape,
+                    )?
+                }
+            } else {
+                let inputs: Vec<_> = meshes
+                    .iter()
+                    .zip(stencils)
+                    .zip(&cell_values)
+                    .zip(normals)
+                    .zip(&face_velocity)
+                    .map(|((((mesh, stencil), wse), normal), velocity)| {
+                        (
+                            mesh,
+                            stencil.as_slice(),
+                            wse.as_slice(),
+                            normal.as_slice(),
+                            velocity.as_slice(),
+                        )
+                    })
+                    .collect();
+                crate::velocity::render_on_source_grid(&inputs, window, clip, pool, source_shape)?
+            };
             velocity_seconds = velocity_tick.elapsed().as_secs_f64();
             if products.reduce_max {
                 clip_depth = horizontal;
@@ -1713,9 +1794,19 @@ fn run_internal(
         admitted,
         additional,
     )?;
+    let plain_sloping_resident_eligible = req.reduce_max
+        && !req.derived_products.is_empty()
+        && req.options.render_mode != sloping::RenderMode::WithFaces
+        && req.options.corner_fit_bound.is_none()
+        && req.storage_areas_file.is_none()
+        && req.shear_stress.is_none()
+        && row_stream_rows == 0
+        && consumer.is_none()
+        && req.profiles.len() >= 2;
     // Admit GPU against the finalized CPU plan (including velocity, reduction,
     // shear, and concurrent profile slots) so UMA headroom is never double-spent.
-    let (gpu_admitted, gpu_budget, gpu_fallback) = if !req.accelerator.is_cpu_only() {
+    #[allow(unused_mut)]
+    let (gpu_admitted, gpu_budget, mut gpu_fallback) = if !req.accelerator.is_cpu_only() {
         if !req.reduce_max || req.derived_products.is_empty() {
             if req.accelerator == crate::gpu::Accelerator::GpuStrict {
                 return Err(MapError::Unsupported(
@@ -1727,6 +1818,19 @@ fn run_internal(
                 0,
                 Some("sloping GPU path accelerates reduce_max derived_products only".into()),
             )
+        } else if plain_sloping_resident_eligible {
+            // Resident plain-corner sloping+velocity GPU path streams compact per-cell
+            // scalars (KB/step instead of full rasters), so it beats CPU on both discrete
+            // and UMA GPUs. Validate adapter availability now; exact VRAM admission runs
+            // once `OwnedCellWeights` and `VelocityWeights` are prepared.
+            crate::gpu::admit_budget(
+                req.accelerator,
+                req.gpu_budget_bytes,
+                req.max_working_bytes,
+                admitted,
+                65536,
+                req.profiles.len() >= 8,
+            )?
         } else {
             let gpu_est = (count as u64)
                 .saturating_mul((2 + req.derived_products.len().max(1) as u64) * 4)
@@ -1884,6 +1988,21 @@ fn run_internal(
                         .collect()
                 })
                 .transpose()?;
+            let velocity_mesh_caches = velocity_normals
+                .as_ref()
+                .map(|normals_list| -> Result<Vec<_>, MapError> {
+                    meshes
+                        .iter()
+                        .zip(stencils)
+                        .zip(normals_list)
+                        .map(|((mesh, stencil), normals)| {
+                            crate::velocity::VelocityMeshCache::prepare(
+                                mesh, stencil, normals, &pool,
+                            )
+                        })
+                        .collect()
+                })
+                .transpose()?;
             if velocity_normals.is_some() {
                 report["velocity"] = json!({"method": crate::velocity::method_record(),
                     "velocity_depth": match req.velocity_depth {
@@ -1951,26 +2070,8 @@ fn run_internal(
                 None => None,
             };
             #[cfg(feature = "gpu")]
-            let mut gpu_derived = if req.reduce_max && gpu_admitted {
-                Some(crate::gpu::DerivedMaxSession::new(
-                    req.accelerator,
-                    gpu_budget,
-                    count,
-                    &req.derived_products,
-                    plan.gravity,
-                )?)
-            } else {
-                None
-            };
-            #[cfg(feature = "gpu")]
-            let using_gpu_derived = gpu_derived.is_some();
-            #[cfg(not(feature = "gpu"))]
-            let using_gpu_derived = false;
-            let mut maxima = if req.reduce_max && !using_gpu_derived {
-                vec![vec![f32::NAN; count]; req.derived_products.len()]
-            } else {
-                Vec::new()
-            };
+            let mut gpu_derived: Option<crate::gpu::DerivedMaxSession> = None;
+            let mut maxima: Vec<Vec<f32>> = Vec::new();
             report["session"] = json!({"terrain_reused":terrain_reused,"geometry_reused":geometry_reused,"retained_window_budget_bytes":persistent_bytes});
             for &[mesh, cell] in &owner_cells {
                 if mesh >= meshes.len()
@@ -2291,240 +2392,666 @@ fn run_internal(
                 }
                 None => Vec::new(),
             };
-            for batch in req.profiles.chunks(effective) {
-                if row_stream_rows > 0 {
-                    for profile in batch {
-                        let dir = out.join(&profile.id);
-                        fs::create_dir(&dir)?;
-                        // TIFF encoding uses Rayon internally, so keep delivery in the
-                        // same bounded pool as rendering and hydraulic preparation.
-                        let unit = pool.install(|| {
-                            render_native_rows(
-                                profile,
-                                base,
-                                meshes,
-                                stencils,
-                                &window,
-                                &pool,
-                                req.options,
-                                &foreign,
-                                selected,
-                                final_layout.as_ref(),
-                                &dir,
-                                transform,
-                                &crs,
-                            )
-                        })?;
-                        sink::write_json(&dir.join("unit.json"), &unit)?;
-                        report["profiles"].as_array_mut().unwrap().push(unit);
-                        sink::write_json(&out.join("report.json"), &report)?;
-                    }
-                    continue;
+            let owned_wse = if req.profiles.len() >= 2
+                && row_stream_rows == 0
+                && req.options.render_mode != sloping::RenderMode::WithFaces
+            {
+                let est = sloping::OwnedCellWeights::estimate_bytes(stencils, &window)?;
+                if admitted.saturating_add(est) <= req.max_working_bytes {
+                    Some(sloping::OwnedCellWeights::prepare(
+                        stencils, &window, &pool,
+                    )?)
+                } else {
+                    None
                 }
-                let results = map_batch(batch, &pool, |profile| {
-                    render(
-                        profile,
-                        base,
+            } else {
+                None
+            };
+            let owned_vel = if let (Some(owned), Some(_)) = (&owned_wse, &velocity_normals) {
+                let est_wse = owned.bytes() as u64;
+                let est_vel = crate::velocity::VelocityWeights::estimate_bytes(owned)?;
+                if admitted.saturating_add(est_wse).saturating_add(est_vel) <= req.max_working_bytes
+                {
+                    Some(crate::velocity::VelocityWeights::prepare(
                         meshes,
                         stencils,
                         &window,
-                        &pool,
-                        req.options,
-                        data.weights.as_ref(),
-                        velocity_normals.as_deref(),
-                        &foreign,
-                        session
-                            .as_ref()
-                            .filter(|_| hydraulic_bytes > 0)
-                            .map(|s| &s.hydraulics),
-                        session
-                            .as_ref()
-                            .filter(|s| s.grouped_profile)
-                            .map(|s| &s.pinned_hydraulics),
-                        storage.as_ref(),
-                        &plan,
-                        shear_plan.as_ref(),
+                        owned,
                         [terrain.width, terrain.height],
-                        &key,
-                    )
-                })?;
-                // Indexed collection and ordered emission preserve the pipe/report
-                // contract even when later profiles finish first.
-                for (profile, rendered) in batch.iter().zip(results) {
-                    let RenderedProfile {
-                        depth,
-                        wse,
-                        velocity,
-                        clip_depth,
-                        derived,
-                        shear,
-                        shear_seconds,
-                        hydraulic_seconds,
-                        render_seconds,
-                        finalize_seconds,
-                        velocity_seconds,
-                        mut derived_seconds,
-                        storage_render_seconds,
-                        hydraulic_reused,
-                        finite_pixels,
-                        flooded_pixels,
-                        corner_bound,
-                    } = rendered;
-                    if let Some(consumer) = consumer.as_mut() {
-                        let unit = json!({"id":profile.id,"status":"complete",
+                        &pool,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            report["session"]["owned_weight_cache_bytes"] =
+                (owned_wse.as_ref().map_or(0, |w| w.bytes())
+                    + owned_vel.as_ref().map_or(0, |v| v.weights.len() * 4))
+                .into();
+
+            // Resident GPU plain-corner sloping + velocity + derived reduce_max path.
+            #[cfg(feature = "gpu")]
+            let mut gpu_sloping_session = if plain_sloping_resident_eligible
+                && gpu_admitted
+                && let (Some(owned), Some(vel_w)) = (&owned_wse, &owned_vel)
+                && vel_w.all_cached()
+                && velocity_normals.is_some()
+                && velocity_mesh_caches.is_some()
+            {
+                const GPU_SLOPING_BATCH: usize = 8;
+                let cpu_with_cache = admitted
+                    .saturating_add(owned.bytes() as u64)
+                    .saturating_add((vel_w.weights.len() * 4) as u64);
+                let resident_gpu_est = crate::gpu::SlopingDerivedMaxSession::estimate_bytes(
+                    owned,
+                    req.derived_products.len(),
+                    GPU_SLOPING_BATCH,
+                );
+                let (res_ok, res_budget, res_fb) = crate::gpu::admit_budget(
+                    req.accelerator,
+                    req.gpu_budget_bytes,
+                    req.max_working_bytes,
+                    cpu_with_cache,
+                    resident_gpu_est,
+                    owned.owned_pixels >= 65_536 && req.profiles.len() >= 8,
+                )?;
+                if res_ok {
+                    Some(crate::gpu::SlopingDerivedMaxSession::new(
+                        req.accelerator,
+                        res_budget,
+                        owned,
+                        vel_w,
+                        &req.derived_products,
+                        plan.gravity,
+                        0.001_f32,
+                        GPU_SLOPING_BATCH,
+                    )?)
+                } else {
+                    gpu_fallback = res_fb;
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(feature = "gpu")]
+            let using_gpu_sloping = gpu_sloping_session.is_some();
+            #[cfg(not(feature = "gpu"))]
+            let using_gpu_sloping = false;
+
+            // Legacy pixel-upload GPU derived-max fallback when resident sloping GPU does not apply.
+            #[cfg(feature = "gpu")]
+            if req.reduce_max
+                && gpu_admitted
+                && !using_gpu_sloping
+                && !plain_sloping_resident_eligible
+            {
+                gpu_derived = Some(crate::gpu::DerivedMaxSession::new(
+                    req.accelerator,
+                    gpu_budget,
+                    count,
+                    &req.derived_products,
+                    plan.gravity,
+                )?);
+            }
+            #[cfg(feature = "gpu")]
+            let using_gpu_derived = gpu_derived.is_some();
+            #[cfg(not(feature = "gpu"))]
+            let using_gpu_derived = false;
+
+            // Compact owned-pixel fast path for multi-timestep plain-corner `reduce_max`
+            // (eliminates full-window per-step allocations and redundant f64 weight recomputation).
+            let use_compact_reduce_max = req.reduce_max
+                && !req.derived_products.is_empty()
+                && !using_gpu_derived
+                && !using_gpu_sloping
+                && consumer.is_none()
+                && storage.is_none()
+                && shear_plan.is_none()
+                && row_stream_rows == 0
+                && req.options.corner_fit_bound.is_none()
+                && req.options.render_mode != sloping::RenderMode::WithFaces
+                && owned_wse.is_some()
+                && owned_vel.is_some()
+                && velocity_normals.is_some()
+                && velocity_mesh_caches.is_some();
+
+            if req.reduce_max && !using_gpu_derived && !using_gpu_sloping && !use_compact_reduce_max
+            {
+                maxima = vec![vec![f32::NAN; count]; req.derived_products.len()];
+            }
+
+            #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+            let mut handled_gpu_sloping = false;
+            #[cfg(feature = "gpu")]
+            if let Some(mut gpu_sloping) = gpu_sloping_session.take() {
+                let owned = owned_wse.as_ref().unwrap();
+                let normals = velocity_normals.as_deref().unwrap();
+                let caches = velocity_mesh_caches.as_deref().unwrap();
+
+                struct GpuStepInput {
+                    prepared: Vec<sloping::PreparedProfile>,
+                    nodes: Option<Vec<crate::velocity::Nodes>>,
+                    horiz_values: Option<Vec<Vec<f32>>>,
+                    hydraulic_seconds: f64,
+                    velocity_seconds: f64,
+                }
+
+                for batch in req.profiles.chunks(effective) {
+                    let steps =
+                        map_batch(batch, &pool, |profile| -> Result<GpuStepInput, MapError> {
+                            let h_tick = Instant::now();
+                            let mut prepared = Vec::with_capacity(meshes.len());
+                            let mut face_waters = Vec::with_capacity(meshes.len());
+                            let mut cell_values = Vec::with_capacity(meshes.len());
+                            for ((mesh, stencil), filename) in
+                                meshes.iter().zip(stencils).zip(&profile.values_files)
+                            {
+                                let wse =
+                                    values(&model::resolve(base, filename), mesh.cells.len())?;
+                                if mesh.faces.is_empty() {
+                                    prepared.push(sloping::PreparedProfile::unread(req.options));
+                                    face_waters.push(Vec::new());
+                                } else {
+                                    let (prep, fw) = sloping::prepare_profile_with_faces(
+                                        mesh,
+                                        stencil,
+                                        &wse,
+                                        0.001,
+                                        &pool,
+                                        req.options,
+                                    )?;
+                                    prepared.push(prep);
+                                    face_waters.push(fw);
+                                }
+                                if plan.depth == crate::velocity::VelocityDepth::Horizontal {
+                                    cell_values.push(wse);
+                                }
+                            }
+                            crate::terrain_scope::deny_wet_foreign(
+                                &foreign,
+                                window.owner,
+                                window.owner_cells,
+                                |m, c| prepared[m].is_wet(c),
+                            )?;
+                            let hydraulic_seconds = h_tick.elapsed().as_secs_f64();
+
+                            let mut velocity_seconds = 0.0;
+                            let nodes = if let Some(files) = &profile.face_velocity_files {
+                                let v_tick = Instant::now();
+                                let mut ns = Vec::with_capacity(meshes.len());
+                                for (((mesh, fw), cache), (normal, file)) in meshes
+                                    .iter()
+                                    .zip(&face_waters)
+                                    .zip(caches)
+                                    .zip(normals.iter().zip(files))
+                                {
+                                    let fv = crate::velocity::read_face_velocity(
+                                        &model::resolve(base, file),
+                                        mesh.faces.len(),
+                                    )?;
+                                    ns.push(crate::velocity::reconstruct_cached(
+                                        mesh, cache, fw, normal, &fv, &pool,
+                                    )?);
+                                }
+                                velocity_seconds = v_tick.elapsed().as_secs_f64();
+                                Some(ns)
+                            } else {
+                                None
+                            };
+                            Ok(GpuStepInput {
+                                prepared,
+                                nodes,
+                                horiz_values: (plan.depth
+                                    == crate::velocity::VelocityDepth::Horizontal)
+                                    .then_some(cell_values),
+                                hydraulic_seconds,
+                                velocity_seconds,
+                            })
+                        })?;
+
+                    for (profile, step) in batch.iter().zip(steps) {
+                        let dir = out.join(&profile.id);
+                        fs::create_dir(&dir)?;
+                        let mut derived_seconds = 0.0;
+                        if let Some(nodes) = step.nodes.as_deref() {
+                            let d_tick = Instant::now();
+                            gpu_sloping.push_step(
+                                owned,
+                                meshes,
+                                stencils,
+                                &step.prepared,
+                                nodes,
+                                step.horiz_values.as_deref(),
+                            )?;
+                            derived_seconds = d_tick.elapsed().as_secs_f64();
+                        }
+                        let unit = json!({
+                            "id": profile.id,
+                            "status": "complete",
+                            "hydraulic_seconds": step.hydraulic_seconds,
+                            "render_seconds": 0.0,
+                            "finalize_seconds": 0.0,
+                            "velocity_seconds": step.velocity_seconds,
+                            "derived_seconds": derived_seconds,
+                            "storage_render_seconds": 0.0,
+                            "hydraulic_reused": false
+                        });
+                        sink::write_json(&dir.join("unit.json"), &unit)?;
+                        report["profiles"].as_array_mut().unwrap().push(unit);
+                    }
+                    if deliver_files {
+                        sink::write_json(&out.join("report.json"), &report)?;
+                    }
+                }
+                let (owned_maxima, telemetry) = gpu_sloping.finish()?;
+                maxima = owned_maxima
+                    .iter()
+                    .map(|m| owned.scatter_to_window(m, f32::NAN))
+                    .collect();
+                report["gpu_telemetry"] = json!(telemetry);
+                handled_gpu_sloping = true;
+            }
+            if handled_gpu_sloping {
+                // Already reduced and scattered via resident GPU sloping pipeline.
+            } else if use_compact_reduce_max {
+                let owned = owned_wse.as_ref().unwrap();
+                let vel_w = owned_vel.as_ref().unwrap();
+                let normals = velocity_normals.as_deref().unwrap();
+                let caches = velocity_mesh_caches.as_deref().unwrap();
+                let mut max_owned =
+                    vec![vec![f32::NAN; owned.owned_pixels]; req.derived_products.len()];
+
+                struct CompactStep {
+                    clip_owned: Vec<f32>,
+                    vel_owned: Option<Vec<f32>>,
+                    hydraulic_seconds: f64,
+                    render_seconds: f64,
+                    velocity_seconds: f64,
+                }
+
+                for batch in req.profiles.chunks(effective) {
+                    let steps =
+                        map_batch(batch, &pool, |profile| -> Result<CompactStep, MapError> {
+                            let h_tick = Instant::now();
+                            let mut prepared = Vec::with_capacity(meshes.len());
+                            let mut face_waters = Vec::with_capacity(meshes.len());
+                            let mut cell_values = Vec::with_capacity(meshes.len());
+                            for ((mesh, stencil), filename) in
+                                meshes.iter().zip(stencils).zip(&profile.values_files)
+                            {
+                                let wse =
+                                    values(&model::resolve(base, filename), mesh.cells.len())?;
+                                if mesh.faces.is_empty() {
+                                    prepared.push(sloping::PreparedProfile::unread(req.options));
+                                    face_waters.push(Vec::new());
+                                } else {
+                                    let (prep, fw) = sloping::prepare_profile_with_faces(
+                                        mesh,
+                                        stencil,
+                                        &wse,
+                                        0.001,
+                                        &pool,
+                                        req.options,
+                                    )?;
+                                    prepared.push(prep);
+                                    face_waters.push(fw);
+                                }
+                                if plan.depth == crate::velocity::VelocityDepth::Horizontal {
+                                    cell_values.push(wse);
+                                }
+                            }
+                            crate::terrain_scope::deny_wet_foreign(
+                                &foreign,
+                                window.owner,
+                                window.owner_cells,
+                                |m, c| prepared[m].is_wet(c),
+                            )?;
+                            let hydraulic_seconds = h_tick.elapsed().as_secs_f64();
+
+                            let r_tick = Instant::now();
+                            let clip_owned = match plan.depth {
+                                crate::velocity::VelocityDepth::Rendered => {
+                                    let (d_own, _) = owned.render_owned_simd(
+                                        &prepared,
+                                        0.001,
+                                        &pool,
+                                        false,
+                                        f32::NAN,
+                                    );
+                                    d_own
+                                }
+                                crate::velocity::VelocityDepth::Horizontal => owned
+                                    .render_owned_horizontal_depth(meshes, &cell_values, &pool)?,
+                            };
+                            let render_seconds = r_tick.elapsed().as_secs_f64();
+
+                            let mut velocity_seconds = 0.0;
+                            let vel_owned = if let Some(files) = &profile.face_velocity_files {
+                                let v_tick = Instant::now();
+                                let mut nodes = Vec::with_capacity(meshes.len());
+                                for (((mesh, fw), cache), (normal, file)) in meshes
+                                    .iter()
+                                    .zip(&face_waters)
+                                    .zip(caches)
+                                    .zip(normals.iter().zip(files))
+                                {
+                                    let fv = crate::velocity::read_face_velocity(
+                                        &model::resolve(base, file),
+                                        mesh.faces.len(),
+                                    )?;
+                                    nodes.push(crate::velocity::reconstruct_cached(
+                                        mesh, cache, fw, normal, &fv, &pool,
+                                    )?);
+                                }
+                                let v_own = vel_w.render_owned_simd(
+                                    meshes,
+                                    stencils,
+                                    &nodes,
+                                    owned,
+                                    &clip_owned,
+                                    &window,
+                                    &pool,
+                                )?;
+                                velocity_seconds = v_tick.elapsed().as_secs_f64();
+                                Some(v_own)
+                            } else {
+                                None
+                            };
+
+                            Ok(CompactStep {
+                                clip_owned,
+                                vel_owned,
+                                hydraulic_seconds,
+                                render_seconds,
+                                velocity_seconds,
+                            })
+                        })?;
+
+                    for (profile, step) in batch.iter().zip(steps) {
+                        let dir = out.join(&profile.id);
+                        fs::create_dir(&dir)?;
+                        let mut derived_seconds = 0.0;
+                        if let Some(vel_own) = step.vel_owned.as_deref() {
+                            let d_tick = Instant::now();
+                            crate::velocity::accumulate_derived_max_in_pool(
+                                &req.derived_products,
+                                &step.clip_owned,
+                                vel_own,
+                                plan.gravity,
+                                &mut max_owned,
+                                &pool,
+                            )?;
+                            derived_seconds = d_tick.elapsed().as_secs_f64();
+                        }
+                        let unit = json!({
+                            "id": profile.id,
+                            "status": "complete",
+                            "hydraulic_seconds": step.hydraulic_seconds,
+                            "render_seconds": step.render_seconds,
+                            "finalize_seconds": 0.0,
+                            "velocity_seconds": step.velocity_seconds,
+                            "derived_seconds": derived_seconds,
+                            "storage_render_seconds": 0.0,
+                            "hydraulic_reused": false
+                        });
+                        sink::write_json(&dir.join("unit.json"), &unit)?;
+                        report["profiles"].as_array_mut().unwrap().push(unit);
+                    }
+                    if deliver_files {
+                        sink::write_json(&out.join("report.json"), &report)?;
+                    }
+                }
+                maxima = max_owned
+                    .iter()
+                    .map(|m| owned.scatter_to_window(m, f32::NAN))
+                    .collect();
+            } else {
+                for batch in req.profiles.chunks(effective) {
+                    if row_stream_rows > 0 {
+                        for profile in batch {
+                            let dir = out.join(&profile.id);
+                            fs::create_dir(&dir)?;
+                            // TIFF encoding uses Rayon internally, so keep delivery in the
+                            // same bounded pool as rendering and hydraulic preparation.
+                            let unit = pool.install(|| {
+                                render_native_rows(
+                                    profile,
+                                    base,
+                                    meshes,
+                                    stencils,
+                                    &window,
+                                    &pool,
+                                    req.options,
+                                    &foreign,
+                                    selected,
+                                    final_layout.as_ref(),
+                                    &dir,
+                                    transform,
+                                    &crs,
+                                )
+                            })?;
+                            sink::write_json(&dir.join("unit.json"), &unit)?;
+                            report["profiles"].as_array_mut().unwrap().push(unit);
+                            sink::write_json(&out.join("report.json"), &report)?;
+                        }
+                        continue;
+                    }
+                    let results = map_batch(batch, &pool, |profile| {
+                        render(
+                            profile,
+                            base,
+                            meshes,
+                            stencils,
+                            &window,
+                            &pool,
+                            req.options,
+                            data.weights.as_ref(),
+                            owned_wse.as_ref(),
+                            velocity_normals.as_deref(),
+                            velocity_mesh_caches.as_deref(),
+                            owned_vel.as_ref(),
+                            &foreign,
+                            session
+                                .as_ref()
+                                .filter(|_| hydraulic_bytes > 0)
+                                .map(|s| &s.hydraulics),
+                            session
+                                .as_ref()
+                                .filter(|s| s.grouped_profile)
+                                .map(|s| &s.pinned_hydraulics),
+                            storage.as_ref(),
+                            &plan,
+                            shear_plan.as_ref(),
+                            [terrain.width, terrain.height],
+                            &key,
+                        )
+                    })?;
+                    // Indexed collection and ordered emission preserve the pipe/report
+                    // contract even when later profiles finish first.
+                    for (profile, rendered) in batch.iter().zip(results) {
+                        let RenderedProfile {
+                            depth,
+                            wse,
+                            velocity,
+                            clip_depth,
+                            derived,
+                            shear,
+                            shear_seconds,
+                            hydraulic_seconds,
+                            render_seconds,
+                            finalize_seconds,
+                            velocity_seconds,
+                            mut derived_seconds,
+                            storage_render_seconds,
+                            hydraulic_reused,
+                            finite_pixels,
+                            flooded_pixels,
+                            corner_bound,
+                        } = rendered;
+                        if let Some(consumer) = consumer.as_mut() {
+                            let unit = json!({"id":profile.id,"status":"complete",
                             "hydraulic_seconds":hydraulic_seconds,"render_seconds":render_seconds,"finalize_seconds":finalize_seconds,
                             "velocity_seconds":velocity_seconds,"derived_seconds":derived_seconds,
                             "storage_render_seconds":storage_render_seconds,
                             "hydraulic_reused":hydraulic_reused});
-                        let mut unit = unit;
-                        if let Some(record) = &corner_bound {
-                            unit["corner_fit_bound"] = record.clone();
-                        }
-                        drop(wse);
-                        consumer(profile, depth, unit.clone())?;
-                        report["profiles"].as_array_mut().unwrap().push(unit);
-                        continue;
-                    }
-                    let dir = out.join(&profile.id);
-                    fs::create_dir(&dir)?;
-                    if req.reduce_max {
-                        if let Some(vel) = velocity.as_deref() {
-                            let derived_tick = Instant::now();
-                            let clip = clip_depth.as_deref().unwrap_or(&depth);
-                            #[cfg(feature = "gpu")]
-                            let pushed_gpu = if let Some(gpu) = gpu_derived.as_mut() {
-                                gpu.push_step(clip, vel)?;
-                                true
-                            } else {
-                                false
-                            };
-                            #[cfg(not(feature = "gpu"))]
-                            let pushed_gpu = false;
-                            if !pushed_gpu {
-                                crate::velocity::accumulate_derived_max_in_pool(
-                                    &req.derived_products,
-                                    clip,
-                                    vel,
-                                    plan.gravity,
-                                    &mut maxima,
-                                    &pool,
-                                )?;
+                            let mut unit = unit;
+                            if let Some(record) = &corner_bound {
+                                unit["corner_fit_bound"] = record.clone();
                             }
-                            derived_seconds += derived_tick.elapsed().as_secs_f64();
+                            drop(wse);
+                            consumer(profile, depth, unit.clone())?;
+                            report["profiles"].as_array_mut().unwrap().push(unit);
+                            continue;
                         }
-                    } else if req.stream_outputs {
-                        let stream_tick = Instant::now();
-                        let mut stream =
-                            std::io::BufWriter::with_capacity(65536, std::io::stdout().lock());
-                        let mut header =
-                            json!({"id":profile.id,"status":"complete","pixels":count});
-                        if let Some(record) = &corner_bound {
-                            header["corner_fit_bound"] = record.clone();
-                        }
-                        header["storage_render_seconds"] = storage_render_seconds.into();
-                        if velocity.is_some() {
-                            header["velocity"] = true.into();
-                        }
-                        if !derived.is_empty() {
-                            header["derived"] = json!(req.derived_products);
-                        }
-                        if shear.is_some() {
-                            header["shear_stress"] = true.into();
-                        }
-                        if req.geotiff_outputs {
-                            let tick = Instant::now();
-                            header["products"] = "native-geotiff/1".into();
-                            header["depth_finite_pixels"] = finite_pixels.into();
-                            header["flooded_pixels"] = flooded_pixels.into();
-                            for (name, values) in [("depth", depth), ("wse", wse)] {
-                                if !selected.products.iter().any(|p| p == name) {
-                                    continue;
+                        let dir = out.join(&profile.id);
+                        fs::create_dir(&dir)?;
+                        if req.reduce_max {
+                            if let Some(vel) = velocity.as_deref() {
+                                let derived_tick = Instant::now();
+                                let clip = clip_depth.as_deref().unwrap_or(&depth);
+                                #[cfg(feature = "gpu")]
+                                let pushed_gpu = if let Some(gpu) = gpu_derived.as_mut() {
+                                    gpu.push_step(clip, vel)?;
+                                    true
+                                } else {
+                                    false
+                                };
+                                #[cfg(not(feature = "gpu"))]
+                                let pushed_gpu = false;
+                                if !pushed_gpu {
+                                    crate::velocity::accumulate_derived_max_in_pool(
+                                        &req.derived_products,
+                                        clip,
+                                        vel,
+                                        plan.gravity,
+                                        &mut maxima,
+                                        &pool,
+                                    )?;
                                 }
-                                let path = dir.join(format!("{name}.tif"));
-                                match &final_layout {
-                                    Some(layout) => {
-                                        let summary = crate::final_tiff::write_crs(
-                                            &path, &values, layout, &crs, &pool,
-                                        )?;
-                                        header[format!("{name}_final")] = json!({
+                                derived_seconds += derived_tick.elapsed().as_secs_f64();
+                            }
+                        } else if req.stream_outputs {
+                            let stream_tick = Instant::now();
+                            let mut stream =
+                                std::io::BufWriter::with_capacity(65536, std::io::stdout().lock());
+                            let mut header =
+                                json!({"id":profile.id,"status":"complete","pixels":count});
+                            if let Some(record) = &corner_bound {
+                                header["corner_fit_bound"] = record.clone();
+                            }
+                            header["storage_render_seconds"] = storage_render_seconds.into();
+                            if velocity.is_some() {
+                                header["velocity"] = true.into();
+                            }
+                            if !derived.is_empty() {
+                                header["derived"] = json!(req.derived_products);
+                            }
+                            if shear.is_some() {
+                                header["shear_stress"] = true.into();
+                            }
+                            if req.geotiff_outputs {
+                                let tick = Instant::now();
+                                header["products"] = "native-geotiff/1".into();
+                                header["depth_finite_pixels"] = finite_pixels.into();
+                                header["flooded_pixels"] = flooded_pixels.into();
+                                for (name, values) in [("depth", depth), ("wse", wse)] {
+                                    if !selected.products.iter().any(|p| p == name) {
+                                        continue;
+                                    }
+                                    let path = dir.join(format!("{name}.tif"));
+                                    match &final_layout {
+                                        Some(layout) => {
+                                            let summary = crate::final_tiff::write_crs(
+                                                &path, &values, layout, &crs, &pool,
+                                            )?;
+                                            header[format!("{name}_final")] = json!({
                                             "valid_pixels":summary.valid_pixels,"tiles":summary.tiles,
                                             "shared_nodata_tiles":summary.shared_nodata_tiles,
                                             "file_bytes":summary.file_bytes});
+                                        }
+                                        // On a request worker (its stack, not the main
+                                        // thread's); terrio's calls run on helper threads
+                                        // while the worker waits (`terrio_pool::call`).
+                                        None => pool.install(|| {
+                                            crate::geotiff::write(
+                                                &path,
+                                                values,
+                                                width,
+                                                height,
+                                                transform,
+                                                &crs,
+                                                selected.compression,
+                                            )
+                                        })?,
                                     }
-                                    // On a request worker (its stack, not the main
-                                    // thread's); terrio's calls run on helper threads
-                                    // while the worker waits (`terrio_pool::call`).
-                                    None => pool.install(|| {
-                                        crate::geotiff::write(
-                                            &path,
-                                            values,
-                                            width,
-                                            height,
-                                            transform,
-                                            &crs,
-                                            selected.compression,
-                                        )
-                                    })?,
                                 }
+                                if output.is_some() {
+                                    header["selected_products"] = json!(selected.products);
+                                    header["compression"] = json!(selected.compression);
+                                }
+                                if let Some(format) = &selected.final_format {
+                                    header["final_format"] = json!(format);
+                                }
+                                header["write_seconds"] = tick.elapsed().as_secs_f64().into();
+                                writeln!(stream, "{header}")?;
+                                stream.flush()?;
+                            } else {
+                                writeln!(stream, "{header}")?;
+                                crate::horizontal::write_f32(&mut stream, &depth)?;
+                                crate::horizontal::write_f32(&mut stream, &wse)?;
+                                if let Some(velocity) = &velocity {
+                                    crate::horizontal::write_f32(&mut stream, velocity)?;
+                                }
+                                for values in &derived {
+                                    crate::horizontal::write_f32(&mut stream, values)?;
+                                }
+                                if let Some(values) = &shear {
+                                    crate::horizontal::write_f32(&mut stream, values)?;
+                                }
+                                stream.flush()?;
                             }
-                            if output.is_some() {
-                                header["selected_products"] = json!(selected.products);
-                                header["compression"] = json!(selected.compression);
-                            }
-                            if let Some(format) = &selected.final_format {
-                                header["final_format"] = json!(format);
-                            }
-                            header["write_seconds"] = tick.elapsed().as_secs_f64().into();
-                            writeln!(stream, "{header}")?;
-                            stream.flush()?;
+                            report["stream_seconds"] =
+                                (report["stream_seconds"].as_f64().unwrap_or(0.0)
+                                    + stream_tick.elapsed().as_secs_f64())
+                                .into();
                         } else {
-                            writeln!(stream, "{header}")?;
-                            crate::horizontal::write_f32(&mut stream, &depth)?;
-                            crate::horizontal::write_f32(&mut stream, &wse)?;
+                            crate::horizontal::write_values(&dir.join("depth.bin"), &depth)?;
+                            crate::horizontal::write_values(&dir.join("wse.bin"), &wse)?;
                             if let Some(velocity) = &velocity {
-                                crate::horizontal::write_f32(&mut stream, velocity)?;
+                                crate::horizontal::write_values(
+                                    &dir.join("velocity.bin"),
+                                    velocity,
+                                )?;
                             }
-                            for values in &derived {
-                                crate::horizontal::write_f32(&mut stream, values)?;
+                            for (name, values) in req.derived_products.iter().zip(&derived) {
+                                crate::horizontal::write_values(
+                                    &dir.join(format!("{name}.bin")),
+                                    values,
+                                )?;
                             }
                             if let Some(values) = &shear {
-                                crate::horizontal::write_f32(&mut stream, values)?;
+                                crate::horizontal::write_values(
+                                    &dir.join("shear_stress.bin"),
+                                    values,
+                                )?;
                             }
-                            stream.flush()?;
                         }
-                        report["stream_seconds"] =
-                            (report["stream_seconds"].as_f64().unwrap_or(0.0)
-                                + stream_tick.elapsed().as_secs_f64())
-                            .into();
-                    } else {
-                        crate::horizontal::write_values(&dir.join("depth.bin"), &depth)?;
-                        crate::horizontal::write_values(&dir.join("wse.bin"), &wse)?;
-                        if let Some(velocity) = &velocity {
-                            crate::horizontal::write_values(&dir.join("velocity.bin"), velocity)?;
-                        }
-                        for (name, values) in req.derived_products.iter().zip(&derived) {
-                            crate::horizontal::write_values(
-                                &dir.join(format!("{name}.bin")),
-                                values,
-                            )?;
+                        let mut unit = json!({"id":profile.id,"status":"complete","hydraulic_seconds":hydraulic_seconds,"render_seconds":render_seconds,"finalize_seconds":finalize_seconds,"velocity_seconds":velocity_seconds,"derived_seconds":derived_seconds,"storage_render_seconds":storage_render_seconds,"hydraulic_reused":hydraulic_reused});
+                        if let Some(record) = corner_bound {
+                            unit["corner_fit_bound"] = record;
                         }
                         if let Some(values) = &shear {
-                            crate::horizontal::write_values(&dir.join("shear_stress.bin"), values)?;
+                            unit["shear_seconds"] = shear_seconds.into();
+                            unit["shear_valid_pixels"] =
+                                values.iter().filter(|v| !v.is_nan()).count().into();
                         }
-                    }
-                    let mut unit = json!({"id":profile.id,"status":"complete","hydraulic_seconds":hydraulic_seconds,"render_seconds":render_seconds,"finalize_seconds":finalize_seconds,"velocity_seconds":velocity_seconds,"derived_seconds":derived_seconds,"storage_render_seconds":storage_render_seconds,"hydraulic_reused":hydraulic_reused});
-                    if let Some(record) = corner_bound {
-                        unit["corner_fit_bound"] = record;
-                    }
-                    if let Some(values) = &shear {
-                        unit["shear_seconds"] = shear_seconds.into();
-                        unit["shear_valid_pixels"] =
-                            values.iter().filter(|v| !v.is_nan()).count().into();
-                    }
-                    sink::write_json(&dir.join("unit.json"), &unit)?;
-                    report["profiles"].as_array_mut().unwrap().push(unit);
-                    if deliver_files {
-                        sink::write_json(&out.join("report.json"), &report)?;
+                        sink::write_json(&dir.join("unit.json"), &unit)?;
+                        report["profiles"].as_array_mut().unwrap().push(unit);
+                        if deliver_files {
+                            sink::write_json(&out.join("report.json"), &report)?;
+                        }
                     }
                 }
             }

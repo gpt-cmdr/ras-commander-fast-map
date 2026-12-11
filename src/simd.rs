@@ -1288,6 +1288,341 @@ pub(crate) fn overview_average_2x2_aligned_row(
     cached_arch().dispatch(K(row0, row1, dst, col_start, nodata, replace));
 }
 
+// ---------------------------------------------------------------------------
+// 7. Plain-corner sloping cell evaluation (SoA cached weights, exact 0 ULP)
+// ---------------------------------------------------------------------------
+
+/// Vectorized horizontal fallback for a single sloping cell's owned pixels.
+/// Preserves exact IEEE-754 `deliver_pixel(value, terrain, tolerance)` order.
+pub(crate) fn sloping_horizontal_cell(
+    value: f32,
+    terrain: &[f32],
+    tolerance: f32,
+    depth_out: &mut [f32],
+    wse_out: Option<&mut [f32]>,
+    nodata_fill: f32,
+) {
+    assert_eq!(terrain.len(), depth_out.len());
+    if let Some(w) = wse_out.as_ref() {
+        assert_eq!(terrain.len(), w.len());
+    }
+    if !value.is_finite() || value == crate::sloping::NODATA {
+        depth_out.fill(nodata_fill);
+        if let Some(w) = wse_out {
+            w.fill(nodata_fill);
+        }
+        return;
+    }
+    struct K<'a>(
+        f32,
+        &'a [f32],
+        f32,
+        &'a mut [f32],
+        Option<&'a mut [f32]>,
+        f32,
+    );
+    impl WithSimd for K<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let K(val, terrain, tol, depth_out, wse_out, fill) = self;
+            let (t_head, t_tail) = S::as_simd_f32s(terrain);
+            let (d_head, d_tail) = S::as_mut_simd_f32s(depth_out);
+            let val_v = simd.splat_f32s(val);
+            let tol_v = simd.splat_f32s(tol);
+            let inf_v = simd.splat_f32s(f32::INFINITY);
+            let nd_v = simd.splat_f32s(crate::sloping::NODATA);
+            let fill_v = simd.splat_f32s(fill);
+
+            if let Some(wse) = wse_out {
+                let (w_head, w_tail) = S::as_mut_simd_f32s(wse);
+                for ((&t, d_slot), w_slot) in
+                    t_head.iter().zip(d_head.iter_mut()).zip(w_head.iter_mut())
+                {
+                    let t_fin = simd.less_than_f32s(simd.abs_f32s(t), inf_v);
+                    let t_ok = simd.not_m32s(simd.equal_f32s(t, nd_v));
+                    let above = simd.greater_than_or_equal_f32s(val_v, simd.add_f32s(t, tol_v));
+                    let vis = simd.and_m32s(simd.and_m32s(t_fin, t_ok), above);
+                    *d_slot = simd.select_f32s(vis, simd.sub_f32s(val_v, t), fill_v);
+                    *w_slot = simd.select_f32s(vis, val_v, fill_v);
+                }
+                for ((&t, d), w) in t_tail.iter().zip(d_tail.iter_mut()).zip(w_tail.iter_mut()) {
+                    if let Some([delta, wv]) = crate::sloping::deliver_pixel(val, t, tol) {
+                        *d = delta;
+                        *w = wv;
+                    } else {
+                        *d = fill;
+                        *w = fill;
+                    }
+                }
+            } else {
+                for (&t, d_slot) in t_head.iter().zip(d_head.iter_mut()) {
+                    let t_fin = simd.less_than_f32s(simd.abs_f32s(t), inf_v);
+                    let t_ok = simd.not_m32s(simd.equal_f32s(t, nd_v));
+                    let above = simd.greater_than_or_equal_f32s(val_v, simd.add_f32s(t, tol_v));
+                    let vis = simd.and_m32s(simd.and_m32s(t_fin, t_ok), above);
+                    *d_slot = simd.select_f32s(vis, simd.sub_f32s(val_v, t), fill_v);
+                }
+                for (&t, d) in t_tail.iter().zip(d_tail.iter_mut()) {
+                    *d =
+                        crate::sloping::deliver_pixel(val, t, tol).map_or(fill, |[delta, _]| delta);
+                }
+            }
+        }
+    }
+    cached_arch().dispatch(K(
+        value,
+        terrain,
+        tolerance,
+        depth_out,
+        wse_out,
+        nodata_fill,
+    ));
+}
+
+/// Vectorized plain-corner sloping paint + `deliver_pixel` for one cell's owned
+/// pixels using SoA weights (`weights_soa[k * len .. (k + 1) * len]`).
+/// Bit-identical (`0 ULP`, no FMA contraction) to `paint_corner_values` + `deliver_pixel`.
+pub(crate) fn sloping_paint_cell_soa(
+    corner_values: &[f32],
+    weights_soa: &[f32],
+    terrain: &[f32],
+    tolerance: f32,
+    depth_out: &mut [f32],
+    wse_out: Option<&mut [f32]>,
+    nodata_fill: f32,
+) {
+    let len = terrain.len();
+    let n = corner_values.len();
+    assert_eq!(depth_out.len(), len);
+    assert_eq!(weights_soa.len(), n * len);
+    if let Some(w) = wse_out.as_ref() {
+        assert_eq!(w.len(), len);
+    }
+    if n == 0 || len == 0 {
+        depth_out.fill(nodata_fill);
+        if let Some(w) = wse_out {
+            w.fill(nodata_fill);
+        }
+        return;
+    }
+    let anchor = corner_values[0];
+    // Pre-filter active corners once per cell in exact index order 0..n.
+    let mut active_stack = [(0_usize, 0.0_f32); 16];
+    let mut active_heap = Vec::new();
+    let mut active_count = 0_usize;
+    for (k, &val) in corner_values.iter().enumerate() {
+        let diff = val - anchor;
+        if diff != crate::sloping::NODATA {
+            if n <= 16 {
+                active_stack[active_count] = (k, diff);
+                active_count += 1;
+            } else {
+                active_heap.push((k, diff));
+            }
+        }
+    }
+    let active: &[(usize, f32)] = if n <= 16 {
+        &active_stack[..active_count]
+    } else {
+        &active_heap
+    };
+    if active.is_empty() {
+        depth_out.fill(nodata_fill);
+        if let Some(w) = wse_out {
+            w.fill(nodata_fill);
+        }
+        return;
+    }
+
+    struct K<'a>(
+        f32,
+        &'a [(usize, f32)],
+        &'a [f32],
+        &'a [f32],
+        f32,
+        &'a mut [f32],
+        Option<&'a mut [f32]>,
+        f32,
+    );
+    impl WithSimd for K<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let K(anchor, active, weights_soa, terrain, tol, depth_out, wse_out, fill) = self;
+            let len = terrain.len();
+            let lanes = S::F32_LANES;
+            let chunks = len / lanes;
+            let (t_head, _) = S::as_simd_f32s(terrain);
+            let (d_head, _) = S::as_mut_simd_f32s(depth_out);
+            let zero_v = simd.splat_f32s(0.0);
+            let anchor_v = simd.splat_f32s(anchor);
+            let tol_v = simd.splat_f32s(tol);
+            let inf_v = simd.splat_f32s(f32::INFINITY);
+            let nd_v = simd.splat_f32s(crate::sloping::NODATA);
+            let fill_v = simd.splat_f32s(fill);
+
+            if let Some(wse) = wse_out {
+                let (w_head, _) = S::as_mut_simd_f32s(wse);
+                for c in 0..chunks {
+                    let mut delta = zero_v;
+                    for &(k, diff) in active {
+                        let w_slice = &weights_soa[k * len..(k + 1) * len];
+                        let w_v = S::as_simd_f32s(w_slice).0[c];
+                        delta = simd.add_f32s(delta, simd.mul_f32s(w_v, simd.splat_f32s(diff)));
+                    }
+                    let wse_v = simd.add_f32s(delta, anchor_v);
+                    let t_v = t_head[c];
+                    let w_fin = simd.less_than_f32s(simd.abs_f32s(wse_v), inf_v);
+                    let t_fin = simd.less_than_f32s(simd.abs_f32s(t_v), inf_v);
+                    let w_ok = simd.not_m32s(simd.equal_f32s(wse_v, nd_v));
+                    let t_ok = simd.not_m32s(simd.equal_f32s(t_v, nd_v));
+                    let above = simd.greater_than_or_equal_f32s(wse_v, simd.add_f32s(t_v, tol_v));
+                    let vis = simd.and_m32s(
+                        simd.and_m32s(simd.and_m32s(w_fin, t_fin), simd.and_m32s(w_ok, t_ok)),
+                        above,
+                    );
+                    d_head[c] = simd.select_f32s(vis, simd.sub_f32s(wse_v, t_v), fill_v);
+                    w_head[c] = simd.select_f32s(vis, wse_v, fill_v);
+                }
+                for i in chunks * lanes..len {
+                    let mut delta = 0.0_f32;
+                    for &(k, diff) in active {
+                        delta += weights_soa[k * len + i] * diff;
+                    }
+                    let wv = delta + anchor;
+                    if let Some([d_val, w_val]) = crate::sloping::deliver_pixel(wv, terrain[i], tol)
+                    {
+                        depth_out[i] = d_val;
+                        wse[i] = w_val;
+                    } else {
+                        depth_out[i] = fill;
+                        wse[i] = fill;
+                    }
+                }
+            } else {
+                for c in 0..chunks {
+                    let mut delta = zero_v;
+                    for &(k, diff) in active {
+                        let w_slice = &weights_soa[k * len..(k + 1) * len];
+                        let w_v = S::as_simd_f32s(w_slice).0[c];
+                        delta = simd.add_f32s(delta, simd.mul_f32s(w_v, simd.splat_f32s(diff)));
+                    }
+                    let wse_v = simd.add_f32s(delta, anchor_v);
+                    let t_v = t_head[c];
+                    let w_fin = simd.less_than_f32s(simd.abs_f32s(wse_v), inf_v);
+                    let t_fin = simd.less_than_f32s(simd.abs_f32s(t_v), inf_v);
+                    let w_ok = simd.not_m32s(simd.equal_f32s(wse_v, nd_v));
+                    let t_ok = simd.not_m32s(simd.equal_f32s(t_v, nd_v));
+                    let above = simd.greater_than_or_equal_f32s(wse_v, simd.add_f32s(t_v, tol_v));
+                    let vis = simd.and_m32s(
+                        simd.and_m32s(simd.and_m32s(w_fin, t_fin), simd.and_m32s(w_ok, t_ok)),
+                        above,
+                    );
+                    d_head[c] = simd.select_f32s(vis, simd.sub_f32s(wse_v, t_v), fill_v);
+                }
+                for i in chunks * lanes..len {
+                    let mut delta = 0.0_f32;
+                    for &(k, diff) in active {
+                        delta += weights_soa[k * len + i] * diff;
+                    }
+                    let wv = delta + anchor;
+                    depth_out[i] =
+                        crate::sloping::deliver_pixel(wv, terrain[i], tol).map_or(fill, |[d, _]| d);
+                }
+            }
+        }
+    }
+    cached_arch().dispatch(K(
+        anchor,
+        active,
+        weights_soa,
+        terrain,
+        tolerance,
+        depth_out,
+        wse_out,
+        nodata_fill,
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// 8. Velocity donated-weight cell evaluation (SoA cached weights, exact 0 ULP)
+// ---------------------------------------------------------------------------
+
+/// Vectorized velocity magnitude paint for one cell's owned pixels using SoA
+/// donated weights (`weights_soa[k * len .. (k + 1) * len]` for `k in 0..2*n`).
+/// Clipped to `clip_depth > 0.0` (NaN elsewhere). Exact `0 ULP` parity with
+/// `velocity::paint` (`(f64::from(x * x + y * y)).sqrt() as f32`).
+pub(crate) fn velocity_paint_cell_soa(
+    node_xy: &[[f32; 2]],
+    weights_soa: &[f32],
+    clip_depth: &[f32],
+    vel_out: &mut [f32],
+) {
+    let len = clip_depth.len();
+    let m = node_xy.len();
+    assert_eq!(vel_out.len(), len);
+    assert_eq!(weights_soa.len(), m * len);
+    if len == 0 {
+        return;
+    }
+    struct K<'a>(&'a [[f32; 2]], &'a [f32], &'a [f32], &'a mut [f32]);
+    impl WithSimd for K<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) {
+            let K(node_xy, weights_soa, clip_depth, vel_out) = self;
+            let len = clip_depth.len();
+            let lanes = S::F32_LANES;
+            let chunks = len / lanes;
+            let (d_head, _) = S::as_simd_f32s(clip_depth);
+            let (v_head, _) = S::as_mut_simd_f32s(vel_out);
+            let zero_v = simd.splat_f32s(0.0);
+            let nan_v = simd.splat_f32s(f32::NAN);
+
+            for c in 0..chunks {
+                let d_v = d_head[c];
+                let vis = simd.greater_than_f32s(d_v, zero_v);
+                // Fast-skip completely dry SIMD chunks.
+                if !any_u32_nonzero::<S>(simd.select_u32s(
+                    vis,
+                    simd.splat_u32s(1),
+                    simd.splat_u32s(0),
+                )) {
+                    v_head[c] = nan_v;
+                    continue;
+                }
+                let mut x = zero_v;
+                let mut y = zero_v;
+                for (k, &[vx, vy]) in node_xy.iter().enumerate() {
+                    let w_slice = &weights_soa[k * len..(k + 1) * len];
+                    let w_v = S::as_simd_f32s(w_slice).0[c];
+                    x = simd.add_f32s(x, simd.mul_f32s(simd.splat_f32s(vx), w_v));
+                    y = simd.add_f32s(y, simd.mul_f32s(simd.splat_f32s(vy), w_v));
+                }
+                let sq = simd.add_f32s(simd.mul_f32s(x, x), simd.mul_f32s(y, y));
+                let mag = simd.sqrt_f32s(sq);
+                v_head[c] = simd.select_f32s(vis, mag, nan_v);
+            }
+            for i in chunks * lanes..len {
+                let d = clip_depth[i];
+                if d.is_nan() || d <= 0.0 {
+                    vel_out[i] = f32::NAN;
+                    continue;
+                }
+                let (mut x, mut y) = (0.0_f32, 0.0_f32);
+                for (k, &[vx, vy]) in node_xy.iter().enumerate() {
+                    let w = weights_soa[k * len + i];
+                    x += vx * w;
+                    y += vy * w;
+                }
+                vel_out[i] = f64::from(x * x + y * y).sqrt() as f32;
+            }
+        }
+    }
+    cached_arch().dispatch(K(node_xy, weights_soa, clip_depth, vel_out));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1394,6 +1729,127 @@ mod tests {
             check(dv2_fused[i], exp_dv2, "dv2_fused");
             check(fr_fused[i], exp_fr, "fr_fused");
             check(dv_acc[i], exp_dv, "dv_acc");
+        }
+    }
+
+    #[test]
+    fn sloping_and_velocity_soa_simd_match_scalar_bit_for_bit() {
+        let len = 1029; // non-multiple of 16 to exercise SIMD + tail
+        let n = 6;
+        let mut seed = 12345_u32;
+        let mut next_f = |scale: f32, bias: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 9) as f32 / ((1_u32 << 23) as f32)) * scale + bias
+        };
+        let corners = [650.125_f32, 651.25, 649.875, 650.5, 652.0, 648.75];
+        let mut w_wse = vec![0.0_f32; n * len];
+        let mut terrain = vec![0.0_f32; len];
+        for i in 0..len {
+            let mut sum = 0.0_f32;
+            for k in 0..n {
+                let w = next_f(1.0, 0.01);
+                w_wse[k * len + i] = w;
+                sum += w;
+            }
+            for k in 0..n {
+                w_wse[k * len + i] /= sum;
+            }
+            terrain[i] = match i % 19 {
+                0 => crate::sloping::NODATA,
+                1 => f32::NAN,
+                2 => f32::INFINITY,
+                3 => 650.5,
+                4 => 660.0,
+                _ => next_f(10.0, 645.0),
+            };
+        }
+        let tol = 0.001_f32;
+        let mut d_simd = vec![0.0_f32; len];
+        let mut w_simd = vec![0.0_f32; len];
+        sloping_paint_cell_soa(
+            &corners,
+            &w_wse,
+            &terrain,
+            tol,
+            &mut d_simd,
+            Some(&mut w_simd),
+            crate::sloping::NODATA,
+        );
+        let mut d_nan = vec![0.0_f32; len];
+        sloping_paint_cell_soa(&corners, &w_wse, &terrain, tol, &mut d_nan, None, f32::NAN);
+
+        for i in 0..len {
+            let weights: Vec<f32> = (0..n).map(|k| w_wse[k * len + i]).collect();
+            let wse_val = crate::sloping::paint_corner_values(&weights, &corners).unwrap();
+            let exp = crate::sloping::deliver_pixel(wse_val, terrain[i], tol);
+            match exp {
+                Some([ed, ew]) => {
+                    assert_eq!(d_simd[i].to_bits(), ed.to_bits(), "sloping d bits at {i}");
+                    assert_eq!(w_simd[i].to_bits(), ew.to_bits(), "sloping w bits at {i}");
+                    assert_eq!(
+                        d_nan[i].to_bits(),
+                        ed.to_bits(),
+                        "sloping d_nan bits at {i}"
+                    );
+                }
+                None => {
+                    assert_eq!(d_simd[i].to_bits(), crate::sloping::NODATA.to_bits());
+                    assert_eq!(w_simd[i].to_bits(), crate::sloping::NODATA.to_bits());
+                    assert!(d_nan[i].is_nan());
+                }
+            }
+        }
+
+        // Horizontal sloping cell test
+        let mut dh = vec![0.0_f32; len];
+        let mut wh = vec![0.0_f32; len];
+        sloping_horizontal_cell(
+            650.25,
+            &terrain,
+            tol,
+            &mut dh,
+            Some(&mut wh),
+            crate::sloping::NODATA,
+        );
+        for i in 0..len {
+            match crate::sloping::deliver_pixel(650.25, terrain[i], tol) {
+                Some([ed, ew]) => {
+                    assert_eq!(dh[i].to_bits(), ed.to_bits());
+                    assert_eq!(wh[i].to_bits(), ew.to_bits());
+                }
+                None => {
+                    assert_eq!(dh[i].to_bits(), crate::sloping::NODATA.to_bits());
+                    assert_eq!(wh[i].to_bits(), crate::sloping::NODATA.to_bits());
+                }
+            }
+        }
+
+        // Velocity paint cell SoA test (2*n = 12 donated weights)
+        let m = 2 * n;
+        let node_xy: Vec<[f32; 2]> = (0..m)
+            .map(|_| [next_f(10.0, -5.0), next_f(10.0, -5.0)])
+            .collect();
+        let mut w_vel = vec![0.0_f32; m * len];
+        for i in 0..len {
+            for k in 0..m {
+                w_vel[k * len + i] = next_f(0.5, 0.0);
+            }
+        }
+        let mut v_simd = vec![0.0_f32; len];
+        velocity_paint_cell_soa(&node_xy, &w_vel, &d_nan, &mut v_simd);
+        for i in 0..len {
+            if d_nan[i].is_nan() || d_nan[i] <= 0.0 {
+                assert!(v_simd[i].is_nan(), "vel dry at {i}");
+            } else {
+                let (mut x, mut y) = (0.0_f32, 0.0_f32);
+                for k in 0..m {
+                    let w = w_vel[k * len + i];
+                    x += node_xy[k][0] * w;
+                    y += node_xy[k][1] * w;
+                }
+                let exp = f64::from(x * x + y * y).sqrt() as f32;
+                assert_eq!(v_simd[i].to_bits(), exp.to_bits(), "vel bits at {i}");
+            }
         }
     }
 }

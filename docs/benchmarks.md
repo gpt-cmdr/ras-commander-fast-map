@@ -1,8 +1,9 @@
-# Benchmarks: Fast-Map vs. HEC-RAS RASMapper & v0.24.0 Acceleration
+# Benchmarks: Fast-Map vs. HEC-RAS RASMapper & v0.24.0 / v0.25.0 Acceleration
 
 This document consolidates the repository's measured timing comparisons against
 native **HEC-RAS 7.0.1 RASMapper**, direct single-pass GeoTIFF delivery
-observations, and the **v0.24.0** SIMD / opt-in GPU kernel benchmarks.
+observations, and the **v0.24.0** / **v0.25.0** SIMD and pure-Rust `wgpu` GPU
+benchmarks.
 
 Every numerical claim states its exact fixture, software versions, options,
 hardware host, clock boundary, and numerical parity gate. Separate campaigns
@@ -58,6 +59,42 @@ and `0` Float32 bit equality** (`max_abs = 0.0`) against **both** HEC-RAS
   - Pure 2D multi-timestep maps saw large end-to-end gains from `v0.23.0` to `v0.24.0`: **1.35×** on 433-step Whole-Simulation (`4.68× -> 6.33×` vs. `7.0.1`) and **1.17×** on 433-step Derived Max (`2.68× -> 3.14×` vs. `7.0.1`, where `sloping` + `velocity` rendering dominates the remaining wall time outside the fused derived reduction).
   - Single-profile Max Depth/WSE (`6.08×` vs. `7.0.1`) and Max Depth/WSE/Velocity (`5.76×` vs. `7.0.1`) remain near parity with `v0.23.0` (`1.01×` / `0.96×`), as `src/sloping.rs` pixel interpolation itself was not yet SIMD-vectorized or GPU-offloaded.
   - These tests used the default CPU wheels (`default = []`), not `--features gpu` or single-pass `plan-bundle`.
+
+---
+
+## 1b. `v0.25.0` Sloping CSR+SIMD & Resident `0 ULP` GPU Benchmarks (`CLB08`, 2026-12-11)
+
+Measured on `CLB08` (Intel Core i9-11900KF, 4 CPUs pinned, runtime `avx512f` +
+NVIDIA Quadro P2200 5 GB Vulkan, default `512 MiB` GPU budget) on the exact
+same fresh HEC-RAS `7.0.1` `BaldEagleCrkMulti2D` (`p05` / `p04`) 20-ft
+single-source effective terrain fixtures as Section 1.
+
+### End-to-End `RasFim.map_derived_max` (`p05`, 433 times, 4 CPUs, CPU Default)
+
+Clock wraps `RasFim.map_derived_max(...)` in an already-imported Python process
+(1 warm-up + 2 timed runs `[19.369, 15.933]`, median `17.651 s`, identical
+options to Section 1):
+
+| Runner (`p05` Derived Max, `D×V` / `D×V²` / Froude, 433 times, 968,348 wet px) | End-to-End Wall (s) | Speedup vs. `7.0.1` | Speedup vs. `v0.24.0` | Parity |
+|---|---:|---:|---:|---|
+| HEC-RAS `7.0.1` RASMapper (Section 1 median) | 367.362 s | 1.00× | — | Reference |
+| Fast-Map `v0.23.0` CPU (Section 1 median) | 137.057 s | 2.68× | — | `0` mask / `0` bit diff |
+| Fast-Map `v0.24.0` CPU (Section 1 median) | 116.855 s | 3.14× | 1.00× | `0` mask / `0` bit diff |
+| **Fast-Map `v0.25.0` CPU (CSR+SIMD)** | **17.651 s** | **20.81×** | **6.62×** | **`0` mask / `0` bit diff** |
+
+### Engine-Only `ras2fim-batch` CPU vs. Resident GPU (`Quadro P2200` Vulkan, Default `512 MiB` Budget)
+
+Clock wraps the `ras2fim-batch` subprocess on pre-staged `RasFim` requests
+(1 warm-up + 3 alternating warm rounds, 4 threads; excludes Python HDF staging
+and GeoTIFF post-writing):
+
+| Workload (`BaldEagleCrkMulti2D`, 20-ft terrain, 4T) | `v0.24.0` CPU (s) | `v0.25.0` CPU CSR+SIMD (s) | `v0.25.0` Resident GPU (`gpu_strict`) | GPU Speedup | Parity (vs. `v0.24.0` & CPU) |
+|---|---:|---:|---:|---|---|
+| **Derived Max (`D×V`, `D×V²`, Froude)** (`p05`, 433t, 968,348 wet px) | 58.080 s | **9.413 s** (`[9.413, 8.676, 10.881]`) | **6.477 s** (`[6.321, 6.477, 7.990]`; 33.0 ms compute, 224 MiB VRAM, 55 dispatches) | **8.97×** vs. `v0.24.0` (**1.45×** vs. `v0.25.0` CPU) | **`0` mask / `0` bit diff (`0 ULP`)** |
+| **Arrival, Duration & Percent** (`p05`, 433t, 0.5 ft, 955,529 wet px) | — | 2.870 s (`[3.475, 2.870, 2.805]`) | **1.428 s** (`[1.527, 1.428, 1.400]`) | **2.01×** vs. 4T AVX-512 | **`0` mask / `0` bit diff (`0 ULP`)** |
+| **Arrival & Percent + Storage** (`p04`, 865t, 0.5 ft, 1,164,161 wet px) | — | 5.314 s (`[5.314, 5.133, 6.273]`) | **1.573 s** (`[1.573, 1.561, 1.880]`) | **3.38×** vs. 4T AVX-512 | **`0` mask / `0` bit diff (`0 ULP`)** |
+
+- **Why GPU achieved `0 ULP` on `p05` Derived Max**: Without an FMA barrier, Vulkan SPIR-V contracted `delta + w * diff` and `vx + nx * w` into `FFMA`, introducing 1–3 ULP diffs on 259,660 wet pixels (`0` mask diffs). Adding a runtime-uniform `no_fma_mul` barrier (`bitcast<f32>(bitcast<u32>(a * b) ^ params.zero_u32)`) plus exact 64-bit integer `sqrt_f32_exact` and 96-bit `froude_ds` eliminated every single bit difference (`0` mask / `0` bit diffs across all 2,905,044 wet pixels) at `< 2 ms` compute cost.
 
 ---
 
@@ -133,6 +170,6 @@ Measured with `cargo run --release --example accel_benchmark` on `CLB08`
 
 ## 5. Follow-Up Qualification Roadmap
 
-- **Large-grid Spring River (`p02`, 761M px) `v0.24.0` vs. `7.0.1` rerun**: Re-measure Spring River with `final_format` and `plan-bundle` on `CLB01` once the Spring River archive is staged.
-- **UMA & modern cloud GPU benchmarking**: Measure `--features gpu` on Apple Silicon (`Metal` UMA) and modern cloud GPUs (`RTX 4090` / `L40S` / `A100` / `H100`) to quantify zero-copy UMA `derived_reduce_max` and resident multi-storm catalog throughput.
-- **Plain-sloping pixel loop SIMD / GPU**: Vectorizing the per-pixel corner-interpolation kernel in `src/sloping.rs` is the primary remaining opportunity to accelerate single-profile Depth/WSE and 433-step Derived Max beyond the current `3.14×`–`6.08×` over HEC-RAS `7.0.1`.
+- **Large-grid Spring River (`p02`, 761M px) `v0.25.0` vs. `7.0.1` rerun**: Re-measure Spring River with `final_format`, `plan-bundle`, and resident GPU on `CLB01` once the Spring River archive is staged.
+- **UMA & modern cloud GPU benchmarking**: Measure the GPU-enabled `v0.25.0` wheel on Apple Silicon (`Metal` UMA) and modern cloud GPUs (`RTX 4090` / `L40S` / `A100` / `H100`) to quantify resident multi-storm catalog throughput and zero-copy UMA performance.
+- **Commander `RasFim` `"accelerator"` pass-through**: Expose `accelerator="auto" | "gpu" | "gpu_strict"` in `ras-commander`'s `RasFim.map_derived_max` and `RasFim.map_whole_simulation` so Python callers can select the bundled GPU kernels directly.

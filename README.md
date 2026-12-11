@@ -28,7 +28,7 @@ mapping at speeds that support real-time, life-saving flood forecasting.
 
 ## Benchmarks vs. HEC-RAS RASMapper
 
-### Matched End-to-End Comparison: HEC-RAS `7.0.1` vs. Fast-Map `v0.23.0` vs. `v0.24.0`
+### Matched End-to-End Comparison: HEC-RAS `7.0.1` vs. Fast-Map `v0.23.0` / `v0.24.0` / `v0.25.0`
 
 Three-warm-sample alternating medians on `CLB08` (Intel Core i9-11900KF, 4 CPUs
 pinned for both HEC-RAS `7.0.1` `RasMap.store_all_maps` and `ras-commander
@@ -40,18 +40,24 @@ timers wrap each API call in an already-imported Python process (covering
 subprocess startup, HDF/PostProcessing preparation, mapping, and GeoTIFF
 delivery; excluding `init_ras_project()` and post-run parity checks). Every
 product passed **exact `0` mask and `0` Float32 bit equality** (`max_abs = 0.0`)
-against both HEC-RAS `7.0.1` and `v0.23.0` across 15 full GeoTIFF comparisons
-(the fresh `7.0.1` `p05` solver run produces `968,379` wet Max pixels vs.
-`973,902` in the historical pre-computed `p05` HDF cited below):
+against HEC-RAS `7.0.1`, `v0.23.0`, and `v0.24.0` (the fresh `7.0.1` `p05`
+solver run produces `968,379` wet Max pixels vs. `973,902` in the historical
+pre-computed `p05` HDF cited below):
 
-| Workload (`BaldEagleCrkMulti2D`, 20-ft terrain, 4 CPUs) | HEC-RAS `7.0.1` | Fast-Map `v0.23.0` (vs. `7.0.1`) | Fast-Map `v0.24.0` (vs. `7.0.1`) | `v0.24.0` vs. `v0.23.0` |
+| Workload (`BaldEagleCrkMulti2D`, 20-ft terrain, 4 CPUs) | HEC-RAS `7.0.1` | Fast-Map `v0.23.0` (vs. `7.0.1`) | Fast-Map `v0.24.0` (vs. `7.0.1`) | Fast-Map `v0.25.0` CPU (vs. `7.0.1`) |
 |---|---:|---:|---:|---:|
-| **Max Depth & WSE** (`p05`, pure 2D, `final_format` `[2,4]` ovr, 968k wet px) | 7.750 s | 1.283 s (6.04×) | **1.274 s (6.08×)** | 1.01× |
-| **Max Depth, WSE & Velocity** (`p05`, pure 2D, 968k wet px) | 11.257 s | 1.870 s (6.02×) | **1.954 s (5.76×)** | 0.96× |
-| **Derived Max (`D×V`, `D×V²`, Froude)** (`p05`, pure 2D, 433 times, 968k wet px) | 367.362 s | 137.057 s (2.68×) | **116.855 s (3.14×)** | **1.17×** |
-| **Arrival, Duration & Percent** (`p05`, pure 2D, 433 times, 0.5 ft, 956k wet px) | 79.575 s | 17.009 s (4.68×) | **12.581 s (6.33×)** | **1.35×** |
-| **Max Depth & WSE + Storage Area** (`p04`, 2D + reservoir pool, 1.18M wet px) | 7.826 s | 2.473 s (3.16×) | **2.092 s (3.74×)** | **1.18×** |
-| **Arrival & Percent + Storage Area** (`p04`, 865 times, 0.5 ft, 1.16M wet px) | 73.506 s | 174.118 s (0.42×) | **57.942 s (1.27×)** | **3.01×** |
+| **Max Depth & WSE** (`p05`, pure 2D, `final_format` `[2,4]` ovr, 968k wet px) | 7.750 s | 1.283 s (6.04×) | 1.274 s (6.08×) | *(unchanged single-profile)* |
+| **Max Depth, WSE & Velocity** (`p05`, pure 2D, 968k wet px) | 11.257 s | 1.870 s (6.02×) | 1.954 s (5.76×) | *(unchanged single-profile)* |
+| **Derived Max (`D×V`, `D×V²`, Froude)** (`p05`, pure 2D, 433 times, 968k wet px) | 367.362 s | 137.057 s (2.68×) | 116.855 s (3.14×) | **17.651 s (20.81×)** *(6.62× vs. v0.24)* |
+| **Arrival, Duration & Percent** (`p05`, pure 2D, 433 times, 0.5 ft, 956k wet px) | 79.575 s | 17.009 s (4.68×) | 12.581 s (6.33×) | *(engine GPU: 2.01× over CPU)* |
+| **Max Depth & WSE + Storage Area** (`p04`, 2D + reservoir pool, 1.18M wet px) | 7.826 s | 2.473 s (3.16×) | 2.092 s (3.74×) | *(unchanged single-profile)* |
+| **Arrival & Percent + Storage Area** (`p04`, 865 times, 0.5 ft, 1.16M wet px) | 73.506 s | 174.118 s (0.42×) | 57.942 s (1.27×) | *(engine GPU: 3.38× over CPU)* |
+
+**`v0.25.0` Engine-Only Resident GPU (`Quadro P2200` Vulkan, default `512 MiB` budget, `0` mask / `0` bit diffs):**
+- `p05` Derived Max (433 times, `ras2fim-batch sloping`): `58.080 s` (`v0.24.0` CPU) -> **`9.413 s`** (`v0.25.0` CPU CSR+SIMD, `6.17×`) -> **`6.477 s`** (`v0.25.0` Resident GPU `gpu_strict`, **`8.97×`** vs. `v0.24.0`; `33.0 ms` total GPU compute, `224 MiB` VRAM).
+- `p05` Arrival/Duration/Percent (433 times, `ras2fim-batch whole-simulation`): `2.870 s` CPU -> **`1.428 s` GPU (`2.01×`)**.
+- `p04` Arrival/Percent + Storage Area (865 times, `ras2fim-batch whole-simulation`): `5.314 s` CPU -> **`1.573 s` GPU (`3.38×`)**.
+- Published PyPI wheels (`v0.25.0+`) bundle the pure-Rust `wgpu` GPU backend (`Vulkan` / `DX12` / `Metal`, zero C/CUDA deps; `"accelerator": "cpu"` remains the zero-overhead default).
 
 ### Historical Large-Grid RASMapper Comparison (`0.11.0` Baseline) & Isolated Kernel Benchmarks
 

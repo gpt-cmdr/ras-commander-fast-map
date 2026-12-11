@@ -13,7 +13,7 @@ def main():
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     metadata = json.loads(subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root, text=True
+        ["cargo", "metadata", "--locked", "--all-features", "--format-version", "1"], cwd=root, text=True
     ))
     folder = root / "licenses/dependencies"
     rows = ["# Resolved Rust dependency notices", "", "| Package | Version | SPDX expression |", "|---|---|---|"]
