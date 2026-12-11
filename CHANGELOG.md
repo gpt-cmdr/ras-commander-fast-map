@@ -1,5 +1,67 @@
 # Changelog
 
+## 0.25.0 - 2026-12-11
+
+### Why this release matters
+
+Multi-timestep hazard products (`D×V`, `D×V²`, Froude) and whole-simulation
+arrival/duration rasters are the exact maps emergency managers and engineers
+need most during real-time flood forecasting—yet evaluating hundreds of
+unstructured 2D timesteps at full terrain resolution remained a multi-minute
+CPU bottleneck even after `0.24.0`.
+
+0.25.0 eliminates that bottleneck on **both CPU and GPU** with strict
+**`0 ULP` IEEE-754 Float32 bitwise parity** and `0` valid/nodata mask
+differences, and ships the pure-Rust `wgpu` GPU compute backend (`Vulkan` /
+`DX12` / `Metal`, zero C/CUDA dependencies) directly inside the published PyPI
+wheels (`[tool.maturin] features = ["gpu"]`, `24.8 MiB` Windows wheel;
+`"accelerator": "cpu"` remains the zero-overhead default).
+
+### Sloping CSR+SIMD, Resident `0 ULP` GPU Sloping + Velocity, and GPU-Enabled PyPI Wheels
+
+- **Compact CSR cell-grouped SoA weights & gather-free CPU SIMD (`src/sloping.rs`, `src/velocity.rs`, `src/simd.rs`, `src/sloping_session.rs`).**
+  - Added `sloping::OwnedCellWeights` (packs only owned pixels grouped by owning
+    cell with variable-corner SoA weights) and `sloping::prepare_profile_with_faces`
+    so downstream velocity reconstruction reuses `FaceWater` without recomputing
+    `mesh.reconstruct`.
+  - Added `velocity::VelocityMeshCache` (precomputes static face rings, 2×2
+    `Coef` inverses, and inverse face lengths once per mesh + parallel
+    `reconstruct_cached`) and `velocity::VelocityWeights` (caches geometry-only
+    donated velocity weights once per multi-profile request, including exact
+    square-cell and source-tile history-replayed weights).
+  - Added `pulp`-dispatched `sloping_paint_cell_soa`, `sloping_horizontal_cell`,
+    and `velocity_paint_cell_soa` (zero gathers, zero FMA contraction, `0 ULP`
+    unit-tested against scalar) and a compact owned-pixel `reduce_max` fast path
+    for multi-timestep plain-corner sloping requests under `max_working_bytes`.
+- **Resident `0 ULP` GPU plain-corner sloping + velocity + `derived_reduce_max` (`src/gpu.rs`, `src/sloping_session.rs`).**
+  - Added `SlopingDerivedMaxSession` and `SLOPING_DERIVED_MAX_WGSL` (advertised
+    as `sloping_derived_max` under `engine.gpu_acceleration.qualified_kernels`;
+    uses 8 storage buffers, slabbed for any device binding limit). Uploads
+    owned pixels, terrain, and WSE/velocity SoA weights once and streams only
+    compact per-cell scalars in 8-step batches (~2.4 MB/step instead of full
+    rasters), enabling `"auto"` GPU offload on both discrete and UMA GPUs.
+  - Preserves exact **`0 ULP` Float32 parity** across Vulkan/DX12/Metal via a
+    runtime-uniform `no_fma_mul` barrier (preventing shader-compiler FMA
+    contraction), exact 64-bit integer-refined `sqrt_f32_exact` for velocity
+    magnitude, and exact 96-bit integer `froude_ds`.
+- **Exact mapped-pixel GPU admission in `whole_simulation` (`src/whole_simulation.rs`).**
+  - `Accumulator::prepare` now admits GPU VRAM against exact mapped pixel count
+    rather than full unowned bounding-box `window_pixels`, allowing sparse
+    floodplain windows (`BaldEagleCrkMulti2D` `p05`/`p04`) to execute on GPU
+    within the default `512 MiB` budget.
+- **GPU-enabled PyPI wheels & complete all-features license notices (`pyproject.toml`, `scripts/dependency_notices.py`, `licenses/`).**
+  - `[tool.maturin]` now builds `ras2fim-batch` with `features = ["gpu"]`
+    (stripped Windows x64 wheel `24.77 MiB`; `Cargo.toml` keeps `default = []`
+    so Rust library callers stay opt-in).
+  - `scripts/dependency_notices.py` now inspects `cargo metadata --locked --all-features`
+    and bundles upstream license texts for all GPU backend crates (`wgpu`,
+    `naga`, `ash`, `objc2`, `profiling`, `spirv`).
+- **Measured on `CLB08` (`BaldEagleCrkMulti2D`, 20-ft effective terrain, 4 CPUs, Intel Core i9-11900KF + Quadro P2200 Vulkan, `0` mask / `0` Float32 bit diffs across 8.10M valid pixels)**:
+  - `p05` Derived Max (`D×V`, `D×V²`, Froude, 433 times, end-to-end `RasFim.map_derived_max` CPU): **`17.651 s`** (`20.81×` vs. HEC-RAS `7.0.1`'s `367.362 s`; `6.62×` vs. `v0.24.0`'s `116.855 s`; `7.76×` vs. `v0.23.0`'s `137.057 s`).
+  - `p05` Derived Max (433 times, engine-only `ras2fim-batch sloping`, 3-warm-sample median): `58.080 s` (`v0.24.0` CPU) -> **`9.413 s`** (`v0.25.0` CPU CSR+SIMD, `6.17×`) -> **`6.477 s`** (`v0.25.0` Resident GPU `gpu_strict`, `8.97×` vs. `v0.24.0`, `33.0 ms` GPU compute, `224 MiB` VRAM).
+  - `p05` Whole-Simulation (433 times, engine-only, default `512 MiB` GPU budget): `2.870 s` CPU -> **`1.428 s` GPU (`2.01×`)**.
+  - `p04` Whole-Simulation + Storage Area (865 times, engine-only, default `512 MiB` GPU budget): `5.314 s` CPU -> **`1.573 s` GPU (`3.38×`)**.
+
 ## 0.24.0 - 2026-12-10
 
 ### Why this release matters

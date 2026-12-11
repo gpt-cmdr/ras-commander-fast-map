@@ -1265,7 +1265,7 @@ checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
 name = "ras-commander-fast-map"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "bytemuck",
  "clipper2-rust",
