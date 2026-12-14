@@ -56,6 +56,7 @@ pub mod coupled;
 pub mod coupled_session;
 mod cp_quadtree;
 pub mod crs;
+pub mod crs_match;
 pub mod depth_groups;
 pub mod effective_terrain;
 mod export_tin;
