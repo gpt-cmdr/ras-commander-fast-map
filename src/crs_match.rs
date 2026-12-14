@@ -120,24 +120,10 @@ fn match_against(
     if let Some(n) = terrain.nodes().find(|n| !allowed.contains(&n.key.as_str())) {
         return Err(format!("terrain PROJCS has an unsupported {} node", n.key));
     }
-    if !matches!(terrain.items.first(), Some(Item::Text(_)))
-        || terrain
-            .items
-            .iter()
-            .skip(1)
-            .any(|i| !matches!(i, Item::Node(_)))
-    {
-        return Err("terrain PROJCS has unexpected values".into());
-    }
+    validate_wkt_nodes(&terrain).map_err(|error| format!("terrain WKT: {error}"))?;
+    validate_wkt_nodes(&reference).map_err(|error| format!("reference WKT: {error}"))?;
 
     // Geographic CRS, datum, ellipsoid, prime meridian, angular unit.
-    // Extension nodes may alter the reference frame or projection behavior.
-    // Refuse them on either side rather than comparing only the visible factors.
-    for (label, root) in [("terrain", &terrain), ("reference", &reference)] {
-        if root.contains_node("EXTENSION") {
-            return Err(format!("{label} WKT has an unsupported EXTENSION node"));
-        }
-    }
     let (tg, rg) = (
         terrain.one("GEOGCS").map_err(|e| format!("terrain {e}"))?,
         reference
@@ -145,18 +131,8 @@ fn match_against(
             .map_err(|e| format!("reference {e}"))?,
     );
     let geographic_epsg = equal_epsg(tg, rg, "geographic CRS")?;
-    for n in tg.nodes() {
-        if !["DATUM", "PRIMEM", "UNIT", "AUTHORITY", "AXIS"].contains(&n.key.as_str()) {
-            return Err(format!("terrain GEOGCS has an unsupported {} node", n.key));
-        }
-    }
     let (td, rd) = (tg.one("DATUM")?, rg.one("DATUM")?);
     let datum_epsg = equal_epsg(td, rd, "datum")?;
-    for n in td.nodes() {
-        if !["SPHEROID", "AUTHORITY", "TOWGS84"].contains(&n.key.as_str()) {
-            return Err(format!("terrain datum has an unsupported {} node", n.key));
-        }
-    }
     let shift = |datum: &Node| -> Result<Option<Vec<f64>>, String> {
         if !datum.nodes().any(|node| node.key == "TOWGS84") {
             return Ok(None);
@@ -457,10 +433,6 @@ impl Node {
         })
     }
 
-    fn contains_node(&self, key: &str) -> bool {
-        self.key == key || self.nodes().any(|node| node.contains_node(key))
-    }
-
     fn one(&self, key: &str) -> Result<&Node, String> {
         let mut it = self.nodes().filter(|n| n.key == key);
         match (it.next(), it.next()) {
@@ -518,6 +490,65 @@ impl Node {
         let code = a.text(1)?.trim().parse().ok()?;
         Some((name, code))
     }
+}
+
+/// Validate every node so unrecognized nested projection metadata cannot be ignored.
+fn validate_wkt_nodes(node: &Node) -> Result<(), String> {
+    use Item::{Bare, Node as Child, Number, Text};
+
+    let (value_count, children): (usize, &[&str]) = match node.key.as_str() {
+        "PROJCS" => (
+            1,
+            &[
+                "GEOGCS",
+                "PROJECTION",
+                "PARAMETER",
+                "UNIT",
+                "AXIS",
+                "AUTHORITY",
+            ],
+        ),
+        "GEOGCS" => (1, &["DATUM", "PRIMEM", "UNIT", "AXIS", "AUTHORITY"]),
+        "DATUM" => (1, &["SPHEROID", "AUTHORITY", "TOWGS84"]),
+        "PROJECTION" => (1, &["AUTHORITY"]),
+        "PRIMEM" | "UNIT" => (2, &["AUTHORITY"]),
+        "SPHEROID" => (3, &["AUTHORITY"]),
+        "AUTHORITY" | "AXIS" | "PARAMETER" => (2, &[]),
+        "TOWGS84" => (node.items.len(), &[]),
+        key => return Err(format!("unsupported {key} node")),
+    };
+    let Some((values, tail)) = node.items.split_at_checked(value_count) else {
+        return Err(format!("{} has too few values", node.key));
+    };
+    let values_valid = match node.key.as_str() {
+        "AUTHORITY" => matches!(values, [Text(_), Text(_)]),
+        "AXIS" => matches!(values, [Text(_), Bare(_)]),
+        "TOWGS84" => matches!(values.len(), 3 | 7) && values.iter().all(|v| matches!(v, Number(_))),
+        _ => matches!(values, [Text(_), ..]) && values[1..].iter().all(|v| matches!(v, Number(_))),
+    };
+    if !values_valid {
+        return Err(format!("{} has unexpected values", node.key));
+    }
+    let mut authority_seen = false;
+    for item in tail {
+        let Child(child) = item else {
+            return Err(format!("{} has unexpected values", node.key));
+        };
+        if !children.contains(&child.key.as_str()) {
+            return Err(format!(
+                "{} has an unsupported {} node",
+                node.key, child.key
+            ));
+        }
+        if child.key == "AUTHORITY" {
+            if authority_seen {
+                return Err(format!("{} has more than one AUTHORITY node", node.key));
+            }
+            authority_seen = true;
+        }
+        validate_wkt_nodes(child)?;
+    }
+    Ok(())
 }
 
 fn parse(wkt: &str) -> Result<Node, String> {
@@ -842,7 +873,16 @@ mod tests {
             r#"PARAMETER["false_easting",1968500]"#,
             r#"PARAMETER["false_easting",1968500,AUTHORITY["EPSG","8806"]]"#,
         );
-        assert!(refused(&wkt, 2278).contains("PARAMETER needs exactly"));
+        assert!(refused(&wkt, 2278).contains("PARAMETER has an unsupported AUTHORITY"));
+    }
+
+    #[test]
+    fn refuses_unmatched_nodes_inside_known_nodes() {
+        let wkt = HEC_RAS_2278.replace(
+            r#"PROJECTION["Lambert_Conformal_Conic_2SP"]"#,
+            r#"PROJECTION["Lambert_Conformal_Conic_2SP",EXTRA["ignored"]]"#,
+        );
+        assert!(refused(&wkt, 2278).contains("PROJECTION has an unsupported EXTRA"));
     }
 
     #[test]
