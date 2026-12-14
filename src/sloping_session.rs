@@ -31,6 +31,9 @@ type CachedGeometry = (
 struct StagedGeometry {
     /// Per mesh: staged global cell ids; compact cell i is staged[i].
     cells: Vec<Vec<u32>>,
+    /// Per mesh: the sorted unique owner cells it was loaded for. The session
+    /// key hashes them, so a reuse verifies them exactly.
+    owners: Vec<Vec<u32>>,
     equivalent_bytes: u64,
     record: Value,
 }
@@ -113,6 +116,47 @@ pub(crate) fn identity(path: &Path) -> Result<String, MapError> {
     ))
 }
 pub(crate) fn geometry_key(req: &Request, base: &Path) -> Result<String, MapError> {
+    let owners = match &req.staged_cells_files {
+        Some(_) => Some(staged_owner_sets(req)?),
+        None => None,
+    };
+    geometry_key_with(req, base, owners.as_deref())
+}
+
+/// Per mesh, the sorted unique owner cells of a staged request, allocated at
+/// their exact size (4 bytes per owner cell). A cell id beyond `u32` cannot be
+/// in a `<u4` staged list.
+fn staged_owner_sets(req: &Request) -> Result<Vec<Vec<u32>>, MapError> {
+    let mut counts = vec![0_usize; req.mesh_files.len()];
+    for &[mesh, _] in &req.owner_cells {
+        *counts.get_mut(mesh).ok_or_else(|| {
+            MapError::Invalid("sloping ownership requires physical mesh cells".into())
+        })? += 1;
+    }
+    let mut owners: Vec<Vec<u32>> = counts.iter().map(|&n| Vec::with_capacity(n)).collect();
+    for &[mesh, cell] in &req.owner_cells {
+        owners[mesh].push(
+            u32::try_from(cell).map_err(|_| {
+                MapError::Invalid("staged cells must include every owner cell".into())
+            })?,
+        );
+    }
+    for set in &mut owners {
+        set.sort_unstable();
+        set.dedup();
+    }
+    Ok(owners)
+}
+
+/// The session geometry key. For a staged subset it ends with the owner count
+/// and the FNV-1a64 of the sorted unique `(mesh, cell)` pairs as little-endian
+/// `u64`s, hashed as a stream: the same text as the former encoded buffer,
+/// with no per-owner allocation. A reuse checks the owner sets themselves.
+fn geometry_key_with(
+    req: &Request,
+    base: &Path,
+    owners: Option<&[Vec<u32>]>,
+) -> Result<String, MapError> {
     let mut key = String::new();
     for filename in &req.mesh_files {
         let path = model::resolve(base, filename);
@@ -129,28 +173,27 @@ pub(crate) fn geometry_key(req: &Request, base: &Path) -> Result<String, MapErro
     }
     // A staged subset is a different compact geometry, even over the same mesh,
     // and its stencils exist only for the owner cells it was loaded for.
-    if let Some(files) = &req.staged_cells_files {
+    if let (Some(files), Some(owners)) = (&req.staged_cells_files, owners) {
         for filename in files {
             key.push_str("|staged:");
             key.push_str(&identity(&model::resolve(base, filename))?);
         }
-        let mut owners = req.owner_cells.clone();
-        owners.sort_unstable();
-        owners.dedup();
-        let encoded: Vec<u8> = owners
-            .iter()
-            .flat_map(|&[m, c]| {
-                (m as u64)
+        let mut hash: u64 = 0xcbf29ce484222325;
+        let mut count = 0_usize;
+        for (mesh, set) in owners.iter().enumerate() {
+            for &cell in set {
+                for b in (mesh as u64)
                     .to_le_bytes()
                     .into_iter()
-                    .chain((c as u64).to_le_bytes())
-            })
-            .collect();
-        key.push_str(&format!(
-            "|owners:{}:{:016x}",
-            owners.len(),
-            crate::sink::fnv1a64(&encoded)
-        ));
+                    .chain((cell as u64).to_le_bytes())
+                {
+                    hash ^= b as u64;
+                    hash = hash.wrapping_mul(0x100000001b3);
+                }
+            }
+            count += set.len();
+        }
+        key.push_str(&format!("|owners:{count}:{hash:016x}"));
     }
     Ok(key)
 }
@@ -167,7 +210,13 @@ pub struct Request {
     #[serde(default)]
     pub options: sloping::Options,
     pub terrain: String,
+    /// EPSG code of the terrain and products; 0 or absent with `crs_geokeys`.
+    #[serde(default)]
     pub epsg: u32,
+    /// Terrain and product CRS as verbatim GeoKey tags, for a CRS without an
+    /// EPSG code (see [`crate::crs`]).
+    #[serde(default)]
+    pub crs_geokeys: Option<crate::crs::GeoKeys>,
     pub crs_identity: CrsIdentity,
     pub terrain_transform: [f64; 6],
     pub window: [usize; 4],
@@ -240,6 +289,12 @@ pub struct Request {
     pub storage_areas_file: Option<String>,
     #[serde(default)]
     pub storage_area_count: usize,
+    /// Optional execution backend (`"cpu"` default, `"auto"`, `"gpu"`, `"gpu_strict"`).
+    #[serde(default)]
+    pub accelerator: crate::gpu::Accelerator,
+    /// Optional explicit GPU memory ceiling in bytes (also bounded by `max_working_bytes` on UMA).
+    #[serde(default)]
+    pub gpu_budget_bytes: Option<u64>,
 }
 
 fn one_profile() -> usize {
@@ -247,6 +302,24 @@ fn one_profile() -> usize {
 }
 fn window_budget() -> u64 {
     64 << 20
+}
+
+/// Retained hydraulic state is keyed on the geometry it was prepared on, the
+/// options and every values file, so it is never reused across geometries.
+fn hydraulic_key(
+    geometry_key: &str,
+    options: sloping::Options,
+    base: &Path,
+    values_files: &[String],
+) -> Result<String, MapError> {
+    let mut key = format!(
+        "{}|geometry:{geometry_key}|",
+        serde_json::to_string(&options).map_err(|e| MapError::Invalid(e.to_string()))?
+    );
+    for file in values_files {
+        key.push_str(&identity(&model::resolve(base, file))?);
+    }
+    Ok(key)
 }
 
 fn admit_profiles(
@@ -279,6 +352,8 @@ struct RenderedProfile {
     depth: Vec<f32>,
     wse: Vec<f32>,
     velocity: Option<Vec<f32>>,
+    /// Horizontal clipping depth retained only when `reduce_max` uses horizontal clipping.
+    clip_depth: Option<Vec<f32>>,
     derived: Vec<Vec<f32>>,
     shear: Option<Vec<f32>>,
     shear_seconds: f64,
@@ -291,6 +366,24 @@ struct RenderedProfile {
     hydraulic_reused: bool,
     finite_pixels: usize,
     flooded_pixels: usize,
+    /// `corner_fit_bound` record of a bounded request; `None` for native options.
+    corner_bound: Option<Value>,
+}
+
+/// A profile's `corner_fit_bound` record, summed over its meshes; `None` for
+/// native options (whose reports are unchanged).
+fn corner_bound_record(
+    options: sloping::Options,
+    prepared: &[sloping::PreparedProfile],
+) -> Option<Value> {
+    let bound = options.corner_fit_bound?;
+    let mut report = sloping::CornerBoundReport::default();
+    for profile in prepared {
+        if let Some(record) = profile.corner_bound_report() {
+            report.merge(record);
+        }
+    }
+    Some(report.to_json(bound))
 }
 
 #[allow(clippy::too_many_arguments)] // Explicit immutable geometry/window/cache borrows.
@@ -303,7 +396,10 @@ fn render(
     pool: &rayon::ThreadPool,
     options: sloping::Options,
     weights: Option<&sloping::PixelWeights>,
+    owned_wse: Option<&sloping::OwnedCellWeights>,
     normals: Option<&[Vec<crate::velocity::FaceNormal>]>,
+    vel_caches: Option<&[crate::velocity::VelocityMeshCache]>,
+    owned_vel: Option<&crate::velocity::VelocityWeights>,
     foreign: &[usize],
     hydraulic_cache: Option<&Mutex<Retained<String, Vec<sloping::PreparedProfile>>>>,
     pinned: Option<&PinnedHydraulics>,
@@ -311,16 +407,17 @@ fn render(
     products: &DerivedPlan<'_>,
     shear: Option<&ShearPlan>,
     source_shape: [usize; 2],
+    geometry_key: &str,
 ) -> Result<RenderedProfile, MapError> {
     let tick = Instant::now();
     let needs_cells = normals.is_some() || shear.is_some();
     let cache_key = if (hydraulic_cache.is_some() || pinned.is_some()) && !needs_cells {
-        let mut key =
-            serde_json::to_string(&options).map_err(|e| MapError::Invalid(e.to_string()))?;
-        for file in &profile.values_files {
-            key.push_str(&identity(&model::resolve(base, file))?);
-        }
-        Some(key)
+        Some(hydraulic_key(
+            geometry_key,
+            options,
+            base,
+            &profile.values_files,
+        )?)
     } else {
         None
     };
@@ -337,16 +434,27 @@ fn render(
     });
     let hydraulic_reused = cached.is_some();
     let mut new_prepared = Vec::new();
+    let mut face_waters: Vec<Vec<sloping::FaceWater>> = Vec::new();
     let mut cell_values = Vec::new();
     if !hydraulic_reused {
         for ((mesh, stencil), filename) in meshes.iter().zip(stencils).zip(&profile.values_files) {
             let wse = values(&model::resolve(base, filename), mesh.cells.len())?;
             // Only a staged mesh without owner cells has no faces; nothing reads it.
-            new_prepared.push(if mesh.faces.is_empty() {
-                sloping::PreparedProfile::unread(options)
+            if mesh.faces.is_empty() {
+                new_prepared.push(sloping::PreparedProfile::unread(options));
+                if normals.is_some() && options.corner_fit_bound.is_none() {
+                    face_waters.push(Vec::new());
+                }
+            } else if normals.is_some() && options.corner_fit_bound.is_none() {
+                let (prep, fw) =
+                    sloping::prepare_profile_with_faces(mesh, stencil, &wse, 0.001, pool, options)?;
+                new_prepared.push(prep);
+                face_waters.push(fw);
             } else {
-                sloping::prepare_profile_with_options(mesh, stencil, &wse, 0.001, pool, options)?
-            });
+                new_prepared.push(sloping::prepare_profile_with_options(
+                    mesh, stencil, &wse, 0.001, pool, options,
+                )?);
+            }
             if needs_cells {
                 cell_values.push(wse);
             }
@@ -368,15 +476,32 @@ fn render(
     crate::terrain_scope::deny_wet_foreign(foreign, window.owner, window.owner_cells, |m, c| {
         prepared[m].is_wet(c)
     })?;
+    let mut corner_bound = corner_bound_record(options, &prepared);
     let hydraulic_seconds = tick.elapsed().as_secs_f64();
     let tick = Instant::now();
-    let (mut depth, mut wse) =
-        sloping::render_profile_cached(stencils, &prepared, window, 0.001, pool, weights)?;
+    let (mut depth, mut wse) = if let Some(owned) =
+        owned_wse.filter(|_| options.render_mode != sloping::RenderMode::WithFaces)
+    {
+        let (d_own, w_own) = owned.render_owned_simd(&prepared, 0.001, pool, true, sloping::NODATA);
+        (
+            owned.scatter_to_window(&d_own, sloping::NODATA),
+            owned.scatter_to_window(w_own.as_deref().unwrap(), sloping::NODATA),
+        )
+    } else {
+        sloping::render_profile_cached(stencils, &prepared, window, 0.001, pool, weights)?
+    };
     let render_seconds = tick.elapsed().as_secs_f64();
     let tick = Instant::now();
     let (mut finite_pixels, mut flooded_pixels) =
         crate::finalize::apply(&mut depth, &mut wse, pool);
     let finalize_seconds = tick.elapsed().as_secs_f64();
+    // The 2D render only, before any storage-area pool is composed.
+    if let (Some(record), Some(excess)) = (
+        corner_bound.as_mut(),
+        sloping::input_excess(&prepared, window, &wse, 0),
+    ) {
+        record["same_profile_out_of_range"] = excess.to_json();
+    }
     // Keep render_seconds scoped to the existing 2D render. Pool timing includes
     // profile-value reads, rendering and the storage flooded-pixel count.
     let mut storage_render_seconds = 0.0;
@@ -387,15 +512,14 @@ fn render(
             .as_ref()
             .ok_or_else(|| MapError::Invalid("storage-area profile values missing".into()))?;
         let values = crate::storage_area::values(&model::resolve(base, path), storage.count)?;
-        finite_pixels += crate::storage_area::apply(storage, &values, 0.0, &mut depth, &mut wse)?;
-        flooded_pixels += storage
-            .pixels
-            .iter()
-            .filter(|&&p| depth[p] > 0.0 && depth[p] <= 10000.0)
-            .count();
+        let (vis, fl) =
+            crate::storage_area::apply_with_flooded(storage, &values, 0.0, &mut depth, &mut wse)?;
+        finite_pixels += vis;
+        flooded_pixels += fl;
         storage_render_seconds = tick.elapsed().as_secs_f64();
     }
     let mut derived = Vec::new();
+    let mut clip_depth = None;
     let mut velocity_seconds = 0.0;
     let mut derived_seconds = 0.0;
     let velocity = match (normals, &profile.face_velocity_files) {
@@ -408,47 +532,103 @@ fn render(
                     mesh.faces.len(),
                 )?);
             }
-            let inputs: Vec<_> = meshes
-                .iter()
-                .zip(stencils)
-                .zip(&cell_values)
-                .zip(normals)
-                .zip(&face_velocity)
-                .map(|((((mesh, stencil), wse), normal), velocity)| {
-                    (
-                        mesh,
-                        stencil.as_slice(),
-                        wse.as_slice(),
-                        normal.as_slice(),
-                        velocity.as_slice(),
-                    )
-                })
-                .collect();
-            let horizontal;
-            let clip = match products.depth {
-                crate::velocity::VelocityDepth::Rendered => &depth,
-                crate::velocity::VelocityDepth::Horizontal => {
-                    horizontal = crate::velocity::horizontal_depth_in_pool(
-                        window,
+            let horizontal = match products.depth {
+                crate::velocity::VelocityDepth::Rendered => None,
+                crate::velocity::VelocityDepth::Horizontal => Some(
+                    crate::velocity::horizontal_depth_in_pool(window, meshes, &cell_values, pool)?,
+                ),
+            };
+            let clip = horizontal.as_deref().unwrap_or(&depth);
+            let velocity = if let (Some(caches), true) =
+                (vel_caches, face_waters.len() == meshes.len())
+            {
+                if let (Some(owned), Some(vel_w)) = (owned_wse, owned_vel) {
+                    let mut nodes = Vec::with_capacity(meshes.len());
+                    for (((mesh, fw), cache), (normal, fv)) in meshes
+                        .iter()
+                        .zip(&face_waters)
+                        .zip(caches)
+                        .zip(normals.iter().zip(&face_velocity))
+                    {
+                        nodes.push(crate::velocity::reconstruct_cached(
+                            mesh, cache, fw, normal, fv, pool,
+                        )?);
+                    }
+                    let clip_owned: Vec<f32> = owned
+                        .pixel_index
+                        .iter()
+                        .map(|&idx| clip[idx as usize])
+                        .collect();
+                    let vel_owned = vel_w.render_owned_simd(
                         meshes,
-                        &cell_values,
+                        stencils,
+                        &nodes,
+                        owned,
+                        &clip_owned,
+                        window,
                         pool,
                     )?;
-                    &horizontal
+                    owned.scatter_to_window(&vel_owned, f32::NAN)
+                } else {
+                    let cached_inputs: Vec<_> = meshes
+                        .iter()
+                        .zip(stencils)
+                        .zip(&face_waters)
+                        .zip(caches)
+                        .zip(normals)
+                        .zip(&face_velocity)
+                        .map(|(((((mesh, stencil), fw), cache), normal), velocity)| {
+                            (
+                                mesh,
+                                stencil.as_slice(),
+                                fw.as_slice(),
+                                cache,
+                                normal.as_slice(),
+                                velocity.as_slice(),
+                            )
+                        })
+                        .collect();
+                    crate::velocity::render_on_source_grid_cached(
+                        &cached_inputs,
+                        window,
+                        clip,
+                        pool,
+                        source_shape,
+                    )?
                 }
+            } else {
+                let inputs: Vec<_> = meshes
+                    .iter()
+                    .zip(stencils)
+                    .zip(&cell_values)
+                    .zip(normals)
+                    .zip(&face_velocity)
+                    .map(|((((mesh, stencil), wse), normal), velocity)| {
+                        (
+                            mesh,
+                            stencil.as_slice(),
+                            wse.as_slice(),
+                            normal.as_slice(),
+                            velocity.as_slice(),
+                        )
+                    })
+                    .collect();
+                crate::velocity::render_on_source_grid(&inputs, window, clip, pool, source_shape)?
             };
-            let velocity =
-                crate::velocity::render_on_source_grid(&inputs, window, clip, pool, source_shape)?;
             velocity_seconds = velocity_tick.elapsed().as_secs_f64();
-            let derived_tick = Instant::now();
-            derived = crate::velocity::derive_all_in_pool(
-                products.names,
-                clip,
-                &velocity,
-                products.gravity,
-                pool,
-            )?;
-            derived_seconds = derived_tick.elapsed().as_secs_f64();
+            if products.reduce_max {
+                clip_depth = horizontal;
+            } else {
+                let derived_tick = Instant::now();
+                derived = crate::velocity::derive_all_in_pool(
+                    products.names,
+                    clip,
+                    &velocity,
+                    products.gravity,
+                    pool,
+                )?;
+                derived_seconds = derived_tick.elapsed().as_secs_f64();
+            }
             Some(velocity)
         }
         _ => None,
@@ -478,6 +658,7 @@ fn render(
         depth,
         wse,
         velocity,
+        clip_depth,
         derived,
         shear,
         shear_seconds,
@@ -490,6 +671,7 @@ fn render(
         hydraulic_reused,
         finite_pixels,
         flooded_pixels,
+        corner_bound,
     })
 }
 
@@ -538,6 +720,7 @@ struct DerivedPlan<'a> {
     depth: crate::velocity::VelocityDepth,
     names: &'a [String],
     gravity: f32,
+    reduce_max: bool,
 }
 
 /// Validates the velocity-derived controls before any read.
@@ -711,6 +894,7 @@ fn staged_geometry(
     base: &Path,
     session: Option<&PreparedSession>,
     key: &str,
+    owners: Vec<Vec<u32>>,
     resident: u64,
 ) -> Result<(Arc<CachedGeometry>, bool), MapError> {
     if files.len() != req.mesh_files.len() {
@@ -732,9 +916,12 @@ fn staged_geometry(
             "staged_cells is qualified for sloping depth/WSE without velocity, shear, storage areas, terrain scope, stored grid or ownership export".into(),
         ));
     }
+    // The key hashes the owner sets; a reuse also compares them, so a hash
+    // collision loads the requested subset instead of reusing another.
     if let Some(s) = session
         && let Some((old, geometry)) = &s.geometry
         && old == key
+        && geometry.2.as_ref().is_some_and(|g| g.owners == owners)
     {
         return Ok((geometry.clone(), false));
     }
@@ -745,28 +932,23 @@ fn staged_geometry(
         ))
     })?;
     let budget = crate::sloping_binary::LoadBudget::new(limit);
-    let mut owners = vec![Vec::new(); req.mesh_files.len()];
-    for &[mesh, cell] in &req.owner_cells {
-        owners
-            .get_mut(mesh)
-            .ok_or_else(|| {
-                MapError::Invalid("sloping ownership requires physical mesh cells".into())
-            })?
-            .push(cell);
-    }
-    let mut meshes = Vec::new();
-    let mut stencils = Vec::new();
-    let mut cells = Vec::new();
-    let mut records = Vec::new();
+    // The owner sets stay with the geometry for the reuse check.
+    budget.charge(
+        owners.iter().map(|o| o.capacity() as u64 * 4).sum::<u64>()
+            + (owners.capacity() * std::mem::size_of::<Vec<u32>>()) as u64,
+        "owner sets",
+    )?;
+    let mut meshes = Vec::with_capacity(req.mesh_files.len());
+    let mut stencils = Vec::with_capacity(req.mesh_files.len());
+    let mut cells = Vec::with_capacity(req.mesh_files.len());
+    let mut records = Vec::with_capacity(req.mesh_files.len());
     let mut equivalent_bytes = 0_u64;
-    for ((mesh, staged), mut owned) in req.mesh_files.iter().zip(files).zip(owners) {
-        owned.sort_unstable();
-        owned.dedup();
+    for ((mesh, staged), owned) in req.mesh_files.iter().zip(files).zip(&owners) {
         let staged = crate::sloping_binary::read_staged(&model::resolve(base, staged), &budget)?;
         let compact = crate::sloping_binary::load_compact(
             &model::resolve(base, mesh),
             staged,
-            &owned,
+            owned,
             &budget,
         )?;
         records.push(
@@ -791,6 +973,7 @@ fn staged_geometry(
             stencils,
             Some(StagedGeometry {
                 cells,
+                owners,
                 equivalent_bytes,
                 record,
             }),
@@ -837,11 +1020,12 @@ pub fn method_record() -> Value {
         "scope":"2D cells; plain cell-corner sloping; optional storage-area level pools; no 1D, slopingPretty or additional rendering options",
         "reuse":"geometry, terrio ownership and terrain prepared once; bounded Rayon pixel and reconstruction workers"});
     record["staged_cells"] = crate::sloping_binary::STAGED_METHOD.into();
+    crate::crs::advertise(&mut record);
     record
 }
 
 pub fn native_grid_method_record() -> Value {
-    json!({"method_id":"rasmapper-plain-sloping/2","backend":"rust","experimental":true,
+    let mut record = json!({"method_id":"rasmapper-plain-sloping/2","backend":"rust","experimental":true,
         "native_parity_qualified":false,"grid_contracts":[crate::stored_grid::ID],
         "stream_outputs":true,"export_physical_ownership":true,"native_ownership":true,
         "aoi_mask":crate::aoi::METHOD,"bounded_profile_concurrency":true,
@@ -852,10 +1036,67 @@ pub fn native_grid_method_record() -> Value {
             "render_mode":"sloping","products":["depth","wse"],
             "unsupported":["slopingPretty","velocity","storage","reduce_max","consumer"],
             "retained_full_window_buffers":["ownership","terrain"]},
-        "native_plot_tolerance":0.001_f32,"scope":"explicit original single-source 256-tile plain corner Depth/WSE; no terrain scope, storage or velocity"})
+        "native_plot_tolerance":0.001_f32,"scope":"explicit original single-source 256-tile plain corner Depth/WSE; no terrain scope, storage or velocity"});
+    crate::crs::advertise(&mut record);
+    record
+}
+
+/// The opt-in bounded-corner method record (`ras2fim-batch method` key
+/// `sloping_bounded_corners`). Not native-parity qualified; its basis states
+/// exactly where it equals `rasmapper-plain-sloping/1`.
+pub fn bounded_method_record() -> Value {
+    let mut record = method_record();
+    let map = record.as_object_mut().unwrap();
+    for key in [
+        "native_version_qualified",
+        "enhanced_options",
+        "enhanced_method_id",
+        "depth_weighted_faces",
+        "velocity",
+        "velocity_depth",
+        "velocity_render_modes",
+        "velocity_with_faces",
+        "velocity_with_faces_options",
+        "derived_products",
+        "derived_method_id",
+        "derived_max",
+        "shear_stress",
+        "shear_stress_depth",
+    ] {
+        map.remove(key);
+    }
+    record["method_id"] = sloping::BOUNDED_METHOD_ID.into();
+    record["native_parity_qualified"] = false.into();
+    record["basis"] = sloping::BOUNDED_BASIS.into();
+    record["default_method_id"] = "rasmapper-plain-sloping/1".into();
+    record["with_faces_method_id"] = sloping::BOUNDED_WITH_FACES_METHOD_ID.into();
+    record["with_faces_status"] = "reserved; refused until qualified".into();
+    record["corner_fit_bound"] = json!({
+        "request_field":"options.corner_fit_bound","modes":["input_range"],
+        "tolerance":"required; finite and >= 0, in WSE units; 0 recommended",
+        "detection":"a corner group with 3 or more inputs whose plane fit lies outside [min(inputs) - tolerance, max(inputs) + tolerance], or is not finite; from the profile being rendered only",
+        "replacement":"clamp to the nearest end of that interval; a non-finite fit becomes the mean of its inputs; unflagged corners keep their native values",
+        "report":"profiles[].corner_fit_bound",
+        "diagnostics":["bounded_groups_min_wet_input_depth_lt_0p1","bounded_groups_L_ge_3"]});
+    record["unsupported"] = json!([
+        "slopingPretty",
+        "velocity",
+        "derived_products",
+        "reduce_max",
+        "shear_stress",
+        "boundary",
+        "native_grid"
+    ]);
+    record["scope"] = "2D cells; plain cell-corner sloping with bounded corner fits; optional storage-area level pools; no 1D, slopingPretty, velocity, derived, shear or boundary products".into();
+    record
 }
 
 fn selected_method(options: sloping::Options) -> Value {
+    if let Some(bound) = options.corner_fit_bound {
+        let mut record = bounded_method_record();
+        record["options"]["CornerFitBound"] = bound.to_json();
+        return record;
+    }
     let mut record = method_record();
     if options.render_mode == sloping::RenderMode::WithFaces {
         record["method_id"] = "rasmapper-sloping-with-faces/1".into();
@@ -1051,6 +1292,18 @@ fn run_internal(
     }
 
     req.options.validate()?;
+    if req.options.corner_fit_bound.is_some()
+        && (req.velocity_normals_files.is_some()
+            || !req.derived_products.is_empty()
+            || req.reduce_max
+            || req.shear_stress.is_some()
+            || req.profiles.iter().any(|p| p.face_velocity_files.is_some()))
+    {
+        return Err(MapError::Unsupported(format!(
+            "{} is qualified for Depth/WSE only: velocity, derived products, reduce_max and shear stress are refused",
+            sloping::BOUNDED_METHOD_ID
+        )));
+    }
     validate_derived(req)?;
     validate_shear(req)?;
     if req.shear_stress.is_some() && consumer.is_some() {
@@ -1105,14 +1358,15 @@ fn run_internal(
                 .into(),
         ));
     }
+    let crs = crate::crs::OutputCrs::resolve(req.epsg, req.crs_geokeys.as_ref())?;
     if final_layout.is_some() {
         // Same refusal as final_tiff::Writer::create, before any read.
-        crate::final_tiff::check_epsg(req.epsg)?;
+        crate::final_tiff::check_crs(&crs)?;
     }
     if !matches!(req.schema.as_str(), SCHEMA | NATIVE_GRID_SCHEMA)
         || !(1..=64).contains(&req.threads)
         || !(1..=64).contains(&req.max_inflight_profiles)
-        || req.epsg == 0
+        || crs == crate::crs::OutputCrs::Epsg(0)
         || req.mesh_files.is_empty()
         || req.owner_cells.is_empty()
         || req.owner_cells.len() >= u32::MAX as usize
@@ -1188,16 +1442,38 @@ fn run_internal(
                     "staged_cells_files needs one file per mesh".into(),
                 ));
             }
-            let key = geometry_key(req, base)?;
-            // Resident while it loads: the terrain block cache, the retained
-            // window/hydraulic budgets and any current geometry it may replace.
+            let owners = staged_owner_sets(req)?;
+            let key = geometry_key_with(req, base, Some(&owners))?;
+            // Resident while it loads: the terrain block cache, the window and
+            // hydraulic caches (this request's budgets, or more while caches
+            // from an earlier, larger request are still held: they shrink to
+            // these budgets only after the load) and any current geometry it
+            // may replace (a different key, or the same key over other owner
+            // sets), and a grouped profile's pinned hydraulic state.
+            let (retained_windows, retained_hydraulics, pinned) =
+                session.as_ref().map_or((0, 0, 0), |s| {
+                    (
+                        s.windows.bytes(),
+                        s.hydraulics.lock().unwrap().bytes(),
+                        s.pinned_hydraulics
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .map_or(0, |(_, p)| p.iter().map(|p| p.retained_bytes()).sum()),
+                    )
+                });
             let old = session
                 .as_ref()
-                .filter(|s| s.geometry.as_ref().is_some_and(|(k, _)| k != &key))
+                .filter(|s| {
+                    s.geometry.as_ref().is_some_and(|(k, g)| {
+                        k != &key || g.2.as_ref().is_some_and(|g| g.owners != owners)
+                    })
+                })
                 .map_or(0, |s| s.geometry_resident);
             let resident = cache
-                .checked_add(persistent_bytes)
-                .and_then(|v| v.checked_add(hydraulic_bytes))
+                .checked_add(persistent_bytes.max(retained_windows))
+                .and_then(|v| v.checked_add(hydraulic_bytes.max(retained_hydraulics)))
+                .and_then(|v| v.checked_add(pinned))
                 .and_then(|v| v.checked_add(old))
                 .ok_or_else(|| MapError::Budget("staged geometry plan overflow".into()))?;
             Some(staged_geometry(
@@ -1206,6 +1482,7 @@ fn run_internal(
                 base,
                 session.as_deref(),
                 &key,
+                owners,
                 resident,
             )?)
         }
@@ -1253,6 +1530,10 @@ fn run_internal(
                 .checked_mul(
                     if req.options.render_mode == sloping::RenderMode::WithFaces {
                         20
+                    } else if req.options.corner_fit_bound.is_some() {
+                        // The bound's transient per-vertex records and per-cell
+                        // input maxima, within two more geometry-sized shares.
+                        18
                     } else {
                         16
                     },
@@ -1306,25 +1587,25 @@ fn run_internal(
         return Err(MapError::Budget("sloping array plan exceeds budget".into()));
     }
     let key = if session.is_some() {
-        geometry_key(req, base)?
+        match &staged {
+            // Computed above with the owner sets, which the geometry now holds.
+            Some((geometry, _)) => {
+                geometry_key_with(req, base, geometry.2.as_ref().map(|g| g.owners.as_slice()))?
+            }
+            None => geometry_key(req, base)?,
+        }
     } else {
         String::new()
     };
-    // Release an incompatible previous model before opening/loading this one.
-    if let Some(s) = session.as_mut()
-        && s.geometry.as_ref().is_some_and(|(old, _)| old != &key)
-    {
-        s.geometry = None;
-        *s.pinned_hydraulics.lock().unwrap() = None;
-        s.hydraulics.lock().unwrap().clear();
-        s.windows.clear();
-    }
     let terrain_path = model::resolve(base, &req.terrain);
     let terrain_key = if session.is_some() {
         format!(
             "{}:{}:{}",
             identity(&terrain_path)?,
-            req.epsg,
+            match &crs {
+                crate::crs::OutputCrs::Epsg(code) => code.to_string(),
+                crate::crs::OutputCrs::GeoKeys(keys) => format!("geokeys-{}", keys.fnv1a64()),
+            },
             serde_json::to_string(&req.crs_identity)
                 .map_err(|e| MapError::Invalid(e.to_string()))?
         )
@@ -1379,11 +1660,11 @@ fn run_internal(
             .clone()
     } else {
         Arc::new(pool.install(|| {
-            NativeTerrain::open(
+            NativeTerrain::open_crs(
                 model::resolve(base, &req.terrain)
                     .to_str()
                     .ok_or_else(|| MapError::Invalid("terrain path is not UTF8".into()))?,
-                req.epsg,
+                &crs,
                 &req.crs_identity,
                 QueryConvention::PixelCenter,
                 NodataPolicy::Dry,
@@ -1453,6 +1734,10 @@ fn run_internal(
                 .checked_mul(
                     if req.options.render_mode == sloping::RenderMode::WithFaces {
                         20
+                    } else if req.options.corner_fit_bound.is_some() {
+                        // The bound's transient per-vertex records and per-cell
+                        // input maxima, within two more geometry-sized shares.
+                        18
                     } else {
                         16
                     },
@@ -1509,6 +1794,77 @@ fn run_internal(
         admitted,
         additional,
     )?;
+    let plain_sloping_resident_eligible = req.reduce_max
+        && !req.derived_products.is_empty()
+        && req.options.render_mode != sloping::RenderMode::WithFaces
+        && req.options.corner_fit_bound.is_none()
+        && req.storage_areas_file.is_none()
+        && req.shear_stress.is_none()
+        && row_stream_rows == 0
+        && consumer.is_none()
+        && req.profiles.len() >= 2;
+    // Admit GPU against the finalized CPU plan (including velocity, reduction,
+    // shear, and concurrent profile slots) so UMA headroom is never double-spent.
+    #[allow(unused_mut)]
+    let (gpu_admitted, gpu_budget, mut gpu_fallback) = if !req.accelerator.is_cpu_only() {
+        if !req.reduce_max || req.derived_products.is_empty() {
+            if req.accelerator == crate::gpu::Accelerator::GpuStrict {
+                return Err(MapError::Unsupported(
+                    "gpu_strict in sloping requires reduce_max with derived_products".into(),
+                ));
+            }
+            (
+                false,
+                0,
+                Some("sloping GPU path accelerates reduce_max derived_products only".into()),
+            )
+        } else if plain_sloping_resident_eligible {
+            // Resident plain-corner sloping+velocity GPU path streams compact per-cell
+            // scalars (KB/step instead of full rasters), so it beats CPU on both discrete
+            // and UMA GPUs. Validate adapter availability now; exact VRAM admission runs
+            // once `OwnedCellWeights` and `VelocityWeights` are prepared.
+            crate::gpu::admit_budget(
+                req.accelerator,
+                req.gpu_budget_bytes,
+                req.max_working_bytes,
+                admitted,
+                65536,
+                req.profiles.len() >= 8,
+            )?
+        } else {
+            let gpu_est = (count as u64)
+                .saturating_mul((2 + req.derived_products.len().max(1) as u64) * 4)
+                .saturating_add(65536);
+            crate::gpu::admit_budget(
+                req.accelerator,
+                req.gpu_budget_bytes,
+                req.max_working_bytes,
+                admitted,
+                gpu_est,
+                // Kill-Test 0B: per-step PCIe pixel upload is slower than fused AVX-512 CPU
+                // on discrete GPUs, so `auto` offloads only on UMA shared-memory iGPUs.
+                crate::gpu::is_uma() && count >= 131_072 && req.profiles.len() >= 8,
+            )?
+        }
+    } else {
+        (false, 0, None)
+    };
+    let _ = (gpu_admitted, gpu_budget);
+    // Release an incompatible previous model only now that this request is
+    // admitted, so a terrain or budget refusal above keeps it for the next
+    // compatible request. A staged subset loaded under the same key (a hash
+    // collision of its owner sets) is incompatible too.
+    let staged_loaded = staged.as_ref().is_some_and(|(_, loaded)| *loaded);
+    if let Some(s) = session.as_mut()
+        && s.geometry
+            .as_ref()
+            .is_some_and(|(old, _)| old != &key || staged_loaded)
+    {
+        s.geometry = None;
+        *s.pinned_hydraulics.lock().unwrap() = None;
+        s.hydraulics.lock().unwrap().clear();
+        s.windows.clear();
+    }
     // A staged geometry prepared for this request joins the session only now
     // that the request is admitted; a refusal above leaves the session as it was.
     if let Some((geometry, true)) = &staged
@@ -1528,6 +1884,9 @@ fn run_internal(
         "threads":req.threads,"window":req.window,"planned_bytes":admitted,
         "requested_inflight_profiles":req.max_inflight_profiles,"effective_inflight_profiles":effective,
         "additional_profile_planned_bytes":additional,"profiles":[]});
+    if crs.geokeys().is_some() {
+        report["output_crs"] = crs.echo();
+    }
     if let Some(layout) = native_grid {
         report["grid_contract"] = json!(req.grid_contract);
         report["source_geo_transform"] = json!(terrain.gt);
@@ -1629,6 +1988,21 @@ fn run_internal(
                         .collect()
                 })
                 .transpose()?;
+            let velocity_mesh_caches = velocity_normals
+                .as_ref()
+                .map(|normals_list| -> Result<Vec<_>, MapError> {
+                    meshes
+                        .iter()
+                        .zip(stencils)
+                        .zip(normals_list)
+                        .map(|((mesh, stencil), normals)| {
+                            crate::velocity::VelocityMeshCache::prepare(
+                                mesh, stencil, normals, &pool,
+                            )
+                        })
+                        .collect()
+                })
+                .transpose()?;
             if velocity_normals.is_some() {
                 report["velocity"] = json!({"method": crate::velocity::method_record(),
                     "velocity_depth": match req.velocity_depth {
@@ -1641,6 +2015,7 @@ fn run_internal(
                 depth: req.velocity_depth,
                 names: &req.derived_products,
                 gravity: req.gravity.unwrap_or(f32::NAN),
+                reduce_max: req.reduce_max,
             };
             let shear_plan = match &req.shear_stress {
                 Some(shear) => {
@@ -1694,11 +2069,9 @@ fn run_internal(
                 }
                 None => None,
             };
-            let mut maxima = if req.reduce_max {
-                vec![vec![f32::NAN; count]; req.derived_products.len()]
-            } else {
-                Vec::new()
-            };
+            #[cfg(feature = "gpu")]
+            let mut gpu_derived: Option<crate::gpu::DerivedMaxSession> = None;
+            let mut maxima: Vec<Vec<f32>> = Vec::new();
             report["session"] = json!({"terrain_reused":terrain_reused,"geometry_reused":geometry_reused,"retained_window_budget_bytes":persistent_bytes});
             for &[mesh, cell] in &owner_cells {
                 if mesh >= meshes.len()
@@ -1879,11 +2252,14 @@ fn run_internal(
                     "kind":"physical_2d", "dtype":"<u4", "count":count,
                     "path":"owners.bin", "bytes":count as u64 * 4,
                     "width":width, "height":height, "window":req.window,
-                    "geo_transform":transform, "epsg":req.epsg,
+                    "geo_transform":transform, "epsg":crs.epsg(),
                     "crs_identity":req.crs_identity,
                     "owner_cell_count":req.owner_cells.len(),
                     "owned_pixels":data.owner.iter().filter(|&&label| label != 0).count(),
                 });
+                if crs.geokeys().is_some() {
+                    report["physical_ownership"]["output_crs"] = crs.echo();
+                }
             }
             let window_base_bytes = count as u64 * (8 + u64::from(req.terrain_scope.is_some()))
                 + (2 * std::mem::size_of::<(WindowKey, Arc<WindowData>, u64)>()
@@ -1968,7 +2344,12 @@ fn run_internal(
                         &pool,
                     )?;
                     let ground_tick = Instant::now();
-                    crate::storage_area::read_ground(&mut pixels, &terrain, req.window)?;
+                    crate::storage_area::read_ground_in_pool(
+                        &mut pixels,
+                        &terrain,
+                        req.window,
+                        &pool,
+                    )?;
                     report["storage_ground_seconds"] = ground_tick.elapsed().as_secs_f64().into();
                     report["storage_areas"] = json!({
                         "method": crate::storage_area::method_record(),
@@ -2011,210 +2392,682 @@ fn run_internal(
                 }
                 None => Vec::new(),
             };
-            for batch in req.profiles.chunks(effective) {
-                if row_stream_rows > 0 {
-                    for profile in batch {
-                        let dir = out.join(&profile.id);
-                        fs::create_dir(&dir)?;
-                        // TIFF encoding uses Rayon internally, so keep delivery in the
-                        // same bounded pool as rendering and hydraulic preparation.
-                        let unit = pool.install(|| {
-                            render_native_rows(
-                                profile,
-                                base,
-                                meshes,
-                                stencils,
-                                &window,
-                                &pool,
-                                req.options,
-                                &foreign,
-                                selected,
-                                final_layout.as_ref(),
-                                &dir,
-                                transform,
-                                req.epsg,
-                            )
-                        })?;
-                        sink::write_json(&dir.join("unit.json"), &unit)?;
-                        report["profiles"].as_array_mut().unwrap().push(unit);
-                        sink::write_json(&out.join("report.json"), &report)?;
-                    }
-                    continue;
+            let owned_wse = if req.profiles.len() >= 2
+                && row_stream_rows == 0
+                && req.options.render_mode != sloping::RenderMode::WithFaces
+            {
+                let est = sloping::OwnedCellWeights::estimate_bytes(stencils, &window)?;
+                if admitted.saturating_add(est) <= req.max_working_bytes {
+                    Some(sloping::OwnedCellWeights::prepare(
+                        stencils, &window, &pool,
+                    )?)
+                } else {
+                    None
                 }
-                let results = map_batch(batch, &pool, |profile| {
-                    render(
-                        profile,
-                        base,
+            } else {
+                None
+            };
+            let owned_vel = if let (Some(owned), Some(_)) = (&owned_wse, &velocity_normals) {
+                let est_wse = owned.bytes() as u64;
+                let est_vel = crate::velocity::VelocityWeights::estimate_bytes(owned)?;
+                if admitted.saturating_add(est_wse).saturating_add(est_vel) <= req.max_working_bytes
+                {
+                    Some(crate::velocity::VelocityWeights::prepare(
                         meshes,
                         stencils,
                         &window,
-                        &pool,
-                        req.options,
-                        data.weights.as_ref(),
-                        velocity_normals.as_deref(),
-                        &foreign,
-                        session
-                            .as_ref()
-                            .filter(|_| hydraulic_bytes > 0)
-                            .map(|s| &s.hydraulics),
-                        session
-                            .as_ref()
-                            .filter(|s| s.grouped_profile)
-                            .map(|s| &s.pinned_hydraulics),
-                        storage.as_ref(),
-                        &plan,
-                        shear_plan.as_ref(),
+                        owned,
                         [terrain.width, terrain.height],
-                    )
-                })?;
-                // Indexed collection and ordered emission preserve the pipe/report
-                // contract even when later profiles finish first.
-                for (profile, rendered) in batch.iter().zip(results) {
-                    let RenderedProfile {
-                        depth,
-                        wse,
-                        velocity,
-                        derived,
-                        shear,
-                        shear_seconds,
-                        hydraulic_seconds,
-                        render_seconds,
-                        finalize_seconds,
-                        velocity_seconds,
-                        derived_seconds,
-                        storage_render_seconds,
-                        hydraulic_reused,
-                        finite_pixels,
-                        flooded_pixels,
-                    } = rendered;
-                    if let Some(consumer) = consumer.as_mut() {
-                        let unit = json!({"id":profile.id,"status":"complete",
-                            "hydraulic_seconds":hydraulic_seconds,"render_seconds":render_seconds,"finalize_seconds":finalize_seconds,
-                            "velocity_seconds":velocity_seconds,"derived_seconds":derived_seconds,
-                            "storage_render_seconds":storage_render_seconds,
-                            "hydraulic_reused":hydraulic_reused});
-                        drop(wse);
-                        consumer(profile, depth, unit.clone())?;
-                        report["profiles"].as_array_mut().unwrap().push(unit);
-                        continue;
-                    }
-                    let dir = out.join(&profile.id);
-                    fs::create_dir(&dir)?;
-                    if req.reduce_max {
-                        for (acc, values) in maxima.iter_mut().zip(&derived) {
-                            crate::velocity::accumulate_max_in_pool(acc, values, &pool);
-                        }
-                    } else if req.stream_outputs {
-                        let stream_tick = Instant::now();
-                        let mut stream =
-                            std::io::BufWriter::with_capacity(65536, std::io::stdout().lock());
-                        let mut header =
-                            json!({"id":profile.id,"status":"complete","pixels":count});
-                        header["storage_render_seconds"] = storage_render_seconds.into();
-                        if velocity.is_some() {
-                            header["velocity"] = true.into();
-                        }
-                        if !derived.is_empty() {
-                            header["derived"] = json!(req.derived_products);
-                        }
-                        if shear.is_some() {
-                            header["shear_stress"] = true.into();
-                        }
-                        if req.geotiff_outputs {
-                            let tick = Instant::now();
-                            header["products"] = "native-geotiff/1".into();
-                            header["depth_finite_pixels"] = finite_pixels.into();
-                            header["flooded_pixels"] = flooded_pixels.into();
-                            for (name, values) in [("depth", depth), ("wse", wse)] {
-                                if !selected.products.iter().any(|p| p == name) {
-                                    continue;
+                        &pool,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            report["session"]["owned_weight_cache_bytes"] =
+                (owned_wse.as_ref().map_or(0, |w| w.bytes())
+                    + owned_vel.as_ref().map_or(0, |v| v.weights.len() * 4))
+                .into();
+
+            // Resident GPU plain-corner sloping + velocity + derived reduce_max path.
+            #[cfg(feature = "gpu")]
+            let mut gpu_sloping_session = if plain_sloping_resident_eligible
+                && gpu_admitted
+                && let (Some(owned), Some(vel_w)) = (&owned_wse, &owned_vel)
+                && vel_w.all_cached()
+                && velocity_normals.is_some()
+                && velocity_mesh_caches.is_some()
+            {
+                const GPU_SLOPING_BATCH: usize = 8;
+                let cpu_with_cache = admitted
+                    .saturating_add(owned.bytes() as u64)
+                    .saturating_add((vel_w.weights.len() * 4) as u64);
+                let resident_gpu_est = crate::gpu::SlopingDerivedMaxSession::estimate_bytes(
+                    owned,
+                    req.derived_products.len(),
+                    GPU_SLOPING_BATCH,
+                );
+                let (res_ok, res_budget, res_fb) = crate::gpu::admit_budget(
+                    req.accelerator,
+                    req.gpu_budget_bytes,
+                    req.max_working_bytes,
+                    cpu_with_cache,
+                    resident_gpu_est,
+                    owned.owned_pixels >= 65_536 && req.profiles.len() >= 8,
+                )?;
+                if res_ok {
+                    Some(crate::gpu::SlopingDerivedMaxSession::new(
+                        req.accelerator,
+                        res_budget,
+                        owned,
+                        vel_w,
+                        &req.derived_products,
+                        plan.gravity,
+                        0.001_f32,
+                        GPU_SLOPING_BATCH,
+                    )?)
+                } else {
+                    gpu_fallback = res_fb;
+                    None
+                }
+            } else {
+                None
+            };
+            #[cfg(feature = "gpu")]
+            let using_gpu_sloping = gpu_sloping_session.is_some();
+            #[cfg(not(feature = "gpu"))]
+            let using_gpu_sloping = false;
+
+            // Legacy pixel-upload GPU derived-max fallback when resident sloping GPU does not apply.
+            #[cfg(feature = "gpu")]
+            if req.reduce_max
+                && gpu_admitted
+                && !using_gpu_sloping
+                && !plain_sloping_resident_eligible
+            {
+                gpu_derived = Some(crate::gpu::DerivedMaxSession::new(
+                    req.accelerator,
+                    gpu_budget,
+                    count,
+                    &req.derived_products,
+                    plan.gravity,
+                )?);
+            }
+            #[cfg(feature = "gpu")]
+            let using_gpu_derived = gpu_derived.is_some();
+            #[cfg(not(feature = "gpu"))]
+            let using_gpu_derived = false;
+
+            // Compact owned-pixel fast path for multi-timestep plain-corner `reduce_max`
+            // (eliminates full-window per-step allocations and redundant f64 weight recomputation).
+            let use_compact_reduce_max = req.reduce_max
+                && !req.derived_products.is_empty()
+                && !using_gpu_derived
+                && !using_gpu_sloping
+                && consumer.is_none()
+                && storage.is_none()
+                && shear_plan.is_none()
+                && row_stream_rows == 0
+                && req.options.corner_fit_bound.is_none()
+                && req.options.render_mode != sloping::RenderMode::WithFaces
+                && owned_wse.is_some()
+                && owned_vel.is_some()
+                && velocity_normals.is_some()
+                && velocity_mesh_caches.is_some();
+
+            if req.reduce_max && !using_gpu_derived && !using_gpu_sloping && !use_compact_reduce_max
+            {
+                maxima = vec![vec![f32::NAN; count]; req.derived_products.len()];
+            }
+
+            #[cfg_attr(not(feature = "gpu"), allow(unused_mut))]
+            let mut handled_gpu_sloping = false;
+            #[cfg(feature = "gpu")]
+            if let Some(mut gpu_sloping) = gpu_sloping_session.take() {
+                let owned = owned_wse.as_ref().unwrap();
+                let normals = velocity_normals.as_deref().unwrap();
+                let caches = velocity_mesh_caches.as_deref().unwrap();
+
+                struct GpuStepInput {
+                    prepared: Vec<sloping::PreparedProfile>,
+                    nodes: Option<Vec<crate::velocity::Nodes>>,
+                    horiz_values: Option<Vec<Vec<f32>>>,
+                    hydraulic_seconds: f64,
+                    velocity_seconds: f64,
+                }
+
+                for batch in req.profiles.chunks(effective) {
+                    let steps =
+                        map_batch(batch, &pool, |profile| -> Result<GpuStepInput, MapError> {
+                            let h_tick = Instant::now();
+                            let mut prepared = Vec::with_capacity(meshes.len());
+                            let mut face_waters = Vec::with_capacity(meshes.len());
+                            let mut cell_values = Vec::with_capacity(meshes.len());
+                            for ((mesh, stencil), filename) in
+                                meshes.iter().zip(stencils).zip(&profile.values_files)
+                            {
+                                let wse =
+                                    values(&model::resolve(base, filename), mesh.cells.len())?;
+                                if mesh.faces.is_empty() {
+                                    prepared.push(sloping::PreparedProfile::unread(req.options));
+                                    face_waters.push(Vec::new());
+                                } else {
+                                    let (prep, fw) = sloping::prepare_profile_with_faces(
+                                        mesh,
+                                        stencil,
+                                        &wse,
+                                        0.001,
+                                        &pool,
+                                        req.options,
+                                    )?;
+                                    prepared.push(prep);
+                                    face_waters.push(fw);
                                 }
-                                let path = dir.join(format!("{name}.tif"));
-                                match &final_layout {
-                                    Some(layout) => {
-                                        let summary = crate::final_tiff::write(
-                                            &path, &values, layout, req.epsg, &pool,
-                                        )?;
-                                        header[format!("{name}_final")] = json!({
-                                            "valid_pixels":summary.valid_pixels,"tiles":summary.tiles,
-                                            "shared_nodata_tiles":summary.shared_nodata_tiles,
-                                            "file_bytes":summary.file_bytes});
-                                    }
-                                    // On a request worker (its stack, not the main
-                                    // thread's); terrio's calls run on helper threads
-                                    // while the worker waits (`terrio_pool::call`).
-                                    None => pool.install(|| {
-                                        crate::geotiff::write(
-                                            &path,
-                                            values,
-                                            width,
-                                            height,
-                                            transform,
-                                            req.epsg,
-                                            selected.compression,
-                                        )
-                                    })?,
+                                if plan.depth == crate::velocity::VelocityDepth::Horizontal {
+                                    cell_values.push(wse);
                                 }
                             }
-                            if output.is_some() {
-                                header["selected_products"] = json!(selected.products);
-                                header["compression"] = json!(selected.compression);
-                            }
-                            if let Some(format) = &selected.final_format {
-                                header["final_format"] = json!(format);
-                            }
-                            header["write_seconds"] = tick.elapsed().as_secs_f64().into();
-                            writeln!(stream, "{header}")?;
-                            stream.flush()?;
-                        } else {
-                            writeln!(stream, "{header}")?;
-                            crate::horizontal::write_f32(&mut stream, &depth)?;
-                            crate::horizontal::write_f32(&mut stream, &wse)?;
-                            if let Some(velocity) = &velocity {
-                                crate::horizontal::write_f32(&mut stream, velocity)?;
-                            }
-                            for values in &derived {
-                                crate::horizontal::write_f32(&mut stream, values)?;
-                            }
-                            if let Some(values) = &shear {
-                                crate::horizontal::write_f32(&mut stream, values)?;
-                            }
-                            stream.flush()?;
-                        }
-                        report["stream_seconds"] =
-                            (report["stream_seconds"].as_f64().unwrap_or(0.0)
-                                + stream_tick.elapsed().as_secs_f64())
-                            .into();
-                    } else {
-                        crate::horizontal::write_values(&dir.join("depth.bin"), &depth)?;
-                        crate::horizontal::write_values(&dir.join("wse.bin"), &wse)?;
-                        if let Some(velocity) = &velocity {
-                            crate::horizontal::write_values(&dir.join("velocity.bin"), velocity)?;
-                        }
-                        for (name, values) in req.derived_products.iter().zip(&derived) {
-                            crate::horizontal::write_values(
-                                &dir.join(format!("{name}.bin")),
-                                values,
+                            crate::terrain_scope::deny_wet_foreign(
+                                &foreign,
+                                window.owner,
+                                window.owner_cells,
+                                |m, c| prepared[m].is_wet(c),
                             )?;
+                            let hydraulic_seconds = h_tick.elapsed().as_secs_f64();
+
+                            let mut velocity_seconds = 0.0;
+                            let nodes = if let Some(files) = &profile.face_velocity_files {
+                                let v_tick = Instant::now();
+                                let mut ns = Vec::with_capacity(meshes.len());
+                                for (((mesh, fw), cache), (normal, file)) in meshes
+                                    .iter()
+                                    .zip(&face_waters)
+                                    .zip(caches)
+                                    .zip(normals.iter().zip(files))
+                                {
+                                    let fv = crate::velocity::read_face_velocity(
+                                        &model::resolve(base, file),
+                                        mesh.faces.len(),
+                                    )?;
+                                    ns.push(crate::velocity::reconstruct_cached(
+                                        mesh, cache, fw, normal, &fv, &pool,
+                                    )?);
+                                }
+                                velocity_seconds = v_tick.elapsed().as_secs_f64();
+                                Some(ns)
+                            } else {
+                                None
+                            };
+                            Ok(GpuStepInput {
+                                prepared,
+                                nodes,
+                                horiz_values: (plan.depth
+                                    == crate::velocity::VelocityDepth::Horizontal)
+                                    .then_some(cell_values),
+                                hydraulic_seconds,
+                                velocity_seconds,
+                            })
+                        })?;
+
+                    for (profile, step) in batch.iter().zip(steps) {
+                        let dir = out.join(&profile.id);
+                        fs::create_dir(&dir)?;
+                        let mut derived_seconds = 0.0;
+                        if let Some(nodes) = step.nodes.as_deref() {
+                            let d_tick = Instant::now();
+                            gpu_sloping.push_step(
+                                owned,
+                                meshes,
+                                stencils,
+                                &step.prepared,
+                                nodes,
+                                step.horiz_values.as_deref(),
+                            )?;
+                            derived_seconds = d_tick.elapsed().as_secs_f64();
                         }
-                        if let Some(values) = &shear {
-                            crate::horizontal::write_values(&dir.join("shear_stress.bin"), values)?;
-                        }
+                        let unit = json!({
+                            "id": profile.id,
+                            "status": "complete",
+                            "hydraulic_seconds": step.hydraulic_seconds,
+                            "render_seconds": 0.0,
+                            "finalize_seconds": 0.0,
+                            "velocity_seconds": step.velocity_seconds,
+                            "derived_seconds": derived_seconds,
+                            "storage_render_seconds": 0.0,
+                            "hydraulic_reused": false
+                        });
+                        sink::write_json(&dir.join("unit.json"), &unit)?;
+                        report["profiles"].as_array_mut().unwrap().push(unit);
                     }
-                    let mut unit = json!({"id":profile.id,"status":"complete","hydraulic_seconds":hydraulic_seconds,"render_seconds":render_seconds,"finalize_seconds":finalize_seconds,"velocity_seconds":velocity_seconds,"derived_seconds":derived_seconds,"storage_render_seconds":storage_render_seconds,"hydraulic_reused":hydraulic_reused});
-                    if let Some(values) = &shear {
-                        unit["shear_seconds"] = shear_seconds.into();
-                        unit["shear_valid_pixels"] =
-                            values.iter().filter(|v| !v.is_nan()).count().into();
-                    }
-                    sink::write_json(&dir.join("unit.json"), &unit)?;
-                    report["profiles"].as_array_mut().unwrap().push(unit);
                     if deliver_files {
                         sink::write_json(&out.join("report.json"), &report)?;
                     }
                 }
+                let (owned_maxima, telemetry) = gpu_sloping.finish()?;
+                maxima = owned_maxima
+                    .iter()
+                    .map(|m| owned.scatter_to_window(m, f32::NAN))
+                    .collect();
+                report["gpu_telemetry"] = json!(telemetry);
+                handled_gpu_sloping = true;
+            }
+            if handled_gpu_sloping {
+                // Already reduced and scattered via resident GPU sloping pipeline.
+            } else if use_compact_reduce_max {
+                let owned = owned_wse.as_ref().unwrap();
+                let vel_w = owned_vel.as_ref().unwrap();
+                let normals = velocity_normals.as_deref().unwrap();
+                let caches = velocity_mesh_caches.as_deref().unwrap();
+                let mut max_owned =
+                    vec![vec![f32::NAN; owned.owned_pixels]; req.derived_products.len()];
+
+                struct CompactStep {
+                    clip_owned: Vec<f32>,
+                    vel_owned: Option<Vec<f32>>,
+                    hydraulic_seconds: f64,
+                    render_seconds: f64,
+                    velocity_seconds: f64,
+                }
+
+                for batch in req.profiles.chunks(effective) {
+                    let steps =
+                        map_batch(batch, &pool, |profile| -> Result<CompactStep, MapError> {
+                            let h_tick = Instant::now();
+                            let mut prepared = Vec::with_capacity(meshes.len());
+                            let mut face_waters = Vec::with_capacity(meshes.len());
+                            let mut cell_values = Vec::with_capacity(meshes.len());
+                            for ((mesh, stencil), filename) in
+                                meshes.iter().zip(stencils).zip(&profile.values_files)
+                            {
+                                let wse =
+                                    values(&model::resolve(base, filename), mesh.cells.len())?;
+                                if mesh.faces.is_empty() {
+                                    prepared.push(sloping::PreparedProfile::unread(req.options));
+                                    face_waters.push(Vec::new());
+                                } else {
+                                    let (prep, fw) = sloping::prepare_profile_with_faces(
+                                        mesh,
+                                        stencil,
+                                        &wse,
+                                        0.001,
+                                        &pool,
+                                        req.options,
+                                    )?;
+                                    prepared.push(prep);
+                                    face_waters.push(fw);
+                                }
+                                if plan.depth == crate::velocity::VelocityDepth::Horizontal {
+                                    cell_values.push(wse);
+                                }
+                            }
+                            crate::terrain_scope::deny_wet_foreign(
+                                &foreign,
+                                window.owner,
+                                window.owner_cells,
+                                |m, c| prepared[m].is_wet(c),
+                            )?;
+                            let hydraulic_seconds = h_tick.elapsed().as_secs_f64();
+
+                            let r_tick = Instant::now();
+                            let clip_owned = match plan.depth {
+                                crate::velocity::VelocityDepth::Rendered => {
+                                    let (d_own, _) = owned.render_owned_simd(
+                                        &prepared,
+                                        0.001,
+                                        &pool,
+                                        false,
+                                        f32::NAN,
+                                    );
+                                    d_own
+                                }
+                                crate::velocity::VelocityDepth::Horizontal => owned
+                                    .render_owned_horizontal_depth(meshes, &cell_values, &pool)?,
+                            };
+                            let render_seconds = r_tick.elapsed().as_secs_f64();
+
+                            let mut velocity_seconds = 0.0;
+                            let vel_owned = if let Some(files) = &profile.face_velocity_files {
+                                let v_tick = Instant::now();
+                                let mut nodes = Vec::with_capacity(meshes.len());
+                                for (((mesh, fw), cache), (normal, file)) in meshes
+                                    .iter()
+                                    .zip(&face_waters)
+                                    .zip(caches)
+                                    .zip(normals.iter().zip(files))
+                                {
+                                    let fv = crate::velocity::read_face_velocity(
+                                        &model::resolve(base, file),
+                                        mesh.faces.len(),
+                                    )?;
+                                    nodes.push(crate::velocity::reconstruct_cached(
+                                        mesh, cache, fw, normal, &fv, &pool,
+                                    )?);
+                                }
+                                let v_own = vel_w.render_owned_simd(
+                                    meshes,
+                                    stencils,
+                                    &nodes,
+                                    owned,
+                                    &clip_owned,
+                                    &window,
+                                    &pool,
+                                )?;
+                                velocity_seconds = v_tick.elapsed().as_secs_f64();
+                                Some(v_own)
+                            } else {
+                                None
+                            };
+
+                            Ok(CompactStep {
+                                clip_owned,
+                                vel_owned,
+                                hydraulic_seconds,
+                                render_seconds,
+                                velocity_seconds,
+                            })
+                        })?;
+
+                    for (profile, step) in batch.iter().zip(steps) {
+                        let dir = out.join(&profile.id);
+                        fs::create_dir(&dir)?;
+                        let mut derived_seconds = 0.0;
+                        if let Some(vel_own) = step.vel_owned.as_deref() {
+                            let d_tick = Instant::now();
+                            crate::velocity::accumulate_derived_max_in_pool(
+                                &req.derived_products,
+                                &step.clip_owned,
+                                vel_own,
+                                plan.gravity,
+                                &mut max_owned,
+                                &pool,
+                            )?;
+                            derived_seconds = d_tick.elapsed().as_secs_f64();
+                        }
+                        let unit = json!({
+                            "id": profile.id,
+                            "status": "complete",
+                            "hydraulic_seconds": step.hydraulic_seconds,
+                            "render_seconds": step.render_seconds,
+                            "finalize_seconds": 0.0,
+                            "velocity_seconds": step.velocity_seconds,
+                            "derived_seconds": derived_seconds,
+                            "storage_render_seconds": 0.0,
+                            "hydraulic_reused": false
+                        });
+                        sink::write_json(&dir.join("unit.json"), &unit)?;
+                        report["profiles"].as_array_mut().unwrap().push(unit);
+                    }
+                    if deliver_files {
+                        sink::write_json(&out.join("report.json"), &report)?;
+                    }
+                }
+                maxima = max_owned
+                    .iter()
+                    .map(|m| owned.scatter_to_window(m, f32::NAN))
+                    .collect();
+            } else {
+                for batch in req.profiles.chunks(effective) {
+                    if row_stream_rows > 0 {
+                        for profile in batch {
+                            let dir = out.join(&profile.id);
+                            fs::create_dir(&dir)?;
+                            // TIFF encoding uses Rayon internally, so keep delivery in the
+                            // same bounded pool as rendering and hydraulic preparation.
+                            let unit = pool.install(|| {
+                                render_native_rows(
+                                    profile,
+                                    base,
+                                    meshes,
+                                    stencils,
+                                    &window,
+                                    &pool,
+                                    req.options,
+                                    &foreign,
+                                    selected,
+                                    final_layout.as_ref(),
+                                    &dir,
+                                    transform,
+                                    &crs,
+                                )
+                            })?;
+                            sink::write_json(&dir.join("unit.json"), &unit)?;
+                            report["profiles"].as_array_mut().unwrap().push(unit);
+                            sink::write_json(&out.join("report.json"), &report)?;
+                        }
+                        continue;
+                    }
+                    let results = map_batch(batch, &pool, |profile| {
+                        render(
+                            profile,
+                            base,
+                            meshes,
+                            stencils,
+                            &window,
+                            &pool,
+                            req.options,
+                            data.weights.as_ref(),
+                            owned_wse.as_ref(),
+                            velocity_normals.as_deref(),
+                            velocity_mesh_caches.as_deref(),
+                            owned_vel.as_ref(),
+                            &foreign,
+                            session
+                                .as_ref()
+                                .filter(|_| hydraulic_bytes > 0)
+                                .map(|s| &s.hydraulics),
+                            session
+                                .as_ref()
+                                .filter(|s| s.grouped_profile)
+                                .map(|s| &s.pinned_hydraulics),
+                            storage.as_ref(),
+                            &plan,
+                            shear_plan.as_ref(),
+                            [terrain.width, terrain.height],
+                            &key,
+                        )
+                    })?;
+                    // Indexed collection and ordered emission preserve the pipe/report
+                    // contract even when later profiles finish first.
+                    for (profile, rendered) in batch.iter().zip(results) {
+                        let RenderedProfile {
+                            depth,
+                            wse,
+                            velocity,
+                            clip_depth,
+                            derived,
+                            shear,
+                            shear_seconds,
+                            hydraulic_seconds,
+                            render_seconds,
+                            finalize_seconds,
+                            velocity_seconds,
+                            mut derived_seconds,
+                            storage_render_seconds,
+                            hydraulic_reused,
+                            finite_pixels,
+                            flooded_pixels,
+                            corner_bound,
+                        } = rendered;
+                        if let Some(consumer) = consumer.as_mut() {
+                            let unit = json!({"id":profile.id,"status":"complete",
+                            "hydraulic_seconds":hydraulic_seconds,"render_seconds":render_seconds,"finalize_seconds":finalize_seconds,
+                            "velocity_seconds":velocity_seconds,"derived_seconds":derived_seconds,
+                            "storage_render_seconds":storage_render_seconds,
+                            "hydraulic_reused":hydraulic_reused});
+                            let mut unit = unit;
+                            if let Some(record) = &corner_bound {
+                                unit["corner_fit_bound"] = record.clone();
+                            }
+                            drop(wse);
+                            consumer(profile, depth, unit.clone())?;
+                            report["profiles"].as_array_mut().unwrap().push(unit);
+                            continue;
+                        }
+                        let dir = out.join(&profile.id);
+                        fs::create_dir(&dir)?;
+                        if req.reduce_max {
+                            if let Some(vel) = velocity.as_deref() {
+                                let derived_tick = Instant::now();
+                                let clip = clip_depth.as_deref().unwrap_or(&depth);
+                                #[cfg(feature = "gpu")]
+                                let pushed_gpu = if let Some(gpu) = gpu_derived.as_mut() {
+                                    gpu.push_step(clip, vel)?;
+                                    true
+                                } else {
+                                    false
+                                };
+                                #[cfg(not(feature = "gpu"))]
+                                let pushed_gpu = false;
+                                if !pushed_gpu {
+                                    crate::velocity::accumulate_derived_max_in_pool(
+                                        &req.derived_products,
+                                        clip,
+                                        vel,
+                                        plan.gravity,
+                                        &mut maxima,
+                                        &pool,
+                                    )?;
+                                }
+                                derived_seconds += derived_tick.elapsed().as_secs_f64();
+                            }
+                        } else if req.stream_outputs {
+                            let stream_tick = Instant::now();
+                            let mut stream =
+                                std::io::BufWriter::with_capacity(65536, std::io::stdout().lock());
+                            let mut header =
+                                json!({"id":profile.id,"status":"complete","pixels":count});
+                            if let Some(record) = &corner_bound {
+                                header["corner_fit_bound"] = record.clone();
+                            }
+                            header["storage_render_seconds"] = storage_render_seconds.into();
+                            if velocity.is_some() {
+                                header["velocity"] = true.into();
+                            }
+                            if !derived.is_empty() {
+                                header["derived"] = json!(req.derived_products);
+                            }
+                            if shear.is_some() {
+                                header["shear_stress"] = true.into();
+                            }
+                            if req.geotiff_outputs {
+                                let tick = Instant::now();
+                                header["products"] = "native-geotiff/1".into();
+                                header["depth_finite_pixels"] = finite_pixels.into();
+                                header["flooded_pixels"] = flooded_pixels.into();
+                                for (name, values) in [("depth", depth), ("wse", wse)] {
+                                    if !selected.products.iter().any(|p| p == name) {
+                                        continue;
+                                    }
+                                    let path = dir.join(format!("{name}.tif"));
+                                    match &final_layout {
+                                        Some(layout) => {
+                                            let summary = crate::final_tiff::write_crs(
+                                                &path, &values, layout, &crs, &pool,
+                                            )?;
+                                            header[format!("{name}_final")] = json!({
+                                            "valid_pixels":summary.valid_pixels,"tiles":summary.tiles,
+                                            "shared_nodata_tiles":summary.shared_nodata_tiles,
+                                            "file_bytes":summary.file_bytes});
+                                        }
+                                        // On a request worker (its stack, not the main
+                                        // thread's); terrio's calls run on helper threads
+                                        // while the worker waits (`terrio_pool::call`).
+                                        None => pool.install(|| {
+                                            crate::geotiff::write(
+                                                &path,
+                                                values,
+                                                width,
+                                                height,
+                                                transform,
+                                                &crs,
+                                                selected.compression,
+                                            )
+                                        })?,
+                                    }
+                                }
+                                if output.is_some() {
+                                    header["selected_products"] = json!(selected.products);
+                                    header["compression"] = json!(selected.compression);
+                                }
+                                if let Some(format) = &selected.final_format {
+                                    header["final_format"] = json!(format);
+                                }
+                                header["write_seconds"] = tick.elapsed().as_secs_f64().into();
+                                writeln!(stream, "{header}")?;
+                                stream.flush()?;
+                            } else {
+                                writeln!(stream, "{header}")?;
+                                crate::horizontal::write_f32(&mut stream, &depth)?;
+                                crate::horizontal::write_f32(&mut stream, &wse)?;
+                                if let Some(velocity) = &velocity {
+                                    crate::horizontal::write_f32(&mut stream, velocity)?;
+                                }
+                                for values in &derived {
+                                    crate::horizontal::write_f32(&mut stream, values)?;
+                                }
+                                if let Some(values) = &shear {
+                                    crate::horizontal::write_f32(&mut stream, values)?;
+                                }
+                                stream.flush()?;
+                            }
+                            report["stream_seconds"] =
+                                (report["stream_seconds"].as_f64().unwrap_or(0.0)
+                                    + stream_tick.elapsed().as_secs_f64())
+                                .into();
+                        } else {
+                            crate::horizontal::write_values(&dir.join("depth.bin"), &depth)?;
+                            crate::horizontal::write_values(&dir.join("wse.bin"), &wse)?;
+                            if let Some(velocity) = &velocity {
+                                crate::horizontal::write_values(
+                                    &dir.join("velocity.bin"),
+                                    velocity,
+                                )?;
+                            }
+                            for (name, values) in req.derived_products.iter().zip(&derived) {
+                                crate::horizontal::write_values(
+                                    &dir.join(format!("{name}.bin")),
+                                    values,
+                                )?;
+                            }
+                            if let Some(values) = &shear {
+                                crate::horizontal::write_values(
+                                    &dir.join("shear_stress.bin"),
+                                    values,
+                                )?;
+                            }
+                        }
+                        let mut unit = json!({"id":profile.id,"status":"complete","hydraulic_seconds":hydraulic_seconds,"render_seconds":render_seconds,"finalize_seconds":finalize_seconds,"velocity_seconds":velocity_seconds,"derived_seconds":derived_seconds,"storage_render_seconds":storage_render_seconds,"hydraulic_reused":hydraulic_reused});
+                        if let Some(record) = corner_bound {
+                            unit["corner_fit_bound"] = record;
+                        }
+                        if let Some(values) = &shear {
+                            unit["shear_seconds"] = shear_seconds.into();
+                            unit["shear_valid_pixels"] =
+                                values.iter().filter(|v| !v.is_nan()).count().into();
+                        }
+                        sink::write_json(&dir.join("unit.json"), &unit)?;
+                        report["profiles"].as_array_mut().unwrap().push(unit);
+                        if deliver_files {
+                            sink::write_json(&out.join("report.json"), &report)?;
+                        }
+                    }
+                }
             }
             if req.reduce_max {
+                #[cfg(feature = "gpu")]
+                if let Some(gpu) = gpu_derived.take() {
+                    let (gpu_maxima, telemetry) = gpu.finish()?;
+                    maxima = gpu_maxima;
+                    report["gpu_telemetry"] = json!(telemetry);
+                }
+                if !req.accelerator.is_cpu_only() && report.get("gpu_telemetry").is_none() {
+                    report["gpu_telemetry"] = json!(crate::gpu::GpuTelemetry::cpu(
+                        req.accelerator,
+                        gpu_fallback.clone(),
+                    ));
+                }
                 let dir = out.join("max");
                 fs::create_dir(&dir)?;
                 for (name, values) in req.derived_products.iter().zip(&maxima) {
@@ -2308,6 +3161,114 @@ mod tests {
         Barrier,
         atomic::{AtomicUsize, Ordering},
     };
+
+    fn staged_fixture(tag: &str) -> (std::path::PathBuf, Request) {
+        let dir = std::env::temp_dir().join(format!(
+            "fast-map-staged-key-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["m0.json", "m1.json"] {
+            fs::write(dir.join(name), "{}").unwrap();
+        }
+        for name in ["s0.bin", "s1.bin"] {
+            fs::write(dir.join(name), 7_u32.to_le_bytes()).unwrap();
+        }
+        let req: Request = serde_json::from_value(json!({"schema":SCHEMA,
+            "terrain":"t.tif","epsg":3857,"crs_identity":{"kind":"epsg"},
+            "terrain_transform":[0.,1.,0.,0.,0.,-1.],"window":[0,0,1,1],
+            "geometry_file":"g.wkb","mesh_files":["m0.json","m1.json"],
+            "staged_cells_files":["s0.bin","s1.bin"],
+            "owner_cells":[[1,9],[0,7],[1,3],[0,7],[0,2]],
+            "profiles":[{"id":"p","values_files":["a","b"]}],
+            "threads":1,"max_working_bytes":1u64<<30}))
+        .unwrap();
+        (dir, req)
+    }
+
+    /// The staged key keeps its former text (FNV-1a64 of the sorted unique
+    /// pairs encoded as little-endian u64s), built without per-owner buffers;
+    /// the owner sets are exact-size.
+    #[test]
+    fn staged_owner_key_text_is_unchanged_and_sets_are_exact() {
+        let (dir, req) = staged_fixture("text");
+        let owners = staged_owner_sets(&req).unwrap();
+        assert_eq!(owners, vec![vec![2, 7], vec![3, 9]]);
+        let mut unique = req.owner_cells.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        let encoded: Vec<u8> = unique
+            .iter()
+            .flat_map(|&[m, c]| {
+                (m as u64)
+                    .to_le_bytes()
+                    .into_iter()
+                    .chain((c as u64).to_le_bytes())
+            })
+            .collect();
+        let key = geometry_key(&req, &dir).unwrap();
+        assert!(
+            key.ends_with(&format!(
+                "|owners:4:{:016x}",
+                crate::sink::fnv1a64(&encoded)
+            )),
+            "{key}"
+        );
+        assert_eq!(key, geometry_key_with(&req, &dir, Some(&owners)).unwrap());
+        let mut bad = req.clone();
+        bad.owner_cells.push([2, 0]);
+        assert!(staged_owner_sets(&bad).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A session geometry under the same key is reused only for the same owner
+    /// sets: another set (a key collision) loads, here failing on the stub mesh.
+    #[test]
+    fn staged_reuse_verifies_owner_sets_not_only_the_key() {
+        let (dir, req) = staged_fixture("collide");
+        let owners = staged_owner_sets(&req).unwrap();
+        let key = geometry_key_with(&req, &dir, Some(&owners)).unwrap();
+        let held = Arc::new((
+            Vec::new(),
+            Vec::new(),
+            Some(StagedGeometry {
+                cells: Vec::new(),
+                owners: owners.clone(),
+                equivalent_bytes: 0,
+                record: Value::Null,
+            }),
+        ));
+        let mut session = PreparedSession {
+            geometry: Some((key.clone(), held.clone())),
+            ..Default::default()
+        };
+        let files = req.staged_cells_files.clone().unwrap();
+        let (got, loaded) =
+            staged_geometry(&req, &files, &dir, Some(&session), &key, owners.clone(), 0).unwrap();
+        assert!(!loaded && Arc::ptr_eq(&got, &held));
+        // Same key text, other owners: never served from the session.
+        let mut other = owners.clone();
+        other[0][0] = 3;
+        session.geometry = Some((key.clone(), held));
+        let refused = staged_geometry(&req, &files, &dir, Some(&session), &key, other, 0);
+        assert!(refused.is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hydraulic_key_names_the_geometry() {
+        let (dir, _) = staged_fixture("hyd");
+        let files = vec!["s0.bin".to_string()];
+        let a = hydraulic_key("geom-a", sloping::Options::default(), &dir, &files).unwrap();
+        let b = hydraulic_key("geom-b", sloping::Options::default(), &dir, &files).unwrap();
+        assert_ne!(a, b);
+        assert!(a.contains("|geometry:geom-a|"), "{a}");
+        let _ = fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn final_report_failure_removes_exported_ownership() {
@@ -2461,7 +3422,7 @@ fn render_native_rows(
     final_layout: Option<&crate::final_tiff::Layout>,
     dir: &Path,
     transform: [f64; 6],
-    epsg: u32,
+    crs: &crate::crs::OutputCrs,
 ) -> Result<Value, MapError> {
     let tick = Instant::now();
     let mut prepared = Vec::new();
@@ -2477,6 +3438,7 @@ fn render_native_rows(
     crate::terrain_scope::deny_wet_foreign(foreign, window.owner, window.owner_cells, |m, c| {
         prepared[m].is_wet(c)
     })?;
+    let mut corner_bound = corner_bound_record(options, &prepared);
     let hydraulic_seconds = tick.elapsed().as_secs_f64();
     let create = |name: &str| {
         output
@@ -2489,7 +3451,7 @@ fn render_native_rows(
                     window.width,
                     window.height,
                     transform,
-                    epsg,
+                    crs,
                     output.compression,
                     final_layout,
                 )
@@ -2503,6 +3465,7 @@ fn render_native_rows(
     let mut write_seconds = 0.0;
     let mut finite_pixels = 0;
     let mut flooded_pixels = 0;
+    let mut excess: Option<sloping::InputExcess> = None;
     for row in (0..window.height).step_by(output.row_stream_rows) {
         let rows = output.row_stream_rows.min(window.height - row);
         let tick = Instant::now();
@@ -2514,6 +3477,16 @@ fn render_native_rows(
         finite_pixels += finite;
         flooded_pixels += flooded;
         finalize_seconds += tick.elapsed().as_secs_f64();
+        if let Some(part) = sloping::input_excess(&prepared, window, &wse, row * window.width) {
+            let total = excess.get_or_insert(sloping::InputExcess {
+                wet_pixels: 0,
+                out_of_range_pixels: 0,
+                max_excess: f64::NEG_INFINITY,
+            });
+            total.wet_pixels += part.wet_pixels;
+            total.out_of_range_pixels += part.out_of_range_pixels;
+            total.max_excess = total.max_excess.max(part.max_excess);
+        }
         let tick = Instant::now();
         if let Some(writer) = depth_writer.as_mut() {
             writer.write_rows(&depth, pool)?;
@@ -2538,14 +3511,22 @@ fn render_native_rows(
     if let Some(format) = &output.final_format {
         header["final_format"] = json!(format);
     }
+    if let (Some(record), Some(excess)) = (corner_bound.as_mut(), excess) {
+        record["same_profile_out_of_range"] = excess.to_json();
+    }
+    if let Some(record) = &corner_bound {
+        header["corner_fit_bound"] = record.clone();
+    }
     let tick = Instant::now();
     let mut stream = std::io::stdout().lock();
     writeln!(stream, "{header}")?;
     stream.flush()?;
-    Ok(
-        json!({"id":profile.id,"status":"complete","hydraulic_seconds":hydraulic_seconds,
+    let mut unit = json!({"id":profile.id,"status":"complete","hydraulic_seconds":hydraulic_seconds,
         "render_seconds":render_seconds,"finalize_seconds":finalize_seconds,"write_seconds":write_seconds,
         "stream_seconds":tick.elapsed().as_secs_f64(),"row_stream_rows":output.row_stream_rows,
-        "storage_render_seconds":0.0,"hydraulic_reused":false}),
-    )
+        "storage_render_seconds":0.0,"hydraulic_reused":false});
+    if let Some(record) = corner_bound {
+        unit["corner_fit_bound"] = record;
+    }
+    Ok(unit)
 }

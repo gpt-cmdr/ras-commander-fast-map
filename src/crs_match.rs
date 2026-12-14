@@ -131,6 +131,13 @@ fn match_against(
     }
 
     // Geographic CRS, datum, ellipsoid, prime meridian, angular unit.
+    // Extension nodes may alter the reference frame or projection behavior.
+    // Refuse them on either side rather than comparing only the visible factors.
+    for (label, root) in [("terrain", &terrain), ("reference", &reference)] {
+        if root.contains_node("EXTENSION") {
+            return Err(format!("{label} WKT has an unsupported EXTENSION node"));
+        }
+    }
     let (tg, rg) = (
         terrain.one("GEOGCS").map_err(|e| format!("terrain {e}"))?,
         reference
@@ -146,20 +153,30 @@ fn match_against(
     let (td, rd) = (tg.one("DATUM")?, rg.one("DATUM")?);
     let datum_epsg = equal_epsg(td, rd, "datum")?;
     for n in td.nodes() {
-        match n.key.as_str() {
-            "SPHEROID" | "AUTHORITY" => {}
-            // A datum shift is accepted only when the reference states the same one.
-            "TOWGS84" => {
-                let rt = rd
-                    .one("TOWGS84")
-                    .map_err(|_| "terrain datum has TOWGS84; the reference does not".to_string())?;
-                let (a, b) = (n.numbers(), rt.numbers());
-                if a.len() != b.len() || a.iter().zip(&b).any(|(x, y)| (x - y).abs() > 1e-9) {
-                    return Err("terrain datum TOWGS84 differs from the reference".into());
-                }
-            }
-            other => return Err(format!("terrain datum has an unsupported {other} node")),
+        if !["SPHEROID", "AUTHORITY", "TOWGS84"].contains(&n.key.as_str()) {
+            return Err(format!("terrain datum has an unsupported {} node", n.key));
         }
+    }
+    let shift = |datum: &Node| -> Result<Option<Vec<f64>>, String> {
+        if !datum.nodes().any(|node| node.key == "TOWGS84") {
+            return Ok(None);
+        }
+        let node = datum.one("TOWGS84")?;
+        if !matches!(node.items.len(), 3 | 7)
+            || !node
+                .items
+                .iter()
+                .all(|item| matches!(item, Item::Number(v) if v.is_finite()))
+        {
+            return Err("datum TOWGS84 needs three or seven finite values".into());
+        }
+        Ok(Some(node.numbers()))
+    };
+    match (shift(td)?, shift(rd)?) {
+        (None, None) => {}
+        (Some(a), Some(b))
+            if a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-9) => {}
+        _ => return Err("terrain datum TOWGS84 differs from the reference".into()),
     }
     let (ts, rs) = (td.one("SPHEROID")?, rd.one("SPHEROID")?);
     let (ta, rf_t) = ts.two_numbers("SPHEROID")?;
@@ -347,18 +364,17 @@ fn classify(key: &str) -> Option<&'static str> {
 fn parameters(n: &Node) -> Result<Vec<(String, String, f64)>, String> {
     let mut out: Vec<(String, String, f64)> = Vec::new();
     for p in n.nodes().filter(|p| p.key == "PARAMETER") {
-        let name = p.text(0).ok_or("PARAMETER without a name")?;
-        let value = p
-            .number(0)
-            .ok_or_else(|| format!("PARAMETER {name} without a value"))?;
+        let [Item::Text(name), Item::Number(value)] = p.items.as_slice() else {
+            return Err("PARAMETER needs exactly a name and a numeric value".into());
+        };
         if !value.is_finite() {
             return Err(format!("PARAMETER {name} is not finite"));
         }
-        let key = normalize(&name);
+        let key = normalize(name);
         if out.iter().any(|(k, _, _)| *k == key) {
             return Err(format!("duplicate PARAMETER {name}"));
         }
-        out.push((key, name, value));
+        out.push((key, name.clone(), *value));
     }
     Ok(out)
 }
@@ -439,6 +455,10 @@ impl Node {
             Item::Node(n) => Some(n),
             _ => None,
         })
+    }
+
+    fn contains_node(&self, key: &str) -> bool {
+        self.key == key || self.nodes().any(|node| node.contains_node(key))
     }
 
     fn one(&self, key: &str) -> Result<&Node, String> {
@@ -785,6 +805,44 @@ mod tests {
         assert!(refused(geographic, 2278).contains("PROJCS required"));
         assert!(refused(HEC_RAS_2278, 4269).contains("not a projected CRS"));
         assert!(refused("PROJCS[\"x\"", 2278).contains("terrain WKT"));
+    }
+
+    #[test]
+    fn refuses_reference_only_datum_transforms() {
+        let reference = terrio::crs::SpatialRef::from_epsg(2278)
+            .unwrap()
+            .to_wkt()
+            .unwrap();
+        let (base, _) = reference.rsplit_once(']').unwrap();
+        let extension = format!(r#"{base},EXTENSION["PROJ4","custom"]]"#);
+        assert!(
+            match_against(HEC_RAS_2278, &extension, 2278)
+                .unwrap_err()
+                .contains("EXTENSION")
+        );
+
+        let plain = HEC_RAS_2278.replace(
+            r#"AXIS["Northing",NORTH]]"#,
+            r#"AXIS["Northing",NORTH],AUTHORITY["EPSG","2278"]]"#,
+        );
+        let shifted = plain.replace(
+            r#",AUTHORITY["EPSG","6269"]]"#,
+            r#",TOWGS84[1,2,3,0,0,0,0],AUTHORITY["EPSG","6269"]]"#,
+        );
+        assert!(
+            match_against(HEC_RAS_2278, &shifted, 2278)
+                .unwrap_err()
+                .contains("TOWGS84")
+        );
+    }
+
+    #[test]
+    fn refuses_trailing_items_in_parameters() {
+        let wkt = HEC_RAS_2278.replace(
+            r#"PARAMETER["false_easting",1968500]"#,
+            r#"PARAMETER["false_easting",1968500,AUTHORITY["EPSG","8806"]]"#,
+        );
+        assert!(refused(&wkt, 2278).contains("PARAMETER needs exactly"));
     }
 
     #[test]

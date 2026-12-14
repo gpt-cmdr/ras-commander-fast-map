@@ -11,12 +11,15 @@ pub fn engine_method_record() -> serde_json::Value {
             "package": "ras-commander-fast-map",
             "version": crate::ENGINE_VERSION,
             "source_commit": crate::ENGINE_COMMIT,
-            "thread_budget": crate::terrio_pool::contract()
+            "thread_budget": crate::terrio_pool::contract(),
+            "simd": crate::simd::capabilities(),
+            "gpu_acceleration": crate::gpu::capabilities()
         },
         "storage": crate::storage_session::method_record(),
         "coupled_diagnostic": crate::coupled::method_record(),
         "coupled_native_grid_diagnostic":crate::coupled_session::stored_grid_method_record(),
         "coupled_storage_diagnostic": crate::coupled::storage_method_record(),
+        "coupled_storage_two_d_precedence_diagnostic": crate::coupled::storage_two_d_precedence_method_record(),
         "one_d_diagnostic": crate::one_d::method_record(),
         "one_d_native_diagnostic": crate::one_d_native::method_record(),
         "one_d_clipped_diagnostic": crate::one_d_native::clipped_method_record(),
@@ -26,12 +29,80 @@ pub fn engine_method_record() -> serde_json::Value {
         "horizontal": crate::horizontal::method_record(),
         "sloping": crate::sloping_session::method_record(),
         "sloping_native_grid":crate::sloping_session::native_grid_method_record(),
+        "sloping_bounded_corners":crate::sloping_session::bounded_method_record(),
         "depth_groups": crate::depth_groups::method_record(),
         "boundary": crate::boundary_session::method_record(),
         "native_boundary": crate::boundary_session::native_method_record(),
         "whole_simulation": crate::whole_simulation::method_record(),
-        "effective_terrain": crate::effective_terrain::method_record()
+        "effective_terrain": crate::effective_terrain::method_record(),
+        "plan_bundle": crate::plan_bundle::method_record()
     });
+    // Discovery-only pointers to the opt-in bounded corner fits: the default
+    // sloping and depth-groups records (which reports embed) stay unchanged.
+    registry["sloping"]["bounded_corners"] = serde_json::json!({
+        "method_id": crate::sloping::BOUNDED_METHOD_ID,
+        "with_faces_method_id": crate::sloping::BOUNDED_WITH_FACES_METHOD_ID,
+        "request_field": "options.corner_fit_bound",
+        "native_parity_qualified": false,
+        "discovery_key": "sloping_bounded_corners"
+    });
+    registry["sloping"]["native_final_format"]["overview_resampling"] =
+        serde_json::json!(["average", "area_matched"]);
+    registry["sloping"]["native_final_format"]["overview_arithmetic"] =
+        serde_json::json!("gdal-average-cascade/1 and ras2cng-area-matched-mean/1");
+    registry["depth_groups"]["sloping_methods"] = serde_json::json!([
+        "rasmapper-plain-sloping/1",
+        crate::sloping::BOUNDED_METHOD_ID
+    ]);
+    registry["depth_groups"]["corner_fit_bound"] = serde_json::json!(
+        "model.options.corner_fit_bound selects the bounded method; each frame and the report carry its corner_fit_bound record"
+    );
+    // Methods whose own outputs are CRS-free raw arrays or whose terrain and
+    // delivery fields already take crs_geokeys: the caller's CRS (any) is
+    // carried unchanged (see `crs`).
+    for key in [
+        "storage",
+        "coupled_diagnostic",
+        "coupled_native_grid_diagnostic",
+        "coupled_storage_diagnostic",
+        "coupled_storage_two_d_precedence_diagnostic",
+        "one_d_diagnostic",
+        "one_d_native_diagnostic",
+        "one_d_clipped_diagnostic",
+        "one_d_clipped_native_grid_diagnostic",
+        "whole_simulation",
+    ] {
+        if registry[key].is_object() {
+            crate::crs::advertise(&mut registry[key]);
+        }
+    }
+    // Where these take the CRS: the shared contract names a top-level field.
+    if registry["storage"].is_object() {
+        registry["storage"]["crs_geokeys"]["request_field"] = serde_json::json!(
+            "none: storage requests carry no CRS (raw terrain records in, raw arrays out); the caller labels the outputs"
+        );
+    }
+    if registry["whole_simulation"].is_object() {
+        registry["whole_simulation"]["crs_geokeys"]["request_field"] = serde_json::json!(
+            "horizontal.crs_geokeys {directory, doubles, ascii}, with horizontal.epsg 0 or absent; doubles are decimal strings, parsed exactly"
+        );
+    }
+    for key in [
+        "coupled_diagnostic",
+        "coupled_native_grid_diagnostic",
+        "coupled_storage_diagnostic",
+        "coupled_storage_two_d_precedence_diagnostic",
+        "one_d_diagnostic",
+        "one_d_native_diagnostic",
+        "one_d_clipped_diagnostic",
+        "one_d_clipped_native_grid_diagnostic",
+    ] {
+        if registry[key].is_object() {
+            registry[key]["crs_geokeys"]["request_field"] = serde_json::json!(
+                "crs_geokeys {directory, doubles, ascii} with final_format only (epsg absent); raw-array requests refuse it; doubles are decimal strings, parsed exactly"
+            );
+        }
+    }
     let specifications = [
         (
             "sloping_native_grid",
@@ -65,6 +136,12 @@ pub fn engine_method_record() -> serde_json::Value {
         ),
         (
             "coupled_storage_diagnostic",
+            crate::coupled_session::STORAGE_SCHEMA,
+            "coupled-diagnostic",
+            "diagnostic",
+        ),
+        (
+            "coupled_storage_two_d_precedence_diagnostic",
             crate::coupled_session::STORAGE_SCHEMA,
             "coupled-diagnostic",
             "diagnostic",
@@ -112,6 +189,12 @@ pub fn engine_method_record() -> serde_json::Value {
             "mapping",
         ),
         (
+            "sloping_bounded_corners",
+            crate::sloping_session::SCHEMA,
+            "sloping",
+            "mapping",
+        ),
+        (
             "depth_groups",
             crate::depth_groups::SCHEMA,
             "depth-groups",
@@ -140,6 +223,12 @@ pub fn engine_method_record() -> serde_json::Value {
             crate::effective_terrain::SCHEMA,
             "effective-terrain",
             "terrain",
+        ),
+        (
+            "plan_bundle",
+            crate::plan_bundle::SCHEMA,
+            "plan-bundle",
+            "mapping",
         ),
     ];
     let capabilities: Vec<_> = specifications

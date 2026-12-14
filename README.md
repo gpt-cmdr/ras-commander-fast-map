@@ -6,6 +6,75 @@ Native Rust flood inundation mapping, distributed as the
 `ras-commander-fast-map` Rust crate and Python wheel. It maps computed hydraulic
 results; it does not run the HEC-RAS hydraulic solver.
 
+## Why Fast Full-Resolution Rasterization Matters
+
+HEC-RAS computes 2D hydraulic results on an unstructured vector mesh (cells,
+faces, and vertices), but engineering, regulatory, and emergency-management
+workflows require **rasterized flood inundation maps**—depth, water surface
+elevation, velocity, shear stress, hazard products (`D×V`, `D×V²`, Froude),
+arrival time, duration, and percent inundated.
+
+Historically, that vector-to-raster export step has been one of the central
+bottlenecks in operational **real-time flood forecasting**: even when the
+hydraulic solver runs very fast, exporting full-resolution rasters took so long
+that teams were forced to accept massive spatial downsampling—losing critical
+detail along roads, levees, and structures—or miss timely warning windows.
+`ras-commander-fast-map` eliminates that mapping bottleneck using
+runtime-dispatched AVX2/AVX-512 SIMD, opt-in pure-Rust `wgpu` GPU sweeps,
+single-pass resident-terrain plan bundles, and direct tiled DEFLATE /
+`area_matched` GeoTIFF delivery while preserving strict **`0 ULP` Float32
+parity** with native HEC-RAS—enabling full-resolution, regulation-grade flood
+mapping at speeds that support real-time, life-saving flood forecasting.
+
+## Benchmarks vs. HEC-RAS RASMapper
+
+### Matched End-to-End Comparison: HEC-RAS `7.0.1` vs. Fast-Map `v0.23.0` / `v0.24.0` / `v0.25.0`
+
+Three-warm-sample alternating medians on `CLB08` (Intel Core i9-11900KF, 4 CPUs
+pinned for both HEC-RAS `7.0.1` `RasMap.store_all_maps` and `ras-commander
+0.126.0` `RasFim`, fresh native PostProcessing cache per run, `sloping` render
+mode) on the official **BaldEagleCrkMulti2D** 20-ft model computed fresh in
+HEC-RAS `7.0.1` (`p05` pure 2D: 26,265 cells, 433 output times; `p04` 2D +
+`Reservoir Pool` storage area: 15,503 cells, 865 output times). Wall-clock
+timers wrap each API call in an already-imported Python process (covering
+subprocess startup, HDF/PostProcessing preparation, mapping, and GeoTIFF
+delivery; excluding `init_ras_project()` and post-run parity checks). Every
+product passed **exact `0` mask and `0` Float32 bit equality** (`max_abs = 0.0`)
+against HEC-RAS `7.0.1`, `v0.23.0`, and `v0.24.0` (the fresh `7.0.1` `p05`
+solver run produces `968,379` wet Max pixels vs. `973,902` in the historical
+pre-computed `p05` HDF cited below):
+
+| Workload (`BaldEagleCrkMulti2D`, 20-ft terrain, 4 CPUs) | HEC-RAS `7.0.1` | Fast-Map `v0.23.0` (vs. `7.0.1`) | Fast-Map `v0.24.0` (vs. `7.0.1`) | Fast-Map `v0.25.0` CPU (vs. `7.0.1`) |
+|---|---:|---:|---:|---:|
+| **Max Depth & WSE** (`p05`, pure 2D, `final_format` `[2,4]` ovr, 968k wet px) | 7.750 s | 1.283 s (6.04×) | 1.274 s (6.08×) | *(unchanged single-profile)* |
+| **Max Depth, WSE & Velocity** (`p05`, pure 2D, 968k wet px) | 11.257 s | 1.870 s (6.02×) | 1.954 s (5.76×) | *(unchanged single-profile)* |
+| **Derived Max (`D×V`, `D×V²`, Froude)** (`p05`, pure 2D, 433 times, 968k wet px) | 367.362 s | 137.057 s (2.68×) | 116.855 s (3.14×) | **17.651 s (20.81×)** *(6.62× vs. v0.24)* |
+| **Arrival, Duration & Percent** (`p05`, pure 2D, 433 times, 0.5 ft, 956k wet px) | 79.575 s | 17.009 s (4.68×) | 12.581 s (6.33×) | *(engine GPU: 2.01× over CPU)* |
+| **Max Depth & WSE + Storage Area** (`p04`, 2D + reservoir pool, 1.18M wet px) | 7.826 s | 2.473 s (3.16×) | 2.092 s (3.74×) | *(unchanged single-profile)* |
+| **Arrival & Percent + Storage Area** (`p04`, 865 times, 0.5 ft, 1.16M wet px) | 73.506 s | 174.118 s (0.42×) | 57.942 s (1.27×) | *(engine GPU: 3.38× over CPU)* |
+
+**`v0.25.0` Engine-Only Resident GPU (`Quadro P2200` Vulkan, default `512 MiB` budget, `0` mask / `0` bit diffs):**
+- `p05` Derived Max (433 times, `ras2fim-batch sloping`): `58.080 s` (`v0.24.0` CPU) -> **`9.413 s`** (`v0.25.0` CPU CSR+SIMD, `6.17×`) -> **`6.477 s`** (`v0.25.0` Resident GPU `gpu_strict`, **`8.97×`** vs. `v0.24.0`; `33.0 ms` total GPU compute, `224 MiB` VRAM).
+- `p05` Arrival/Duration/Percent (433 times, `ras2fim-batch whole-simulation`): `2.870 s` CPU -> **`1.428 s` GPU (`2.01×`)**.
+- `p04` Arrival/Percent + Storage Area (865 times, `ras2fim-batch whole-simulation`): `5.314 s` CPU -> **`1.573 s` GPU (`3.38×`)**.
+- Published PyPI wheels (`v0.25.0+`) bundle the pure-Rust `wgpu` GPU backend (`Vulkan` / `DX12` / `Metal`, zero C/CUDA deps; `"accelerator": "cpu"` remains the zero-overhead default).
+
+### Historical Large-Grid RASMapper Comparison (`0.11.0` Baseline) & Isolated Kernel Benchmarks
+
+Earlier three-warm-sample medians on **Spring River** (761M-pixel grid, `CLB01`,
+4 CPUs, `0.11.0` + legacy `rasterio` delivery) measured `324.664 s` (`7.0.1`)
+vs. **`138.653 s` (`2.34×`)** at `0` mask / `0` bit diff, and **Davis** `p02`
+217-time Derived Max (`CLB09`) measured `38.250 s` vs. **`14.740 s` (`2.60×`)**
+at 1 CPU and `23.218 s` vs. **`10.061 s` (`2.31×`)** at 4 CPUs.
+
+See [docs/benchmarks.md](docs/benchmarks.md) for the complete `CLB08` per-round
+timings, the full historical Spring River / Davis tables
+([matched rerun](docs/performance-comparison-rerun.md)), direct `final_format`
+delivery timings (`5.3×`–`10.2×` over `rasterio`), and the `v0.24.0` synthetic
+AVX-512 SIMD & opt-in `wgpu` GPU kernel benchmarks (`4.25×` GPU
+`whole_simulation`, `7.1×`–`45.9×` fused `derived_reduce_max`, `7.2×`–`12.1×`
+parallel `storage_area`, all at `0 ULP`).
+
 ## Install
 
 ```bash
@@ -174,7 +243,8 @@ source geotransform and integer source window.
   and shallow-to-horizontal selection.
 - ras2fim-2D Step05: the separate globally prepared SciPy triangulation method.
 
-Terrain decoding and ownership rasterization use terrio with GDAL disabled.
+Terrain decoding and ownership rasterization use terrio (the CLB fork, pinned in
+[docs/terrio-pin.md](docs/terrio-pin.md)) with GDAL disabled.
 Rayon workers share immutable terrain/geometry across bounded in-flight profiles.
 Bbox/polygon output masks retain global hydraulic topology. Planned allocation
 admission is not a hard RSS limit. Python delivery may use Rasterio/GDAL;
@@ -249,7 +319,8 @@ With `stream_outputs=true, geotiff_outputs=true`, sloping requests write
 lossless LZW `depth.tif` and `wse.tif` beneath each unit folder and stream JSON
 completion records instead of arrays. Records include pixel counts and native
 write timing. terrio owns encoding; no GDAL/Python dependency is added to the
-engine. This route requires an EPSG-identifiable CRS and excludes velocity.
+engine. This route requires an EPSG code or verbatim `crs_geokeys` (see
+[Any CRS](#any-crs-verbatim-geokeys)) and excludes velocity.
 Commander validates output metadata before delivery. Ordinary array streams
 and binary-file output remain compatible. Inspect advertised capability flags
 before selecting a delivery path.
@@ -261,7 +332,7 @@ before selecting a delivery path.
 Mapping supports storage-area level pools (`storage_area_surfaces`
 `storage-area-level-pool/1` on the `sloping`, `horizontal` and
 `whole_simulation` methods), `ras2fim-batch effective-terrain` for unmodified
-multi-source terrains (`effective_terrain` `rasmapper-effective-terrain/1`),
+multi-source terrains (`effective_terrain` `rasmapper-effective-terrain/2`),
 the qualified duration rule (`duration_rule`
 `rasmapper-backward-window-recession/1`), velocity clipping by the rendered or
 horizontal depth (`velocity_depth`), and D x V, D x V^2 and Froude with their
@@ -331,22 +402,31 @@ Inspect the `native_final_format` capability before sending it.
 | `zlevel` | integer, default 6 | zlib level 1 through 9; predictor 1 |
 | `full_grid` | object, optional | Delivery grid `width`/`height`, the integer `row_offset`/`col_offset` of the request `window` on it, and the grid's GDAL geotransform. Omitted: the product window is the grid |
 | `overview_factors` | integer array, default `[]` | `[2]`, `[2, 4]`, ...: consecutive powers of two |
-| `overview_resampling` | string, default `"average"` | Only `"average"` |
+| `overview_resampling` | string, default `"average"` | `"average"` (GDAL masked mean) or `"area_matched"` (`ras2cng` wet-area-preserving mean) |
 
 The file is a single-band Float32 GeoTIFF (BigTIFF when the uncompressed levels
-could pass 4 GB) with the EPSG code, the grid transform, `GDAL_NODATA` and, with
-overviews, the `rio_overview` `resampling=average` item. Window pixels keep the
-product's Float32 bits; only the invalid marker, placement, tiling, compression
-and overviews differ from the LZW route. `full_grid.transform` must equal the
-request window's transform at the given offsets (same pixel size bits, offsets
-within 1e-8 pixel); it is checked from the request alone, with the writer's
-planned buffers admitted before payload reads.
+could pass 4 GB) with the EPSG code (or the request's verbatim `crs_geokeys`),
+the grid transform, `GDAL_NODATA` and, with overviews, the `rio_overview`
+metadata item (`resampling=average` for `"average"`, or
+`resampling=area_matched_mean` plus `overview_method`, `overview_factors`,
+`overview_base_valid_pixels` and `overview_area_ratios` for `"area_matched"`).
+Window pixels keep the product's Float32 bits; only the invalid marker,
+placement, tiling, compression and overviews differ from the LZW route.
+`full_grid.transform` must equal the request window's transform at the given
+offsets (same pixel size bits, offsets within 1e-8 pixel); it is checked from
+the request alone, with the writer's planned buffers admitted before payload
+reads.
 
-Overviews reproduce GDAL `AVERAGE` overviews of a nodata raster as built by
+With `"overview_resampling": "average"` (the default), overviews reproduce GDAL
+`AVERAGE` overviews of a nodata raster as built by
 `build_overviews([2, 4], average)`: each level is resampled from the level
 before it, a pixel is the binary64 weighted mean of the valid source pixels it
 covers (fractional edge weights where a level's size is odd), rounded once to
 Float32, and a valid mean equal to the nodata value moves one Float32 step.
+With `"overview_resampling": "area_matched"`, each overview level computes
+valid-pixel means and selects cells using `ras2cng`'s coverage histogram,
+4-neighbor coherence, and deterministic SplitMix64 tie-break so total wet area
+matches the base raster instead of blooming along wet/dry edges.
 Like GDAL's nodata mask, values within about four units in the last place of
 the nodata value read as nodata; a valid product value that would read as
 nodata, or is infinite, is refused instead of losing a valid pixel.
@@ -494,6 +574,89 @@ recorded as `unrounded-geos-intersection/1`. Direct Rust AOI clipping remains an
 integer-lattice operation and has a distinct clipping contract. Terrain
 modifications, face options, steady encroachment and blocked-obstruction
 polygons remain outside this method's admitted scope.
+
+## Bounded corner fits (opt-in, `rasmapper-plain-sloping-bounded-corners/1`)
+
+Plain sloping fits a least-squares plane through the face values around each
+facepoint and evaluates it at the facepoint. When the application points are
+nearly collinear and the facepoint lies off their line, the fit extrapolates
+far outside its inputs. Native HEC-RAS 6.6 RAS Mapper does the same: on nine
+stored maps of a rain-on-grid model (4,690 wet pixels) its WSE equals this engine's plain-sloping
+arithmetic bit for bit, corner-fit overshoots included (up to 49.75 ft above
+every same-minute input). The default method `rasmapper-plain-sloping/1` keeps
+that native behaviour unchanged.
+
+A sloping request may select an alternative instead:
+
+```json
+"options": {"corner_fit_bound": {"mode": "input_range", "tolerance": 0.0}}
+```
+
+- **Detection** (only the profile being rendered): a corner group with three or
+  more inputs whose fit lies outside [min(inputs) - tolerance, max(inputs) +
+  tolerance], or is not finite. A group is a run of faces around one facepoint
+  between unconnected faces; with one or two inputs native already returns an
+  input or their mean.
+- **Replacement:** the fit is clamped to the nearest end of that interval; a
+  non-finite fit becomes the mean of its inputs (native's zero-determinant
+  fallback). Every other corner keeps its native value exactly.
+- **Tolerance:** required, finite and >= 0, in WSE units; 0 is recommended.
+  Absent (or `null`) `corner_fit_bound` means native. A missing, negative or
+  non-finite tolerance, an unknown mode or field is refused before any read. The
+  interval ends are rounded to binary32 first, so a fit is bounded exactly when
+  clamping changes it; -0 is read as +0, and reports echo the tolerance as its
+  shortest decimal (0.1, not 0.10000000149011612).
+- **Method record:** `ras2fim-batch method` key `sloping_bounded_corners`,
+  `native_parity_qualified: false`, basis "bit-identical to
+  rasmapper-plain-sloping/1 at every corner whose plane fit lies within its
+  inputs' range ± tolerance; flagged corners clamped". The slopingPretty
+  variant `rasmapper-sloping-with-faces-bounded-corners/1` is reserved and
+  refused until it is qualified, as are velocity, derived products,
+  `reduce_max`, shear stress, boundary requests and the stored tile grid.
+- **Reports:** each profile record carries `corner_fit_bound`:
+  `corner_groups_evaluated`, `bounded_corner_groups` (= `bounded_up` +
+  `bounded_down` + `bounded_nonfinite`), `max_removed_overshoot`, and two
+  diagnostics of the bounded groups that never gate them:
+  `bounded_groups_min_wet_input_depth_lt_0p1` (first wetting) and
+  `bounded_groups_L_ge_3` (L = sum of the absolute fit weights; overshoot is at
+  most (L - 1)/2 of the input range). Counts cover every corner group the
+  profile reconstructs (the staged closure, or the whole mesh).
+- **Same-profile out-of-range test:** under the bounded method each profile
+  record also has `same_profile_out_of_range` for the rendered window,
+  a same-minute screen: wet pixels whose painted WSE exceeds, by more than 0.72
+  (0.5 plus the largest measured face-over-cell rebuild excess, 0.22; WSE units,
+  calibrated in ft), the highest WSE at that profile of the owning cell and of
+  every physical cell on a face at any of its stencil vertices, wet or dry. A
+  painted value is a convex combination of its cell's corners, so such a pixel
+  can only come from an out-of-range fit; under the bound with a tolerance of at
+  most 0.5 the count is expected to be 0 (a larger tolerance can legitimately
+  lift a corner past the margin). The first-wet diagnostic uses the census definition instead: the wet
+  cells on either side of the group's input faces.
+- **Depth groups** accept the option in `model.options`; each frame carries the
+  profile record and the report adds `sloping_method_id` and a
+  `corner_fit_bound` summary (profile-level counts once per source index;
+  out-of-range pixels summed over frames, so overlapping job windows count a
+  pixel once per window).
+- The option is part of the sloping options, so it enters the retained
+  hydraulic cache key: native and bounded requests in one session never share a
+  reconstruction (`tests/bounded_corners.rs`). A bounded request plans two more
+  geometry-sized shares of working memory (18 instead of 16) for its transient
+  per-vertex records and per-cell input maxima.
+- Native requests keep their Depth/WSE bits and their report method objects
+  (both pinned against the pre-change commit). The only native difference is
+  bookkeeping: a prepared profile is 16 bytes larger on 64-bit (144 instead of
+  128), so a retained hydraulic entry is charged 32 more bytes per mesh.
+
+Default-path evidence: `tests/bounded_corners.rs` renders the synthetic
+fixtures (plain, AOI, staged, slopingPretty with and without shallow reduction
+and depth weighting, depth groups) with hashes recorded at the pre-change
+commit; a bounded request with tolerance `f32::MAX` renders the default bits.
+The unit tests in `src/sloping.rs` use two recorded rings of that model, in
+facepoint-relative coordinates: a first-wetting output time (native
+2060.02587890625 ft from inputs 1994.41-2014.03 ft; bounded 2014.02734375 ft)
+and the summary Max profile (native
+1486.1566 ft, 266.1 ft below inputs 1752.26-1759.68 ft; bounded
+1752.2613525390625 ft).
 
 ## Velocity (sloping requests)
 
@@ -653,6 +816,133 @@ dry cells; the dam-break p07 2D cells also match for Max and one output time.
 Lower-priority sources are not mosaicked: RAS Mapper's export resamples them
 with a rule close to, but not, pixel-centre bilinear (84% of float32 values
 reproduced), so a native mosaic is unqualified.
+
+## Any CRS (verbatim GeoKeys)
+
+Every method accepts a CRS with no EPSG code, such as ESRI:102630 (NAD83 /
+Alabama West, US survey feet), and advertises `crs_any: true`,
+`crs_identity_kinds` and `output_crs_kinds` on its method record:
+effective terrain, sloping (both schemas), horizontal, whole-simulation
+products, depth groups, boundaries (legacy and native), the batch session,
+Step05, storage, and the 1D and coupled methods (also on
+`native_final_format`).
+
+Such a request gives `crs_geokeys` instead of `epsg` (`epsg` is then 0 or
+absent; giving both is refused):
+
+```json
+"crs_geokeys": {"directory": [1, 1, 0, 18, 1024, 0, 1, 1, "..."],
+  "doubles": ["30.0", "-87.5", "..."],
+  "ascii": "NAD_1983_StatePlane_Alabama_West_FIPS_0102_Feet|NAD83|"},
+"crs_identity": {"kind": "geokeys"}
+```
+
+The three members are the GeoKeyDirectoryTag, GeoDoubleParamsTag and
+GeoAsciiParamsTag values of a GeoTIFF in that CRS (`ascii` without its NUL),
+as `ras2fim-batch terrain-info` prints them (`geokeys`, `geokeys_fnv1a64`).
+`doubles` are decimal strings (the shortest form that reads back as the same
+binary64), which the engine parses exactly. JSON numbers are refused there:
+serde_json's default number parser can be one unit in the last place off for
+17-digit decimals, so they would not be verbatim. Copy the object unchanged.
+Every engine-written GeoTIFF (effective terrain, LZW/NONE products and
+`final_format`) stores these three tags unchanged, so GDAL, rasterio and terrio
+decode the same CRS from the output as from the source. Nothing is converted
+from WKT or PROJ, and no CRS is re-encoded or approximated. Products written
+through terrio get the tags after terrio closes the file: their first image
+directory is rewritten at the end of the file and the pixels are unchanged.
+EPSG requests write the same files as before.
+
+The terrain identity is checked before any read:
+
+| `crs_identity.kind` | With `crs_geokeys` |
+| --- | --- |
+| `geokeys` | The terrain's own GeoKey tags must equal `crs_geokeys` exactly |
+| `untagged` | The terrain carries no CRS at all (no GeoKey tags, none terrio reads). RAS Mapper writes such terrain sources for CRSs without an EPSG code; the caller declares the CRS (for example from the terrain HDF) |
+| `caller_verified_wkt` | The WKT hash pin, as before |
+| `epsg` | Refused: there is no code |
+
+The keys are checked only as a georeferencing model. They must be a
+well-formed directory with a projected, geographic or user-defined
+`GTModelTypeGeoKey`, with values in the directory itself (location 34735, after
+the entries), the double tag or the ASCII tag. Raster type PixelIsPoint is
+accepted: every writer places the tie point at the outer pixel corner, so that
+one key is written as PixelIsArea, with the area geotransform GDAL derives from
+the source. The CRS keys are unchanged. Reports (effective terrain, sloping, its
+`physical_ownership`, horizontal, the batch session, 1D/coupled delivery, depth
+group metadata) give `output_crs: {"kind": "geokeys", "fnv1a64": ...}`; the
+fingerprint is of the keys as written.
+
+Per method, for a CRS without an EPSG code:
+
+| Method | Request | Output label |
+| --- | --- | --- |
+| Effective terrain, sloping, `final_format` | `crs_geokeys` | GeoKey tags in the GeoTIFF |
+| Horizontal, whole simulation (`horizontal.crs_geokeys`), batch session (`crs_geokeys` beside `crs_epsg`) | `crs_geokeys` (terrain identity) | raw arrays; the caller labels them |
+| Storage | no CRS field: the request reads raw terrain records | raw arrays; the caller labels them |
+| 1D, coupled | `crs_geokeys` only with `final_format` (raw-array requests refuse it) | `final_format` GeoTIFFs: GeoKey tags |
+| Depth groups | `model.crs_geokeys` and `crs_wkt` | GeoTIFF groups: GeoKey tags; group metadata `crs_wkt`: the request's WKT, verbatim, with `crs_geokeys` |
+| Boundaries | `model.crs_geokeys` and `crs_wkt` | GeoJSON `crs` member `{"type": "name", "properties": {"name": <crs_wkt>}}`, verbatim |
+| Step05 | `terrain.crs_geokeys`; `source_crs` `{"kind": "wkt", "wkt": ...}` for an untagged terrain; `nudge.dst_wkt` instead of `dst_epsg` | raw arrays in the destination CRS; the caller labels them |
+
+`crs_wkt` should be GDAL's (or PROJ's) WKT of the terrain CRS, as rasterio
+reads it. RFC 7946 GeoJSON has no `crs` member; the legacy member carries the
+WKT, which GDAL/OGR and pyproj read. EPSG requests keep `EPSG:<code>`, and their
+outputs are byte-identical to 0.18.0. An effective-terrain request with `epsg: 0`
+and no keys is still accepted as in 0.19.0, with the same output bytes: it is
+labelled `ProjectedCSTypeGeoKey 0`, which GDAL reads as a local CRS in metres,
+and the report carries `crs_warning`. Give `crs_geokeys` for a correct label.
+
+Round trip (rasterio 1.5.2, GDAL 3.12.2, pyproj 3.8.0, Windows, this engine's
+effective terrain from a 40 x 40 GDAL-written source): the output CRS equals the
+source's under GDAL (`==`, identical WKT) and pyproj (`equals`, `is_exact_same`,
+same linear units and datum). This held for ESRI:102630, ESRI:102003,
+ESRI:102008 and ESRI:54009 (Mollweide); custom Transverse Mercator (international
+feet), Lambert conformal (Clarke 1866), Albers (US survey feet, towgs84) and
+oblique Mercator; a geographic CRS on a custom sphere; and EPSG:2277. The
+installed-wheel smoke repeats it for ESRI:102630 sloping products.
+
+## Effective terrain: export and stored-map bases
+
+`ras2fim-batch effective-terrain` writes RAS Mapper's terrain **export**
+(`rasmapper-effective-terrain/2`, the default). RAS Mapper's **stored maps**
+do not read that terrain:
+
+- the export samples render blocks (quads between four source cell
+  centres), so the last cell row and column of every source, whose centres
+  are the far edges of the last blocks, stay nodata; a single-source terrain
+  loses `width + height - 1` cells this way;
+- the export rounds every value to 1/32 once, after the modifications.
+
+RAS Mapper writes stored maps per terrain source, on that source's own grid,
+from the source's own cells and with the modifications unrounded. Requests
+that add `"basis": "stored_map"` (advertised in `effective_terrain.bases`;
+rule `rasmapper-stored-map-terrain/1`) get that terrain for a single-source
+terrain: the source's cells on its GeoTIFF grid (source nodata or NaN is
+nodata; no render blocks, no export TIN), then the modifications rasterized
+and combined as for the export, on the export lattice, and no rounding.
+Without modifications a single-source result preserves every valid source
+cell bit for bit. Aligned sources with equal cell size and whole-cell offsets
+are also supported. Their valid cells are composed in source priority order
+under `rasmapper-stored-map-composition/2` for the 7.0.1 rule family. The
+8-connected interior test clamps at the union grid's outer edges. The earlier
+families use composition rule `/1`. The report names `basis`, `basis_rule_id`
+and the `modification_lattice`. Requests with `grid`, `extent` or sources on
+different lattices are refused on this basis.
+
+Qualification (Helena: one source, 4877 x 4877; Middle Cahaba p01 Max,
+sloping; two channel ground lines, SetIfLower):
+
+| Terrain | Export basis vs stored maps | Stored-map basis vs stored maps |
+|---|---|---|
+| Modified, HEC-RAS 7.0.1 stored maps | 2,341 wet pixels nodata (all in the last row and column); Depth != float32(WSE - terrain) on 1,460 modified pixels (up to 1/64 ft) | Depth == float32(WSE - terrain) on all 7,506,407 wet pixels |
+| Modified, HEC-RAS 6.6 stored maps | same | same |
+| Unmodified | 2,341 wet pixels nodata | the source TIFF, bit for bit |
+
+Fast-map Depth/WSE mapped on the modified stored-map terrain (sloping, 7.0.1)
+differ from RAS Mapper's stored maps in 0 mask pixels and 1 value
+(3.05e-5 ft, the pixel that also differs on the unmodified source-TIFF route);
+on the export terrain they differed in 2,341 mask pixels and 1,461 Depth
+values.
 
 ## Storage-area surfaces
 

@@ -12,6 +12,7 @@ mod clipper_base;
 mod engine;
 mod horizontals;
 mod intersections;
+pub(crate) use intersections::legacy_sort as legacy_clr_sort;
 mod joins;
 mod out_polys;
 mod poly_tree;

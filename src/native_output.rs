@@ -114,6 +114,10 @@ pub enum OverviewResampling {
     #[default]
     #[serde(rename = "average")]
     Average,
+    /// Area-matched wet-extent-preserving mean overviews matching `ras2cng/cog.py`
+    /// (histogram coverage threshold, 4-neighbor coherence, SplitMix64 dither).
+    #[serde(rename = "area_matched")]
+    AreaMatched,
 }
 
 /// Final delivery GeoTIFF written once by the engine: tiled DEFLATE, a numeric
@@ -321,6 +325,14 @@ mod tests {
         selected.validate().unwrap();
         let format = selected.final_format.as_ref().unwrap();
         assert_eq!((format.block_size, format.zlevel), (256, 6));
+        let am_wire = r#"{"compression":"DEFLATE","final_format":{"nodata":-9999,
+            "overview_factors":[2,4],"overview_resampling":"area_matched"}}"#;
+        let am_selected: OutputOptions = serde_json::from_str(am_wire).unwrap();
+        am_selected.validate().unwrap();
+        assert_eq!(
+            am_selected.final_format.unwrap().overview_resampling,
+            OverviewResampling::AreaMatched
+        );
         for bad in [
             r#"{"compression":"DEFLATE"}"#,
             r#"{"final_format":{"nodata":-9999}}"#,

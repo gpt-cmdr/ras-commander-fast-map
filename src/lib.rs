@@ -54,6 +54,8 @@ pub mod cache;
 mod capabilities;
 pub mod coupled;
 pub mod coupled_session;
+mod cp_quadtree;
+pub mod crs;
 pub mod crs_match;
 pub mod depth_groups;
 pub mod effective_terrain;
@@ -61,6 +63,7 @@ mod export_tin;
 pub mod final_tiff;
 mod finalize;
 mod geotiff;
+pub mod gpu;
 pub mod horizontal;
 pub mod interp;
 pub mod model;
@@ -73,20 +76,28 @@ pub mod one_d_order;
 pub mod one_d_session;
 pub mod one_d_terrain;
 pub mod ownership;
+#[cfg(test)]
+mod parity_harness;
+pub mod plan_bundle;
+mod raster_profile;
 mod retained;
+mod sampled_profile;
 pub mod scipy_interp;
 pub mod session;
 pub mod shear;
+pub mod simd;
 pub mod sink;
 pub mod sloping;
 mod sloping_binary;
 pub mod sloping_session;
 pub mod step05;
+mod stitch_profile;
 pub mod storage_area;
 pub mod storage_session;
 pub mod stored_grid;
 pub mod terrain;
 pub mod terrain_mods;
+mod terrain_profile;
 pub mod terrain_scope;
 pub mod terrio_pool;
 pub mod velocity;
@@ -150,7 +161,7 @@ impl MapError {
 
 /// Static description of the implemented semantics, emitted in every report.
 pub fn method_record() -> serde_json::Value {
-    serde_json::json!({
+    let mut record = serde_json::json!({
         "method_version": METHOD_VERSION,
         "interpolation": {
             "topology": "caller-supplied global SciPy/Qhull simplices only; no native or per-AOI triangulation",
@@ -166,13 +177,13 @@ pub fn method_record() -> serde_json::Value {
         "terrain_modes": {
             "caller_buffer": "per-profile pre-aligned f64 terrain buffer, null/NaN = nodata (old oracle parity mode)",
             "native_geotiff": {
-                "format": "same-CRS, north-up (gt2 == gt4 == 0, gt1 > 0, gt5 < 0), single-band float32 GeoTIFF/BigTIFF via terrio 0.4.2 lazy tile reads",
+                "format": "same-CRS, north-up (gt2 == gt4 == 0, gt1 > 0, gt5 < 0), single-band float32 GeoTIFF/BigTIFF via terrio (CLB fork 0.10) positioned block reads",
                 "sample_formula": "col = floor((xs - gt0) / gt1), row = floor((ys - gt3) / gt5) in f64",
                 "query_convention": "explicit per session: pixel_center (xs = x0 + (col + 0.5)*dx, ys = y0 + (row + 0.5)*dy) or query_point (xs, ys = query point)",
                 "nodata_policy": "explicit per session: dry (declared-nodata sentinel -> dry) or raw_value (sentinel subtracted as a number, upstream-like raw subtraction; not qualified)",
                 "outside_extent": "dry",
                 "nan_value": "dry",
-                "reprojection": "never; terrain EPSG must equal the declared session EPSG",
+                "reprojection": "never; terrain EPSG must equal the declared session EPSG, or the terrain must match the session's crs_geokeys (crs_identity geokeys or untagged)",
                 "not_qualified": "GDAL Warp nearest-neighbour, Step05 inverted-bounds lattice, nudge, upstream raw-sentinel behaviour; rasterio rowcol uses a linear solve and may differ at exact pixel-boundary ties (counted as terrain_near_boundary_samples)"
             }
         },
@@ -191,5 +202,7 @@ pub fn method_record() -> serde_json::Value {
             "admission_estimates": "per-profile load+prepare peak from request content / file lengths before any read (binary/inline: buffer sizes plus an assumed one-copy R-tree bulk-load; legacy JSON: 64 x file length heuristic) checked against max_profile_bytes; optional max_session_bytes packs batches over accounted static terms + batch load peaks + plan metadata",
             "not_bounded": "decoder transients (estimated only), allocator fragmentation, thread stacks, codec state, JSON transients; no hard total memory bound is claimed"
         }
-    })
+    });
+    crate::crs::advertise(&mut record);
+    record
 }

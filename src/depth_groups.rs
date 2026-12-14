@@ -57,6 +57,12 @@ pub struct Request {
     pub max_accumulator_bytes: u64,
     #[serde(default)]
     pub scratch: Option<Scratch>,
+    /// For a model in a CRS without an EPSG code (`model.crs_geokeys`): the
+    /// caller's WKT of that CRS, given verbatim as the group metadata's
+    /// `crs_wkt` (GeoTIFF groups carry the GeoKey tags themselves). Required
+    /// with `crs_geokeys`, refused without.
+    #[serde(default)]
+    pub crs_wkt: Option<String>,
 }
 fn cutoff_default() -> f64 {
     0.5
@@ -93,14 +99,18 @@ pub struct Group {
 }
 
 pub fn method_record() -> Value {
-    json!({"method_id":METHOD,"request_schema":SCHEMA,"report_schema":REPORT_SCHEMA,
+    let mut record = json!({"method_id":METHOD,"request_schema":SCHEMA,"report_schema":REPORT_SCHEMA,
         "sinks":["grouped-geotiff","grouped-buffer"],"compression":["NONE","LZW"],
         "products":["depth_max"],"render_modes":["sloping"],"saved_timesteps_only":true,
         "aoi_mask":crate::aoi::METHOD,"local_spill":true,"max_inflight_profiles":1,
         "buffer_protocol":"ras-commander-depth-group-buffer/1",
         "staged_cells":crate::sloping_binary::STAGED_METHOD,
         "hydraulic_qualification":"native-per-time-depth-reduction/prepared-2d-component/1",
-        "qualification_scope":"3 saved private mixed-fixture profiles, physical 2D component, inclusive 0.5 ft cutoff, full/cropped windows, ordered/reverse/single groups, resident NONE and local-spill LZW; not native Max-WSE rendering"})
+        "qualification_scope":"3 saved private mixed-fixture profiles, physical 2D component, inclusive 0.5 ft cutoff, full/cropped windows, ordered/reverse/single groups, resident NONE and local-spill LZW; not native Max-WSE rendering"});
+    crate::crs::advertise(&mut record);
+    record["crs_wkt"] =
+        json!("required with model.crs_geokeys: the group metadata crs_wkt, verbatim");
+    record
 }
 
 fn budget(what: &str, required: u64, allowed: u64) -> MapError {
@@ -125,6 +135,21 @@ fn pixels(job: &Job) -> Result<usize, MapError> {
 
 impl Request {
     pub fn validate(&self) -> Result<f32, MapError> {
+        match (self.model.crs_geokeys.is_some(), &self.crs_wkt) {
+            (true, Some(wkt)) if !wkt.trim().is_empty() && wkt.len() <= 65_536 => {}
+            (true, _) => {
+                return Err(MapError::Invalid(
+                    "a depth-groups model with crs_geokeys needs crs_wkt (at most 64 KiB)".into(),
+                ));
+            }
+            (false, Some(_)) => {
+                return Err(MapError::Invalid(
+                    "crs_wkt belongs to crs_geokeys models only".into(),
+                ));
+            }
+            (false, None) => {}
+        }
+        crate::crs::OutputCrs::resolve(self.model.epsg, self.model.crs_geokeys.as_ref())?;
         if self.schema != SCHEMA
             || self.jobs.is_empty()
             || self.source_indices.is_empty()
@@ -143,7 +168,12 @@ impl Request {
             ));
         }
         self.model.options.validate()?;
-        if self.model.options != crate::sloping::Options::default()
+        // Plain sloping, natively or with the opt-in corner-fit bound.
+        let native = crate::sloping::Options {
+            corner_fit_bound: None,
+            ..self.model.options
+        };
+        if native != crate::sloping::Options::default()
             || self.model.velocity_normals_files.is_some()
             || self.model.shear_stress.is_some()
             || !self.model.derived_products.is_empty()
@@ -152,7 +182,7 @@ impl Request {
             || self.model.geotiff_outputs
             || self.model.max_inflight_profiles != 1
         {
-            return Err(MapError::Unsupported("depth groups require plain sloping, no velocity/derived/output flags, and one in-flight profile".into()));
+            return Err(MapError::Unsupported("depth groups require plain sloping (optionally with corner_fit_bound), no velocity/derived/output flags, and one in-flight profile".into()));
         }
         let mut selectors = HashSet::new();
         let mut profile_ids = HashSet::new();
@@ -498,7 +528,7 @@ pub fn run_with_session(
     };
     fs::create_dir(out)?;
     let mut report = json!({"schema":REPORT_SCHEMA,"method":method_record(),"status":"in_progress",
-        "engine":{"version":crate::ENGINE_VERSION,"source_commit":crate::ENGINE_COMMIT,"terrio":"0.4.2"},
+        "engine":{"version":crate::ENGINE_VERSION,"source_commit":crate::ENGINE_COMMIT,"terrio":terrio::VERSION},
         "depth_units":req.depth_units,"depth_cutoff_ft":req.depth_cutoff_ft,"effective_cutoff":threshold,
         "planned_bytes":add(reserved,peak_mapping)?,"resident_accumulator_bytes":resident,
         "scratch_peak_bytes":spilled,"scratch_read_bytes":0,"scratch_write_bytes":0,
@@ -510,6 +540,15 @@ pub fn run_with_session(
                 "source_indices":group.timesteps,"status":"in_progress",
                 "frames":group.timesteps.iter().map(|i| json!({"source_index":i,"status":"pending"})).collect::<Vec<_>>()
             })).collect::<Vec<_>>() })).collect::<Vec<_>>() });
+    if let Some(bound) = req.model.options.corner_fit_bound {
+        report["sloping_method_id"] = crate::sloping::BOUNDED_METHOD_ID.into();
+        report["corner_fit_bound"] = json!({"method_id":crate::sloping::BOUNDED_METHOD_ID,
+            "mode":bound.mode,"tolerance":bound.tolerance_value(),"bounded_corner_groups":0,
+            "out_of_range_margin":crate::sloping::INPUT_EXCESS_MARGIN,
+            "out_of_range_pixels":0,"out_of_range_max_excess":null,
+            "out_of_range_scope":"summed over every frame (job window x source index); a pixel in overlapping job windows counts once per window",
+            "profiles":[]});
+    }
     crate::sink::write_json(&out.join("report.json"), &report)?;
     let mut delivered = Vec::new();
     let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
@@ -527,10 +566,16 @@ pub fn run_with_session(
             })?;
             // The TIFF reader can reconstruct approximate legacy WKT. Delivery
             // uses the canonical registry definition of the already validated EPSG.
-            let wkt = terrio::crs::SpatialRef::from_epsg(req.model.epsg)
-                .map_err(|e| MapError::Unsupported(format!("group CRS definition: {e}")))?
-                .to_wkt()
-                .ok_or_else(|| MapError::Invalid("group CRS has no WKT".into()))?;
+            let crs =
+                crate::crs::OutputCrs::resolve(req.model.epsg, req.model.crs_geokeys.as_ref())?;
+            let wkt = match &crs {
+                crate::crs::OutputCrs::Epsg(code) => terrio::crs::SpatialRef::from_epsg(*code)
+                    .map_err(|e| MapError::Unsupported(format!("group CRS definition: {e}")))?
+                    .to_wkt()
+                    .ok_or_else(|| MapError::Invalid("group CRS has no WKT".into()))?,
+                // A CRS without an EPSG code: the caller's WKT, verbatim.
+                crate::crs::OutputCrs::GeoKeys(_) => req.crs_wkt.clone().unwrap_or_default(),
+            };
             let mut accumulators = Vec::new();
             let mut slot = 0;
             for job in &req.jobs {
@@ -623,11 +668,47 @@ pub fn run_with_session(
                         let seconds = tick.elapsed().as_secs_f64();
                         report["reduce_seconds"] =
                             (report["reduce_seconds"].as_f64().unwrap() + seconds).into();
-                        let frame = json!({"source_index":source_index,
+                        let mut frame = json!({"source_index":source_index,
                         "status":if native_wet == 0 {"no_flooded_pixels"} else {"complete"},
                         "native_wet_count":native_wet,"retained_count":retained,
                         "hydraulic_seconds":timing["hydraulic_seconds"],"render_seconds":timing["render_seconds"],
                         "hydraulic_reused":timing["hydraulic_reused"]});
+                        if let Some(record) = timing.get("corner_fit_bound") {
+                            frame["corner_fit_bound"] = record.clone();
+                            let summary = &mut report["corner_fit_bound"];
+                            // Every frame (window) carries its own sweep.
+                            let sweep = &record["same_profile_out_of_range"];
+                            summary["out_of_range_pixels"] = add(
+                                summary["out_of_range_pixels"].as_u64().unwrap(),
+                                sweep["out_of_range_pixels"].as_u64().unwrap_or(0),
+                            )?
+                            .into();
+                            if let Some(excess) = sweep["max_excess"].as_f64() {
+                                let previous = summary["out_of_range_max_excess"]
+                                    .as_f64()
+                                    .unwrap_or(f64::NEG_INFINITY);
+                                summary["out_of_range_max_excess"] = previous.max(excess).into();
+                            }
+                            // One corner record per profile: every job renders
+                            // the same reconstruction of this source index.
+                            let profiles = summary["profiles"].as_array_mut().unwrap();
+                            if !profiles.iter().any(|p| p["source_index"] == source_index) {
+                                let mut entry = record.clone();
+                                // Profile-level counts only; each frame keeps its
+                                // own window's out-of-range test.
+                                if let Some(map) = entry.as_object_mut() {
+                                    map.remove("same_profile_out_of_range");
+                                }
+                                entry["source_index"] = source_index.into();
+                                let bounded = record["bounded_corner_groups"].as_u64().unwrap();
+                                profiles.push(entry);
+                                summary["bounded_corner_groups"] = add(
+                                    summary["bounded_corner_groups"].as_u64().unwrap(),
+                                    bounded,
+                                )?
+                                .into();
+                            }
+                        }
                         for (g, group) in job.groups.iter().enumerate() {
                             if let Some(position) =
                                 group.timesteps.iter().position(|i| *i == source_index)
@@ -711,7 +792,7 @@ pub fn run_with_session(
                     "byte_length":mul(pixels(job)? as u64,4)?,"dtype":"<f4","nodata":"NaN",
                     "units":req.depth_units,"depth_cutoff_ft":req.depth_cutoff_ft,"effective_cutoff":threshold,
                     "affine":transform,"strict_extent":[transform[0],transform[3]+height as f64*gt[5],transform[0]+width as f64*gt[1],transform[3]],
-                    "crs_wkt":wkt,"epsg":req.model.epsg,
+                    "crs_wkt":wkt,"epsg":crs.epsg(),
                     "crs_wkt_fnv1a64":format!("{:016x}",crate::sink::fnv1a64(wkt.as_bytes())),
                     "lattice":{"terrain_transform":gt,"terrain_shape":[terrain.height,terrain.width],
                         "source_window":job.window,"terrain_identity":terrain_identity,"parent_identity":parent_identity,"terrain_file_bytes":fs::metadata(model::resolve(base,&req.model.terrain))?.len(),
@@ -719,6 +800,12 @@ pub fn run_with_session(
                     "source_indices":group.timesteps,"frames":ordered,
                     "engine":report["engine"],"timings":{"hydraulic_seconds":hydraulic_seconds,"compute_seconds":compute_seconds,
                         "reduce_seconds":group_reduce_seconds[slot]}});
+                    if let Some(keys) = crs.geokeys() {
+                        metadata["output_crs"] = crs.echo();
+                        // The keys the group TIFF carries (PixelIsPoint is
+                        // written PixelIsArea), matching output_crs.
+                        metadata["crs_geokeys"] = json!(keys.written());
+                    }
                     let mut writer = if req.sink == Sink::Geotiff {
                         let dir = out.join(&job.job_id);
                         if !dir.exists() {
@@ -727,12 +814,12 @@ pub fn run_with_session(
                         let path = dir.join(format!("{}.tif.partial", group.group_id));
                         delivered.push(path.clone());
                         Some(session.install(|| {
-                            crate::geotiff::create(
+                            crate::geotiff::create_then_finish_crs(
                                 &path,
                                 width,
                                 height,
                                 transform,
-                                req.model.epsg,
+                                &crs,
                                 req.compression,
                             )
                         })?)
@@ -773,6 +860,7 @@ pub fn run_with_session(
                         // Finalization can reach terrio's pool: off the worker.
                         crate::terrio_pool::call(|| writer.finish())?
                             .map_err(|e| MapError::Io(format!("group GeoTIFF finish: {e}")))?;
+                        crate::geotiff::finish_crs(delivered.last().unwrap(), &crs)?;
                         let final_path = out
                             .join(&job.job_id)
                             .join(format!("{}.tif", group.group_id));

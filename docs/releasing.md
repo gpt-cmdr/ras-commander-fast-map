@@ -12,11 +12,14 @@ builds report the source revision through `ras2fim-batch method`.
    against Commander real-model masks/bits, timesteps, AOIs and concurrency.
 5. Tag that clean qualified main commit vX.Y.Z and push the tag. Release CI
    builds wheels and source distribution, verifies provenance, then attaches
-   artifacts and SHA256SUMS to a GitHub Release.
-6. Set PUBLISH_PYPI=true only after PyPI trusts this repository's release.yml
-   workflow and pypi environment, or provide that environment's PYPI_API_TOKEN.
-   PyPI pending trusted publishers can bootstrap a new project. No token should
-   appear in files, command output or repository history.
+   artifacts and SHA256SUMS to a GitHub Release. Every release job runs on
+   CLB's self-hosted runners; none uses GitHub-hosted compute. Publication uses
+   scripts/github_release.py and twine because the CLB Linux runner has no gh
+   CLI or Docker.
+6. Set PUBLISH_PYPI=true only after the pypi environment has a PYPI_API_TOKEN
+   scoped to this project. The self-hosted job uploads with twine and that
+   token; it does not use trusted publishing. No token should appear in files,
+   command output or repository history.
 7. Publish the crate from the qualified tag with cargo publish --locked, using
    the maintainer's configured Cargo credential provider. The workflow's
    optional crates job uses environment crates-io / CARGO_REGISTRY_TOKEN when
@@ -71,3 +74,23 @@ checks must identify the exact artifact, input scope and options. Windows local
 evidence does not replace Linux installed-wheel qualification or review.
 Retain unresolved native-repeat variation as a qualification limitation;
 withhold timing summaries for unstable cases and avoid all-model parity claims.
+
+### Terrain export reference for order-dependent seams
+
+Use the reproducible single-worker HEC-RAS export as the numerical reference
+for a qualified level-zero seam. Run the actual native export helper in fresh
+processes under the measured single-worker policy. Bind the reference to the
+release, runtime and helper builds, registered inputs and their order, requested
+grid, modification mode, output precision, and observed segment hash type ID.
+Require repeated native TIFFs to be byte-identical within each case. A type ID
+measured in another fixture or process context is insufficient.
+
+Require Fast-Map to reproduce the complete reference grid, validity mask and
+valid Float32 bits. Keep every retained parallel export in the comparisons and
+require its complete validity mask to match. Report the parallel 1/32-ft
+comparison separately, with the coordinates and magnitudes of all exceedances.
+Keep that comparison's failure status where any cell exceeds the tolerance.
+Investigate any new difference before extending the release's qualification
+scope. Describe the release claim as agreement with the qualified single-worker
+export and state its tested releases, layouts and platforms. See
+[the qualification procedure](terrain-qualification.md#qualifying-a-parallel-native-reference).

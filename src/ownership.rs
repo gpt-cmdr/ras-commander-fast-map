@@ -1,12 +1,19 @@
 //! Terrio ownership on an exact admitted grid. Input polygons are validated by the caller.
+//!
+//! Burns go through `terrio::ops::rasterize::burn_polygons_u32`: the same GDAL 3.13.3
+//! scanline fill as `rasterize` (pixel centres inside, even-odd over a polygon's rings, later
+//! polygons win), without a raster dataset per burn and with deterministic row-band
+//! parallelism. As `rasterize` does in replace mode (GDAL's `gdal_rasterize`), every part of a
+//! MultiPolygon is burned on its own, in part order, with the feature's value: one
+//! `PolygonRing` per part, its holes as interiors. The burn reaches terrio's pool, so it runs
+//! off the request worker (`terrio_pool::call`).
 use crate::MapError;
 use std::{
     fs::File,
     io::{BufReader, Read},
     path::Path,
 };
-use terrio::ops::rasterize::{Grid, RasterizeOptions, rasterize};
-use wbraster::{DataType, raster::RasterData};
+use terrio::ops::rasterize::{Grid, PolygonRing, burn_polygons_u32};
 use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 fn invalid(message: &str) -> MapError {
@@ -99,19 +106,72 @@ pub fn load(path: &Path, count: usize, multipart: bool) -> Result<Layer, MapErro
     Ok(layer)
 }
 
-pub fn burn(layer: Layer, grid: Grid) -> Result<Vec<u32>, MapError> {
-    let options = RasterizeOptions {
-        attribute: Some("id".into()),
-        grid: Some(grid),
-        data_type: Some(DataType::U32),
-        ..Default::default()
-    };
-    let result = crate::terrio_pool::call(|| rasterize(&[layer], &options))?
-        .map_err(|e| MapError::Invalid(e.to_string()))?;
-    match result.raster.data {
-        RasterData::U32(values) => Ok(values),
-        _ => Err(MapError::Internal("unexpected ownership data type".into())),
+type Part = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
+
+/// The parts (exterior, holes) of one polygonal geometry, in part order.
+fn parts(geometry: &Geometry, out: &mut Vec<Part>) -> Result<(), MapError> {
+    let ring = |r: &wbvector::Ring| r.0.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>();
+    match geometry {
+        Geometry::Polygon {
+            exterior,
+            interiors,
+        } => out.push((ring(exterior), interiors.iter().map(ring).collect())),
+        Geometry::MultiPolygon(polygons) => {
+            for (exterior, interiors) in polygons {
+                out.push((ring(exterior), interiors.iter().map(ring).collect()));
+            }
+        }
+        _ => return Err(invalid("ownership requires polygonal geometry")),
     }
+    Ok(())
+}
+
+/// Burns `layer` (value = the feature's id attribute, cell position + 1; 0 = none) onto `grid`.
+pub fn burn(layer: Layer, grid: Grid) -> Result<Vec<u32>, MapError> {
+    let mut all: Vec<(u32, Part)> = Vec::new();
+    for feature in &layer.features {
+        let value = match feature.attributes.first() {
+            Some(FieldValue::Integer(v)) => u32::try_from(*v)
+                .map_err(|_| MapError::Internal("ownership label outside u32".into()))?,
+            _ => return Err(MapError::Internal("ownership label missing".into())),
+        };
+        let mut found = Vec::new();
+        if let Some(g) = &feature.geometry {
+            parts(g, &mut found)?;
+        }
+        for part in found {
+            // Rings were checked at load (at least four points, closed).
+            if part.0.len() < 3 || part.1.iter().any(|h| h.len() < 3) {
+                return Err(invalid("ownership ring has fewer than three points"));
+            }
+            all.push((value, part));
+        }
+    }
+    let holes: Vec<Vec<&[[f64; 2]]>> = all
+        .iter()
+        .map(|(_, (_, h))| h.iter().map(Vec::as_slice).collect())
+        .collect();
+    let polygons: Vec<PolygonRing<'_>> = all
+        .iter()
+        .zip(&holes)
+        .map(|((value, (exterior, _)), interiors)| PolygonRing {
+            exterior,
+            interiors,
+            value: *value,
+        })
+        .collect();
+    burn_rings(&polygons, &grid)
+}
+
+fn burn_rings(polygons: &[PolygonRing<'_>], grid: &Grid) -> Result<Vec<u32>, MapError> {
+    let n = grid
+        .cols
+        .checked_mul(grid.rows)
+        .ok_or_else(|| invalid("ownership grid overflows"))?;
+    let mut out = vec![0u32; n];
+    crate::terrio_pool::call(|| burn_polygons_u32(polygons, grid, 0, false, &mut out))?
+        .map_err(|e| MapError::Invalid(e.to_string()))?;
+    Ok(out)
 }
 
 /// Physical claims on complete source tiles. Window clipping happens only at
@@ -320,31 +380,19 @@ fn stored_intersections(
     }
 }
 
+/// Burns one ring (value 1) onto `grid`, without building WKB or a vector layer.
 pub fn burn_ring(points: &[[f64; 2]], grid: Grid) -> Result<Vec<u32>, MapError> {
     if points.len() < 3 {
         return Err(invalid("carry polygon needs three points"));
     }
-    let closed = points.first() == points.last();
-    let mut wkb = vec![1];
-    wkb.extend(3_u32.to_le_bytes());
-    wkb.extend(1_u32.to_le_bytes());
-    wkb.extend(((points.len() + usize::from(!closed)) as u32).to_le_bytes());
-    for point in points.iter().chain((!closed).then_some(&points[0])) {
-        for value in point {
-            wkb.extend(value.to_le_bytes());
-        }
-    }
-    let geometry = Geometry::from_wkb(&wkb).map_err(|e| invalid(&e.to_string()))?;
-    let mut layer = Layer::new("carry polygon");
-    layer
-        .schema
-        .add_field(FieldDef::new("id", FieldType::Integer));
-    layer.features.push(Feature {
-        fid: 0,
-        geometry: Some(geometry),
-        attributes: vec![FieldValue::Integer(1)],
-    });
-    burn(layer, grid)
+    burn_rings(
+        &[PolygonRing {
+            exterior: points,
+            interiors: &[],
+            value: 1,
+        }],
+        &grid,
+    )
 }
 
 #[cfg(test)]

@@ -25,6 +25,18 @@
       "sha256": "9b3a76c27bac8f3e0ff2d1f64f65941c50310ae3ff69318cea230bd4a36822c5"
     }
   ],
+  "rstar-0.14.0": [
+    {
+      "path": "licenses/upstream/rstar-0.14.0/LICENSE-APACHE",
+      "url": "https://raw.githubusercontent.com/georust/rstar/8094985a951e62ba6a5e9db4ee2efde2a674f11a/LICENSE-APACHE",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+    },
+    {
+      "path": "licenses/upstream/rstar-0.14.0/LICENSE-MIT",
+      "url": "https://raw.githubusercontent.com/georust/rstar/8094985a951e62ba6a5e9db4ee2efde2a674f11a/LICENSE-MIT",
+      "sha256": "9b3a76c27bac8f3e0ff2d1f64f65941c50310ae3ff69318cea230bd4a36822c5"
+    }
+  ],
   "windows-link-0.2.1": [
     {
       "path": "licenses/upstream/windows-link-0.2.1/license-apache-2.0",
@@ -73,6 +85,14 @@
       "path": "licenses/upstream/wbhdf-0.1.0/UPSTREAM-ATTRIBUTION.txt",
       "url": "https://raw.githubusercontent.com/jblindsay/whitebox_next_gen/9ed3acb4ace2f2ded25ace58cf0157b6d5eacb72/crates/wbhdf/Cargo.toml",
       "sha256": "277f57fcbbdddb1f19c45caf2f4bf808b20b28205df0efd6b091bf35b852a49a"
+    }
+  ],
+  "pulp-wasm-simd-flag-0.1.1": [
+    {
+      "path": "licenses/upstream/pulp-wasm-simd-flag-0.1.1/LICENSE",
+      "url": "https://github.com/sarah-quinones/pulp/blob/main/LICENSE",
+      "sha256": "d64f878c89bd5f1e5ada7e4aad57690b122727cf5229b7b87ea1980c188da1d9",
+      "note": "Workspace companion crate of pulp 0.22.3 (MIT); source archive omits the workspace root LICENSE file. Retained exact LICENSE text from pulp 0.22.3."
     }
   ]
 }

@@ -1,21 +1,25 @@
 //! Native same-CRS north-up GeoTIFF terrain through terrio lazy reads.
 //!
-//! Serial decode guarantee: every terrio `read_window` call requests exactly one TIFF block
-//! (tile or strip) clipped to the image. terrio 0.8 decodes chunks on
-//! `min(terrio pool threads, chunks)` scoped threads (`geotiff::decode_in_threads`, which spawns
-//! only when that is above one); with one chunk the block is decoded on the calling worker, so
-//! the request pool is never multiplied, whatever the size of terrio's own pool (one thread
-//! under the engine's contract, see `terrio_pool`). terrio's block cache is turned off at open
-//! (`terrio_pool::prepare`). Re-verify the guard in terrio's source on any terrio upgrade. The
-//! `debug_assert` in `block_window` only checks this crate's own grid.
+//! Serial decode guarantee: every read requests exactly one TIFF block (tile or strip) clipped
+//! to the image, through `LazyRaster::read_geotiff_samples_into_with_threads(.., 1, ..)` on one
+//! shared `&LazyRaster`. With `max_threads == 1` terrio decodes on the calling worker thread
+//! with one cursor and one scratch buffer and never enters its own pool, so the request pool
+//! is never multiplied, whatever the size of terrio's pool (one thread under the engine's
+//! contract, see `terrio_pool`). Samples land directly in the cache buffer. Sources the
+//! positioned read refuses (`Error::Unsupported`: a codec without positioned decoding,
+//! half-float) and terrains with a mask band use the owned `read_window_with_threads(.., 1)`
+//! path on a small pool of readers, which decodes the same values. terrio's block cache is
+//! turned off at open (`terrio_pool::prepare`). Re-verify the guard in terrio's source on any
+//! terrio upgrade. The `debug_assert` in `block_window` only checks this crate's own grid.
 //!
 //! Size arithmetic is checked: block bytes are computed once at open with checked
 //! multiplication and absurd layouts fail with a typed `unsupported` error instead of panicking.
 use crate::MapError;
 use crate::cache::{CacheStats, TileCache};
+use crate::crs::OutputCrs;
 use crate::model::{CrsIdentity, NodataPolicy, QueryConvention};
 use serde::Serialize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use terrio::{LazyRaster, Window, WindowOptions};
@@ -37,7 +41,12 @@ pub struct NativeTerrain {
     pub policy: NodataPolicy,
     /// Bytes of one full decoded block (checked at open).
     block_bytes: u64,
-    readers: Mutex<Vec<LazyRaster>>,
+    /// One shared reader for positioned reads (`&self`, safe across workers).
+    reader: LazyRaster,
+    /// Whether `reader` serves positioned reads; cleared on the first `Unsupported` refusal.
+    direct: AtomicBool,
+    /// Owned readers for the `read_window` fallback only; empty unless it is used.
+    fallback: Mutex<Vec<LazyRaster>>,
     readers_opened: AtomicU64,
     decode_nanos: AtomicU64,
     pub cache: TileCache,
@@ -58,6 +67,12 @@ pub struct TerrainInfo {
     pub band_count: usize,
     pub crs: terrio::crs::SpatialRef,
     pub crs_wkt_fnv1a64: Option<String>,
+    /// The file's GeoKey tags as stored (`crs_geokeys` of a request in its CRS).
+    pub geokeys: Option<crate::crs::GeoKeys>,
+    pub geokeys_fnv1a64: Option<String>,
+    /// Why the GeoKey tags could not be read (`geokeys` is then null).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub geokeys_error: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -86,6 +101,10 @@ pub enum Hit {
 pub fn inspect(path: &str) -> Result<TerrainInfo, MapError> {
     let r = open_lazy(path)?;
     let block = r.block_size().unwrap_or((0, 0));
+    let (geokeys, geokeys_error) = match crate::crs::read_geokeys(std::path::Path::new(path)) {
+        Ok(keys) => (keys, None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     Ok(TerrainInfo {
         path: path.to_string(),
         geo_transform: r.geo_transform(),
@@ -108,6 +127,9 @@ pub fn inspect(path: &str) -> Result<TerrainInfo, MapError> {
         band_count: r.band_count(),
         crs: r.crs(),
         crs_wkt_fnv1a64: wkt_fnv(&r.crs()),
+        geokeys_fnv1a64: geokeys.as_ref().map(crate::crs::GeoKeys::fnv1a64),
+        geokeys,
+        geokeys_error,
     })
 }
 
@@ -142,6 +164,28 @@ impl NativeTerrain {
         policy: NodataPolicy,
         cache_budget: u64,
     ) -> Result<Self, MapError> {
+        Self::open_crs(
+            path,
+            &OutputCrs::Epsg(expected_epsg),
+            identity,
+            query,
+            policy,
+            cache_budget,
+        )
+    }
+
+    /// [`Self::open`] for a request CRS that is an EPSG code or verbatim GeoKeys
+    /// (see [`crate::crs`]). With GeoKeys, identity `geokeys` requires the
+    /// terrain's own GeoKey tags to equal them exactly; `caller_verified_wkt`
+    /// checks the pin as before; `epsg` is refused (there is no code).
+    pub fn open_crs(
+        path: &str,
+        expected: &OutputCrs,
+        identity: &CrsIdentity,
+        query: QueryConvention,
+        policy: NodataPolicy,
+        cache_budget: u64,
+    ) -> Result<Self, MapError> {
         let r = open_lazy(path)?;
         if r.band_count() != 1 {
             return Err(MapError::Unsupported(format!(
@@ -167,8 +211,62 @@ impl NativeTerrain {
             )));
         }
         let crs = r.crs();
+        let expected_epsg = match expected {
+            OutputCrs::Epsg(code) => *code,
+            OutputCrs::GeoKeys(keys) => {
+                let label = match identity {
+                    CrsIdentity::Geokeys => {
+                        let own = crate::crs::read_geokeys(std::path::Path::new(path))?;
+                        if own.as_ref() != Some(&**keys) {
+                            return Err(MapError::Unsupported(format!(
+                                "{path}: terrain GeoKey tags {} differ from crs_geokeys {}",
+                                own.map_or("(none)".into(), |k| k.fnv1a64()),
+                                keys.fnv1a64()
+                            )));
+                        }
+                        "terrain_geokeys_verbatim"
+                    }
+                    CrsIdentity::CallerVerifiedWkt { fnv1a64 } => {
+                        check_wkt_pin(path, &crs, fnv1a64)?;
+                        "caller_verified_wkt_fnv1a64"
+                    }
+                    CrsIdentity::Untagged => {
+                        let own = crate::crs::read_geokeys(std::path::Path::new(path))?;
+                        if own.is_some() || !crs.is_unknown() {
+                            return Err(MapError::Unsupported(format!(
+                                "{path}: crs_identity untagged, but the terrain carries a CRS; use geokeys or caller_verified_wkt"
+                            )));
+                        }
+                        "untagged_caller_declared_geokeys"
+                    }
+                    CrsIdentity::Epsg => {
+                        return Err(MapError::Invalid(
+                            "crs_identity epsg needs an EPSG code; with crs_geokeys use geokeys or caller_verified_wkt".into(),
+                        ));
+                    }
+                };
+                return Self::finish_open(
+                    r,
+                    path,
+                    0,
+                    label,
+                    crs,
+                    None,
+                    query,
+                    policy,
+                    cache_budget,
+                );
+            }
+        };
         let mut crs_epsg_match = None;
         let crs_identity = match (crs.epsg, identity) {
+            // The caller has verified that this source's pixels lie on the
+            // session's grid although terrio names another EPSG code (RAS
+            // Mapper draws such a terrain source without reprojecting it).
+            (Some(e), CrsIdentity::CallerVerifiedWkt { fnv1a64 }) if e != expected_epsg => {
+                check_wkt_pin(path, &crs, fnv1a64)?;
+                "caller_verified_wkt_fnv1a64_over_terrio_epsg"
+            }
             (Some(e), _) if e != expected_epsg => {
                 return Err(MapError::Unsupported(format!(
                     "{path}: terrain EPSG:{e} differs from session EPSG:{expected_epsg}; no reprojection is performed"
@@ -201,7 +299,40 @@ impl NativeTerrain {
                 check_wkt_pin(path, &crs, fnv1a64)?;
                 "caller_verified_wkt_fnv1a64"
             }
+            (_, CrsIdentity::Geokeys | CrsIdentity::Untagged) => {
+                return Err(MapError::Invalid(
+                    "crs_identity geokeys and untagged need crs_geokeys (a method that advertises crs_any)"
+                        .into(),
+                ));
+            }
         };
+        Self::finish_open(
+            r,
+            path,
+            expected_epsg,
+            crs_identity,
+            crs,
+            crs_epsg_match,
+            query,
+            policy,
+            cache_budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_open(
+        r: LazyRaster,
+        path: &str,
+        expected_epsg: u32,
+        crs_identity: &'static str,
+        crs: terrio::crs::SpatialRef,
+        crs_epsg_match: Option<crate::crs_match::EpsgParameterMatch>,
+        query: QueryConvention,
+        policy: NodataPolicy,
+        cache_budget: u64,
+    ) -> Result<Self, MapError> {
+        // Checked north-up by `open_crs`.
+        let gt = r.geo_transform();
         let block = r
             .block_size()
             .filter(|b| b.0 > 0 && b.1 > 0)
@@ -221,6 +352,21 @@ impl NativeTerrain {
                 ))
             })?;
         let nodata = r.nodata();
+        // Every sentinel comparison is made in the band's float32 storage type with the
+        // declared value cast to float32. terrio's band-typed value must be that same
+        // number; a differing declaration (for example from a sidecar) is refused, not guessed.
+        let band_nodata = r.band_nodata_f32(1, None);
+        let same = match (band_nodata, nodata) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.to_bits() == (b as f32).to_bits() || (a.is_nan() && b.is_nan()),
+            _ => false,
+        };
+        if !same {
+            return Err(MapError::Unsupported(format!(
+                "{path}: band NoData {band_nodata:?} differs from the declared tag {nodata:?}"
+            )));
+        }
+        let direct = !r.has_mask();
         // terrio's pool starts here, on the opening thread and without a payload
         // read, and its block cache stays off (see `terrio_pool`). Block reads are
         // single chunks, decoded on the reading worker.
@@ -239,7 +385,9 @@ impl NativeTerrain {
             query,
             policy,
             block_bytes,
-            readers: Mutex::new(vec![r]),
+            reader: r,
+            direct: AtomicBool::new(direct),
+            fallback: Mutex::new(Vec::new()),
             readers_opened: AtomicU64::new(1),
             decode_nanos: AtomicU64::new(0),
             cache: TileCache::new(cache_budget),
@@ -268,10 +416,19 @@ impl NativeTerrain {
         self.block_bytes
     }
 
+    /// Maximum number of concurrent tile loads that can fit inside this
+    /// terrain's tile cache without overflowing pinned capacity.
+    pub(crate) fn read_concurrency(&self, threads: usize) -> usize {
+        let by_cache = (self.cache.budget() / self.block_bytes.max(1)).max(1) as usize;
+        by_cache.min(threads.max(1))
+    }
+
     /// Estimated transient bytes of one concurrent block decode, outside the cache budget:
-    /// terrio window buffer, tiff decoded chunk, compressed chunk (assumed <= decoded size) and
-    /// the `Arc<[f32]>` copy (4 x block bytes), plus terrio's per-read copies of the full chunk
-    /// offset and byte-count tables (16 bytes per chunk). From source reading; not measured.
+    /// the destination buffer, terrio's decode scratch, the compressed chunk (assumed <= decoded
+    /// size) and the `Arc<[f32]>` copy (4 x block bytes), plus the full chunk offset and
+    /// byte-count tables (16 bytes per chunk). With the positioned read the tables are cached
+    /// once per level rather than copied per read, so this stays an upper bound that also
+    /// covers the `read_window` fallback. From source reading; not measured.
     pub fn decoder_transient_bytes_per_load(&self) -> u64 {
         let (bx, by) = self.blocks();
         let tables = (bx as u64).saturating_mul(by as u64).saturating_mul(16);
@@ -288,7 +445,48 @@ impl NativeTerrain {
     }
 
     fn decode(&self, w: Window) -> Result<Vec<f32>, MapError> {
-        let reader = self.readers.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let start = Instant::now();
+        let values = if self.direct.load(Ordering::Relaxed) {
+            let mut values = vec![0f32; w.width * w.height];
+            match self
+                .reader
+                .read_geotiff_samples_into_with_threads(w, 1, None, 1, &mut values)
+            {
+                Ok(()) => values,
+                Err(terrio::Error::Unsupported(_)) => {
+                    self.direct.store(false, Ordering::Relaxed);
+                    self.decode_owned(w)?
+                }
+                Err(e) => {
+                    return Err(MapError::Terrain(format!(
+                        "{}: block read {:?}: {e}",
+                        self.path,
+                        (w.x, w.y)
+                    )));
+                }
+            }
+        } else {
+            self.decode_owned(w)?
+        };
+        self.decode_nanos
+            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        if values.len() != w.width * w.height {
+            return Err(MapError::Terrain(format!(
+                "block has {} values, expected {}",
+                values.len(),
+                w.width * w.height
+            )));
+        }
+        Ok(values)
+    }
+
+    /// The owned `read_window` path, for sources the positioned read does not serve.
+    fn decode_owned(&self, w: Window) -> Result<Vec<f32>, MapError> {
+        let reader = self
+            .fallback
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pop();
         let mut reader = match reader {
             Some(r) => r,
             None => {
@@ -296,18 +494,17 @@ impl NativeTerrain {
                 open_lazy(&self.path)?
             }
         };
-        let start = Instant::now();
         let options = WindowOptions {
             bands: vec![1],
             overview: None,
         };
-        let ds = reader.read_window(w, &options).map_err(|e| {
-            MapError::Terrain(format!("{}: block read {:?}: {e}", self.path, (w.x, w.y)))
-        })?;
-        self.decode_nanos
-            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let ds = reader
+            .read_window_with_threads(w, &options, 1)
+            .map_err(|e| {
+                MapError::Terrain(format!("{}: block read {:?}: {e}", self.path, (w.x, w.y)))
+            })?;
         // Return the reader only after a successful read.
-        self.readers
+        self.fallback
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(reader);
@@ -316,13 +513,6 @@ impl NativeTerrain {
                 "terrio returned non-float32 block".into(),
             ));
         };
-        if values.len() != w.width * w.height {
-            return Err(MapError::Terrain(format!(
-                "block has {} values, expected {}",
-                values.len(),
-                w.width * w.height
-            )));
-        }
         Ok(values)
     }
 
@@ -438,5 +628,75 @@ mod tests {
         assert_eq!(nodata_f32_exact(Some(f64::NEG_INFINITY)), Some(true));
         assert_eq!(nodata_f32_exact(Some(-3.4028234663852886e38)), Some(true));
         assert_eq!(nodata_f32_exact(Some(-3.40282e38)), Some(false));
+    }
+
+    /// The positioned read and the owned `read_window` fallback decode the same blocks, so a
+    /// source that only the fallback serves yields the same values, and a terrain keeps
+    /// working after the first `Unsupported` refusal switches it over.
+    #[test]
+    fn positioned_and_owned_block_reads_agree() {
+        use crate::effective_terrain::{Effective, Grid, NODATA, write_geotiff};
+        let (width, height) = (300usize, 270usize);
+        let values: Vec<f32> = (0..width * height)
+            .map(|i| match i % 11 {
+                0 => NODATA,
+                1 => f32::NAN,
+                k => i as f32 * 0.125 + k as f32,
+            })
+            .collect();
+        let dir =
+            std::env::temp_dir().join(format!("fast-map-terrain-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("terrain.tif");
+        let grid = Grid {
+            origin_x: 100.0,
+            origin_y: 900.0,
+            cell_size: 2.0,
+            width,
+            height,
+        };
+        let effective = Effective {
+            grid,
+            values: values.clone(),
+            report: serde_json::Value::Null,
+        };
+        write_geotiff(&path, effective, 26915).unwrap();
+        let open = || {
+            NativeTerrain::open(
+                path.to_str().unwrap(),
+                26915,
+                &CrsIdentity::Epsg,
+                QueryConvention::PixelCenter,
+                NodataPolicy::Dry,
+                64 << 20,
+            )
+            .unwrap()
+        };
+        let direct = open();
+        let owned = open();
+        owned.direct.store(false, Ordering::Relaxed);
+        let (bx, by) = direct.blocks();
+        assert!(bx * by > 1);
+        for y in 0..by {
+            for x in 0..bx {
+                let a = direct.get_block(x, y).unwrap();
+                let b = owned.get_block(x, y).unwrap();
+                let w = direct.block_window(x, y);
+                assert_eq!(a.len(), w.width * w.height);
+                assert!(
+                    a.iter()
+                        .zip(b.iter())
+                        .all(|(p, q)| p.to_bits() == q.to_bits())
+                );
+                for r in 0..w.height {
+                    let row = &values[(w.y + r) * width + w.x..][..w.width];
+                    let got = &a[r * w.width..][..w.width];
+                    assert!(row.iter().zip(got).all(|(p, q)| p.to_bits() == q.to_bits()));
+                }
+            }
+        }
+        assert_eq!(direct.stats().readers_opened, 1, "one shared reader");
+        assert!(owned.stats().readers_opened >= 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

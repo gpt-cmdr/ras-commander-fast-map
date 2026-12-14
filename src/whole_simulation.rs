@@ -60,6 +60,12 @@ pub struct Request {
     /// Deliver products even when unqualified cases are present (still reported).
     #[serde(default)]
     pub allow_unqualified: bool,
+    /// Optional execution backend (`"cpu"` default, `"auto"`, `"gpu"`, `"gpu_strict"`).
+    #[serde(default)]
+    pub accelerator: crate::gpu::Accelerator,
+    /// Optional explicit GPU memory ceiling in bytes (also bounded by `max_working_bytes` on UMA).
+    #[serde(default)]
+    pub gpu_budget_bytes: Option<u64>,
 }
 
 /// Default: arrival time and percent inundated. Duration is requested
@@ -73,7 +79,8 @@ pub fn method_record() -> Value {
         "method_id": METHOD_ID,
         "render": "horizontal-cell-constant/2 per stored output time; physical 2D cells and optional storage-area level pools",
         "storage_area_surfaces": crate::storage_area::METHOD_ID,
-        "storage_area_products": ["arrival_time", "percent_inundated"],
+        "storage_area_products": ["arrival_time", "duration", "percent_inundated"],
+        "storage_area_duration": "the cells' recession rule over the storage area's level-pool series (the area's water surface per output time), without the cell gate",
         "storage_area_requires_2d": true,
         "storage_area_wet": "rendered pool depth > threshold (float32, strict); no cell gate",
         "wet": "rendered depth valid and depth > threshold (float32, strict)",
@@ -89,18 +96,30 @@ pub fn method_record() -> Value {
         "qualified": "native HEC-RAS 7.0.1 horizontal and sloping stored maps, Davis p02 (217 times) and BaldEagleCrkMulti2D bridges p05 (433 times), threshold 0.5 ft; arrival_time, duration and percent_inundated",
         "unqualified_refused": ["irregular_intervals"],
         "reported": ["initially_wet_pixels", "multiple_period_pixels", "threshold_equal_samples"],
-        "duration_memory": "per cell: its local extrema (8 bytes each), admitted against max_working_bytes as they are found",
-        "not_implemented": "sloping rendering; recession product; subinterval interpolation; duration with storage areas; storage-only models"
+        "duration_memory": "per cell and per storage area: its local extrema (8 bytes each), admitted against max_working_bytes as they are found",
+        "not_implemented": "sloping rendering; recession product; subinterval interpolation; storage-only models"
     })
 }
 
-#[derive(Clone, Copy)]
-struct Acc {
-    first: u32,
-    last: u32,
-    count: u32,
-    wet: bool,
-    periods: u8,
+/// Structure-of-arrays per-mapped-pixel accumulators (16 bytes/pixel, SIMD-aligned).
+/// `state` packs `wet: bool` in bit 0 and `periods: u8` (saturating at 255) in bits 1..9.
+#[derive(Default)]
+struct SoaAcc {
+    first: Vec<u32>,
+    last: Vec<u32>,
+    count: Vec<u32>,
+    state: Vec<u32>,
+}
+
+impl SoaAcc {
+    fn new(len: usize) -> Self {
+        Self {
+            first: vec![NEVER; len],
+            last: vec![NEVER; len],
+            count: vec![0; len],
+            state: vec![0; len],
+        }
+    }
 }
 
 const NEVER: u32 = u32::MAX;
@@ -143,8 +162,15 @@ impl Extrema {
         self.previous = value;
         (self.points.capacity() - before) * std::mem::size_of::<(u32, f32)>()
     }
-    fn close(&mut self, last: u32) {
+    /// Appends the closing end; returns the bytes its growth used beyond the
+    /// per-series floor (two ends, 16 bytes), which the plan reserves outside
+    /// `extrema_budget`. `profile` charges every earlier growth.
+    fn close(&mut self, last: u32) -> u64 {
+        let before = self.points.capacity();
+        self.points.reserve_exact(1);
         self.points.push((last, self.previous));
+        let grown = (self.points.capacity() - before) * std::mem::size_of::<(u32, f32)>();
+        (grown as u64).saturating_sub(16)
     }
 }
 
@@ -211,18 +237,23 @@ fn recession(
     Ok(None)
 }
 
-/// Per mapped pixel: cell and ground, for the duration recession search.
+/// Per mapped pixel: cell (or storage area) and ground, for the duration
+/// recession search.
 struct Recession<'a> {
     extrema: &'a [Extrema],
     source: &'a [u32],
     ground: &'a [f32],
     gate: &'a [f32],
     threshold: f32,
+    /// Per storage area: its water-surface extrema; pixels at or after
+    /// `storage_start` are level-pool pixels whose source is the area.
+    storage_extrema: &'a [Extrema],
+    storage_start: usize,
 }
 
 /// Scatters compact accumulators (window pixel `index[k]`) to window products.
 fn finish(
-    acc: &[Acc],
+    acc: &SoaAcc,
     index: &[usize],
     window: usize,
     times: &[f64],
@@ -237,48 +268,39 @@ fn finish(
         initially_wet: 0,
         multiple_periods: 0,
     };
-    for (k, (a, &i)) in acc.iter().zip(index).enumerate() {
-        if a.count == 0 {
+    for (k, &i) in index.iter().enumerate() {
+        let count = acc.count[k];
+        if count == 0 {
             continue;
         }
+        let first_idx = acc.first[k];
+        let periods = acc.state[k] >> crate::simd::STATE_PERIOD_SHIFT;
         out.wet_pixels += 1;
-        out.initially_wet += u64::from(a.first == 0);
-        out.multiple_periods += u64::from(a.periods > 1);
-        let first = times[a.first as usize] as f32;
+        out.initially_wet += u64::from(first_idx == 0);
+        out.multiple_periods += u64::from(periods > 1);
+        let first = times[first_idx as usize] as f32;
         out.arrival[i] = first;
         if let Some(r) = duration {
-            let cell = r.source[k] as usize;
-            let (ground, gate, threshold) = (r.ground[k], r.gate[cell], r.threshold);
+            let source = r.source[k] as usize;
+            let (ground, threshold) = (r.ground[k], r.threshold);
+            // A level pool has no cell gate: the pixel is wet exactly when its
+            // rendered pool depth exceeds the threshold, as in `profile`.
+            let (points, gate) = if k >= r.storage_start {
+                (&r.storage_extrema[source].points, f32::NEG_INFINITY)
+            } else {
+                (&r.extrema[source].points, r.gate[source])
+            };
             let wet_at = |value: f32| {
                 value > gate
                     && matches!(horizontal::plot(value, ground), Ok(Some(d)) if d > threshold)
             };
-            if let Some(end) =
-                recession(&r.extrema[cell].points, a.last, ground, threshold, wet_at)?
-            {
+            if let Some(end) = recession(points, acc.last[k], ground, threshold, wet_at)? {
                 out.duration[i] = times[end as usize] as f32 - first;
             }
         }
-        out.percent[i] = (100.0 * f64::from(a.count) / n) as f32;
+        out.percent[i] = (100.0 * f64::from(count) / n) as f32;
     }
     Ok(out)
-}
-
-#[inline]
-fn step(a: &mut Acc, position: u32, depth: Option<f32>, threshold: f32) -> u64 {
-    let wet = depth.is_some_and(|d| d > threshold);
-    if wet {
-        if a.first == NEVER {
-            a.first = position;
-        }
-        if !a.wet {
-            a.periods = a.periods.saturating_add(1);
-        }
-        a.last = position;
-        a.count += 1;
-    }
-    a.wet = wet;
-    u64::from(depth == Some(threshold))
 }
 
 /// Mapped pixels only (2D-owned or storage-area pixels with terrain); every
@@ -292,17 +314,72 @@ struct Accumulator {
     /// 2D cell position, or storage-area position for entries at or after `storage_start`.
     source: Vec<u32>,
     ground: Vec<f32>,
-    acc: Vec<Acc>,
+    acc: SoaAcc,
     /// First accumulator of a storage-area (level-pool) pixel.
     storage_start: usize,
     equal: u64,
     /// Per 2D cell water-surface extrema, kept only for duration.
     extrema: Option<Vec<Extrema>>,
+    /// Per storage area water-surface extrema, kept only for duration.
+    storage_extrema: Vec<Extrema>,
     /// Bytes the extrema may still use (duration only).
     extrema_budget: u64,
+    accelerator: crate::gpu::Accelerator,
+    gpu_budget_requested: Option<u64>,
+    max_working_bytes: u64,
+    base_cpu_bytes: u64,
+    horizontal_cpu_bytes: u64,
+    window_pixels: usize,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    gpu_admitted: bool,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    gpu_budget: u64,
+    gpu_fallback: Option<String>,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    n_cells: usize,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    n_storage: usize,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    n_times: usize,
+    gpu_telemetry: Option<crate::gpu::GpuTelemetry>,
+    #[cfg(feature = "gpu")]
+    gpu_session: Option<crate::gpu::WholeSimSession>,
 }
 
 impl horizontal::Consumer for Accumulator {
+    fn admit_horizontal_plan(&mut self, horizontal_cpu_bytes: u64) -> Result<(), MapError> {
+        self.horizontal_cpu_bytes = horizontal_cpu_bytes;
+        if self.accelerator.is_cpu_only() {
+            return Ok(());
+        }
+        // Validate adapter availability, binding limit for per-step tables, and
+        // minimum budget before reading terrain; exact mapped-pixel buffer
+        // admission runs in `prepare` once `owner` is burned.
+        let stride = (self.n_cells + self.n_storage).max(1) as u64;
+        let gate_bytes = (self.n_cells.max(1) as u64).saturating_mul(4);
+        let one_step_bytes = stride.saturating_mul(4);
+        let min_gpu_bytes = gate_bytes
+            .saturating_add(
+                stride
+                    .saturating_mul(self.n_times.min(32) as u64)
+                    .saturating_mul(4),
+            )
+            .saturating_add(65536);
+        let (admitted, budget, fallback) = crate::gpu::admit_budget_with_binding(
+            self.accelerator,
+            self.gpu_budget_requested,
+            self.max_working_bytes,
+            self.base_cpu_bytes.saturating_add(horizontal_cpu_bytes),
+            min_gpu_bytes,
+            gate_bytes.max(one_step_bytes),
+            self.window_pixels >= 16_384 && self.n_times >= 16,
+        )?;
+        self.gpu_admitted = admitted;
+        self.gpu_budget = budget;
+        self.gpu_fallback = fallback;
+        Ok(())
+    }
+
     fn prepare(
         &mut self,
         owner: &[u32],
@@ -331,16 +408,50 @@ impl horizontal::Consumer for Accumulator {
                 }
             }
         }
-        self.acc = vec![
-            Acc {
-                first: NEVER,
-                last: NEVER,
-                count: 0,
-                wet: false,
-                periods: 0,
-            };
-            self.index.len()
-        ];
+        #[cfg(feature = "gpu")]
+        if self.gpu_admitted && !self.index.is_empty() {
+            let stride = (self.n_cells + self.n_storage).max(1) as u64;
+            let gate_bytes = (self.n_cells.max(1) as u64).saturating_mul(4);
+            let one_step_bytes = stride.saturating_mul(4);
+            let exact_gpu_bytes = (self.index.len() as u64)
+                .saturating_mul(24)
+                .saturating_add(gate_bytes)
+                .saturating_add(
+                    stride
+                        .saturating_mul(self.n_times.min(32) as u64)
+                        .saturating_mul(4),
+                )
+                .saturating_add(65536);
+            let (admitted, budget, fallback) = crate::gpu::admit_budget_with_binding(
+                self.accelerator,
+                self.gpu_budget_requested,
+                self.max_working_bytes,
+                self.base_cpu_bytes
+                    .saturating_add(self.horizontal_cpu_bytes),
+                exact_gpu_bytes,
+                gate_bytes.max(one_step_bytes),
+                self.index.len() >= 16_384 && self.n_times >= 16,
+            )?;
+            self.gpu_admitted = admitted;
+            self.gpu_budget = budget;
+            self.gpu_fallback = fallback;
+            if admitted {
+                self.gpu_session = Some(crate::gpu::WholeSimSession::new(
+                    self.accelerator,
+                    self.gpu_budget,
+                    &self.source,
+                    &self.ground,
+                    &self.gate,
+                    self.storage_start,
+                    self.n_cells,
+                    self.n_storage,
+                    self.threshold,
+                    self.n_times,
+                )?);
+                return Ok(());
+            }
+        }
+        self.acc = SoaAcc::new(self.index.len());
         Ok(())
     }
 
@@ -356,7 +467,7 @@ impl horizontal::Consumer for Accumulator {
                 "storage-area profile values missing".into(),
             ));
         }
-        let position = position as u32;
+        let position_u32 = position as u32;
         if let Some(extrema) = &mut self.extrema {
             if extrema.len() != values.len() {
                 return Err(MapError::Internal("extrema cell count".into()));
@@ -364,37 +475,91 @@ impl horizontal::Consumer for Accumulator {
             let added: usize = extrema
                 .par_iter_mut()
                 .zip(values.par_iter())
-                .map(|(e, &v)| e.push(position, v))
+                .map(|(e, &v)| e.push(position_u32, v))
                 .sum();
-            self.extrema_budget =
-                self.extrema_budget
-                    .checked_sub(added as u64)
-                    .ok_or_else(|| {
-                        MapError::Budget("duration extrema exceed max_working_bytes".into())
-                    })?;
+            // Storage areas' level-pool series, by the same rule.
+            let added_storage: usize = match storage {
+                Some(levels) if !self.storage_extrema.is_empty() => {
+                    if levels.len() != self.storage_extrema.len() {
+                        return Err(MapError::Internal("extrema storage-area count".into()));
+                    }
+                    self.storage_extrema
+                        .iter_mut()
+                        .zip(levels)
+                        .map(|(e, &v)| e.push(position_u32, v))
+                        .sum()
+                }
+                _ => 0,
+            };
+            self.extrema_budget = self
+                .extrema_budget
+                .checked_sub((added + added_storage) as u64)
+                .ok_or_else(|| {
+                    MapError::Budget("duration extrema exceed max_working_bytes".into())
+                })?;
         }
-        self.equal += self
-            .acc
-            .par_iter_mut()
-            .enumerate()
-            .zip(self.source.par_iter())
-            .zip(self.ground.par_iter())
-            .map(|(((k, a), &source), &g)| -> Result<u64, MapError> {
-                if k >= start {
-                    // Level pool: the storage area's WSE, with no cell gate.
-                    let value = storage.map_or(f32::NAN, |s| s[source as usize]);
-                    return Ok(step(a, position, horizontal::plot(value, g)?, threshold));
-                }
-                let value = values[source as usize];
-                // Fails the thresholded cell gate: never wet at this time.
-                let passes = value > gate[source as usize];
-                if !passes {
-                    a.wet = false;
-                    return Ok(0);
-                }
-                Ok(step(a, position, horizontal::plot(value, g)?, threshold))
-            })
-            .try_reduce(|| 0, |x, y| Ok(x + y))?;
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = self.gpu_session.as_mut() {
+            return gpu.push_profile(position, values, storage);
+        }
+        let position = position_u32;
+        const CHUNK: usize = 32768;
+        if start > 0 {
+            let eq_2d = self.acc.first[..start]
+                .par_chunks_mut(CHUNK)
+                .zip(self.acc.last[..start].par_chunks_mut(CHUNK))
+                .zip(self.acc.count[..start].par_chunks_mut(CHUNK))
+                .zip(self.acc.state[..start].par_chunks_mut(CHUNK))
+                .zip(self.source[..start].par_chunks(CHUNK))
+                .zip(self.ground[..start].par_chunks(CHUNK))
+                .map(|(((((f, l), c), s), src), g)| {
+                    crate::simd::whole_sim_step_2d_chunk(
+                        src, g, values, gate, position, threshold, f, l, c, s,
+                    )
+                })
+                .try_reduce(|| 0_u64, |x, y| Ok(x + y))?;
+            self.equal += eq_2d;
+        }
+        if start < self.index.len() {
+            let levels = storage
+                .ok_or_else(|| MapError::Internal("storage-area profile values missing".into()))?;
+            let eq_sa = self.acc.first[start..]
+                .par_chunks_mut(CHUNK)
+                .zip(self.acc.last[start..].par_chunks_mut(CHUNK))
+                .zip(self.acc.count[start..].par_chunks_mut(CHUNK))
+                .zip(self.acc.state[start..].par_chunks_mut(CHUNK))
+                .zip(self.source[start..].par_chunks(CHUNK))
+                .zip(self.ground[start..].par_chunks(CHUNK))
+                .map(|(((((f, l), c), s), src), g)| {
+                    crate::simd::whole_sim_step_storage_chunk(
+                        src, g, levels, position, threshold, f, l, c, s,
+                    )
+                })
+                .try_reduce(|| 0_u64, |x, y| Ok(x + y))?;
+            self.equal += eq_sa;
+        }
+        Ok(())
+    }
+
+    fn finish_profiles(&mut self) -> Result<(), MapError> {
+        #[cfg(feature = "gpu")]
+        if let Some(gpu) = self.gpu_session.take() {
+            let out = gpu.finish()?;
+            self.acc = SoaAcc {
+                first: out.first,
+                last: out.last,
+                count: out.count,
+                state: out.state,
+            };
+            self.equal = out.equal;
+            self.gpu_telemetry = Some(out.telemetry);
+        }
+        if !self.accelerator.is_cpu_only() && self.gpu_telemetry.is_none() {
+            self.gpu_telemetry = Some(crate::gpu::GpuTelemetry::cpu(
+                self.accelerator,
+                self.gpu_fallback.clone(),
+            ));
+        }
         Ok(())
     }
 }
@@ -406,6 +571,190 @@ fn regular(times: &[f64]) -> bool {
             .windows(2)
             .all(|w| ((w[1] - w[0]) - step).abs() <= 1e-6)
     }
+}
+
+/// Resident-window whole-simulation output returned to [`crate::plan_bundle`].
+pub(crate) struct ResidentResult {
+    pub arrival: Vec<f32>,
+    pub duration: Vec<f32>,
+    pub percent: Vec<f32>,
+    pub wet_pixels: u64,
+    pub initially_wet: u64,
+    pub multiple_periods: u64,
+    pub equal_samples: u64,
+    pub irregular_intervals: bool,
+    pub gpu_telemetry: Option<crate::gpu::GpuTelemetry>,
+    pub product_seconds: f64,
+}
+
+/// Evaluate whole-simulation products (`arrival_time`, `duration`, `percent_inundated`)
+/// directly on already-resident `owner`, `ground`, and optional `storage` without
+/// re-opening terrain or re-rasterizing ownership. Preserves `0 ULP` parity with [`run`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_resident<F>(
+    owner: &[u32],
+    ground: &[f32],
+    storage: Option<&crate::storage_area::StorageAreaPixels>,
+    cell_minimum: &[f32],
+    times_hours: &[f64],
+    threshold: f32,
+    products: &[String],
+    max_working_bytes: u64,
+    cpu_planned_bytes: u64,
+    accelerator: crate::gpu::Accelerator,
+    gpu_budget_bytes: Option<u64>,
+    pool: &rayon::ThreadPool,
+    mut read_profile: F,
+) -> Result<ResidentResult, MapError>
+where
+    F: FnMut(usize) -> Result<(Vec<f32>, Option<Vec<f32>>), MapError>,
+{
+    use crate::horizontal::Consumer;
+
+    let n = times_hours.len();
+    let count = owner.len();
+    if n == 0
+        || n >= u32::MAX as usize
+        || times_hours.iter().any(|t| !t.is_finite())
+        || times_hours.windows(2).any(|w| w[1] <= w[0])
+        || !threshold.is_finite()
+        || threshold < 0.0
+    {
+        return Err(MapError::Invalid(
+            "whole-simulation times (finite, strictly increasing) or threshold invalid".into(),
+        ));
+    }
+    if cell_minimum.iter().any(|m| !m.is_finite()) {
+        return Err(MapError::Invalid(
+            "cell minimum elevations must be finite".into(),
+        ));
+    }
+    let duration = products.iter().any(|p| p == "duration");
+    let n_cells = cell_minimum.len();
+    let n_storage = storage.map_or(0, |s| s.count);
+    let own = (count as u64)
+        .checked_mul(44)
+        .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
+    let remaining = max_working_bytes
+        .checked_sub(cpu_planned_bytes.saturating_add(own))
+        .ok_or_else(|| MapError::Budget("whole-simulation accumulators exceed budget".into()))?;
+    let series = (n_cells as u64)
+        .checked_add(n_storage as u64)
+        .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
+    let (reserve, extrema_budget) = if duration {
+        let per_cell = std::mem::size_of::<Extrema>() as u64;
+        let floor = series
+            .checked_mul(per_cell + 16)
+            .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
+        let worst = series
+            .checked_mul(per_cell + 8 * n as u64)
+            .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
+        let reserve = worst.min(remaining / 2);
+        if reserve < floor {
+            return Err(MapError::Budget("duration extrema exceed budget".into()));
+        }
+        (reserve, reserve - floor)
+    } else {
+        (0, 0)
+    };
+    let stride = (n_cells + n_storage).max(1) as u64;
+    let gate_bytes = (n_cells.max(1) as u64).saturating_mul(4);
+    let one_step_bytes = stride.saturating_mul(4);
+    let gpu_est_bytes = (count as u64)
+        .saturating_mul(24)
+        .saturating_add(gate_bytes)
+        .saturating_add(stride.saturating_mul(n.min(32) as u64).saturating_mul(4))
+        .saturating_add(65536);
+    let total_cpu_plan = cpu_planned_bytes
+        .saturating_add(own)
+        .saturating_add(reserve);
+    let (gpu_admitted, gpu_budget, gpu_fallback) = if !accelerator.is_cpu_only() {
+        crate::gpu::admit_budget_with_binding(
+            accelerator,
+            gpu_budget_bytes,
+            max_working_bytes,
+            total_cpu_plan,
+            gpu_est_bytes,
+            gate_bytes.max(one_step_bytes),
+            count >= 16_384 && n >= 16,
+        )?
+    } else {
+        (false, 0, None)
+    };
+    let mut accumulator = Accumulator {
+        threshold,
+        gate: cell_minimum.iter().map(|m| m + threshold).collect(),
+        extrema: duration.then(|| vec![Extrema::default(); n_cells]),
+        storage_extrema: if duration {
+            vec![Extrema::default(); n_storage]
+        } else {
+            Vec::new()
+        },
+        extrema_budget,
+        accelerator,
+        gpu_admitted,
+        gpu_budget,
+        gpu_fallback,
+        n_cells,
+        n_storage,
+        n_times: n,
+        ..Default::default()
+    };
+    pool.install(|| accumulator.prepare(owner, ground, storage))?;
+    for position in 0..n {
+        let (values, pools) = read_profile(position)?;
+        if values.len() != n_cells {
+            return Err(MapError::Invalid(
+                "whole-simulation cell value count mismatch".into(),
+            ));
+        }
+        pool.install(|| accumulator.profile(position, &values, pools.as_deref()))?;
+    }
+    pool.install(|| accumulator.finish_profiles())?;
+
+    let tick = Instant::now();
+    if let Some(extrema) = &mut accumulator.extrema {
+        let last = (n - 1) as u32;
+        let excess: u64 = pool
+            .install(|| extrema.par_iter_mut().map(|e| e.close(last)).sum::<u64>())
+            + accumulator
+                .storage_extrema
+                .iter_mut()
+                .map(|e| e.close(last))
+                .sum::<u64>();
+        accumulator.extrema_budget = accumulator
+            .extrema_budget
+            .checked_sub(excess)
+            .ok_or_else(|| MapError::Budget("duration extrema exceed max_working_bytes".into()))?;
+    }
+    let recession_inputs = accumulator.extrema.as_deref().map(|extrema| Recession {
+        extrema,
+        source: &accumulator.source,
+        ground: &accumulator.ground,
+        gate: &accumulator.gate,
+        threshold: accumulator.threshold,
+        storage_extrema: &accumulator.storage_extrema,
+        storage_start: accumulator.storage_start,
+    });
+    let result = finish(
+        &accumulator.acc,
+        &accumulator.index,
+        count,
+        times_hours,
+        recession_inputs.as_ref(),
+    )?;
+    Ok(ResidentResult {
+        arrival: result.arrival,
+        duration: result.duration,
+        percent: result.percent,
+        wet_pixels: result.wet_pixels,
+        initially_wet: result.initially_wet,
+        multiple_periods: result.multiple_periods,
+        equal_samples: accumulator.equal,
+        irregular_intervals: !regular(times_hours),
+        gpu_telemetry: accumulator.gpu_telemetry,
+        product_seconds: tick.elapsed().as_secs_f64(),
+    })
 }
 
 pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
@@ -443,13 +792,6 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
         ));
     }
     let duration = products.iter().any(|p| p == "duration");
-    // The recession search indexes cells; level-pool pixels carry storage-area
-    // labels, not cell positions, so duration is not defined for them yet.
-    if duration && h.storage_areas_file.is_some() {
-        return Err(MapError::Invalid(
-            "duration with storage-area surfaces is not implemented".into(),
-        ));
-    }
     let [_, _, width, height] = h.window;
     let count = width
         .checked_mul(height)
@@ -482,12 +824,16 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
     // the two ends); they are admitted out of the same budget as they grow.
     // Reserve: the worst case (every time an extremum), capped at half the
     // remaining budget; the per-cell floor (two ends) must fit.
+    // Storage areas (duration with level pools) keep one series each, too.
+    let series = (h.cell_count as u64)
+        .checked_add(h.storage_area_count as u64)
+        .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
     let (reserve, extrema_budget) = if duration {
         let per_cell = std::mem::size_of::<Extrema>() as u64;
-        let floor = (h.cell_count as u64)
+        let floor = series
             .checked_mul(per_cell + 16)
             .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
-        let worst = (h.cell_count as u64)
+        let worst = series
             .checked_mul(per_cell + 8 * n as u64)
             .ok_or_else(|| MapError::Budget("whole-simulation plan overflow".into()))?;
         let reserve = worst.min(budget / 2);
@@ -498,21 +844,44 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
     } else {
         (0, 0)
     };
+    let effective_accel = if !req.accelerator.is_cpu_only() {
+        req.accelerator
+    } else {
+        h.accelerator
+    };
+    let effective_gpu_budget = req.gpu_budget_bytes.or(h.gpu_budget_bytes);
     let horizontal_req = horizontal::Request {
         max_working_bytes: budget - reserve,
+        accelerator: crate::gpu::Accelerator::Cpu,
         ..horizontal_req
     };
     let mut accumulator = Accumulator {
         threshold: req.threshold,
         gate: minimum.iter().map(|m| m + req.threshold).collect(),
         extrema: duration.then(|| vec![Extrema::default(); h.cell_count]),
+        storage_extrema: if duration {
+            vec![Extrema::default(); h.storage_area_count]
+        } else {
+            Vec::new()
+        },
         extrema_budget,
+        accelerator: effective_accel,
+        gpu_budget_requested: effective_gpu_budget,
+        max_working_bytes: h.max_working_bytes,
+        base_cpu_bytes: own.saturating_add(reserve),
+        window_pixels: count,
+        n_cells: h.cell_count,
+        n_storage: h.storage_area_count,
+        n_times: n,
         ..Default::default()
     };
     let mut report = horizontal::run_with(&horizontal_req, base, out, Some(&mut accumulator))?;
     report["schema"] = "ras-commander-whole-simulation-report/1".into();
     report["whole_simulation"] = json!({"method": method_record(), "times": n,
         "threshold": req.threshold, "products": products, "status": "not_run"});
+    if let Some(telemetry) = &accumulator.gpu_telemetry {
+        report["gpu_telemetry"] = json!(telemetry);
+    }
     if report["status"] != "complete" {
         report["whole_simulation"]["status"] = "aborted".into();
         sink::write_json(&out.join("report.json"), &report)?;
@@ -521,7 +890,16 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
     let tick = Instant::now();
     if let Some(extrema) = &mut accumulator.extrema {
         let last = (n - 1) as u32;
-        extrema.par_iter_mut().for_each(|e| e.close(last));
+        let excess: u64 = extrema.par_iter_mut().map(|e| e.close(last)).sum::<u64>()
+            + accumulator
+                .storage_extrema
+                .iter_mut()
+                .map(|e| e.close(last))
+                .sum::<u64>();
+        accumulator.extrema_budget = accumulator
+            .extrema_budget
+            .checked_sub(excess)
+            .ok_or_else(|| MapError::Budget("duration extrema exceed max_working_bytes".into()))?;
     }
     let recession_inputs = accumulator.extrema.as_deref().map(|extrema| Recession {
         extrema,
@@ -529,6 +907,8 @@ pub fn run(req: &Request, base: &Path, out: &Path) -> Result<Value, MapError> {
         ground: &accumulator.ground,
         gate: &accumulator.gate,
         threshold: accumulator.threshold,
+        storage_extrema: &accumulator.storage_extrema,
+        storage_start: accumulator.storage_start,
     });
     let result = finish(
         &accumulator.acc,
@@ -607,13 +987,20 @@ mod tests {
     fn finish_all(a: &mut Accumulator, window: usize, times: &[f64]) -> Accumulated {
         let last = (times.len() - 1) as u32;
         let extrema = a.extrema.as_mut().unwrap();
-        extrema.iter_mut().for_each(|e| e.close(last));
+        let excess: u64 = extrema.iter_mut().map(|e| e.close(last)).sum::<u64>()
+            + a.storage_extrema
+                .iter_mut()
+                .map(|e| e.close(last))
+                .sum::<u64>();
+        a.extrema_budget = a.extrema_budget.checked_sub(excess).unwrap();
         let r = Recession {
             extrema: a.extrema.as_deref().unwrap(),
             source: &a.source,
             ground: &a.ground,
             gate: &a.gate,
             threshold: a.threshold,
+            storage_extrema: &a.storage_extrema,
+            storage_start: a.storage_start,
         };
         finish(&a.acc, &a.index, window, times, Some(&r)).unwrap()
     }
@@ -625,6 +1012,54 @@ mod tests {
         }
         e.close((series.len() - 1) as u32);
         e.points
+    }
+
+    /// Level-pool pixels: duration from the storage area's own series by the
+    /// cells' recession rule, without the cell gate; arrival unchanged. Two 2D
+    /// cells carrying the same series on the same grounds (ungated) get the
+    /// qualified cell results, which the pool pixels must equal bit for bit.
+    #[test]
+    fn storage_area_pixels_take_duration_from_the_pool_series() {
+        // Window pixels 0, 1: cells 0, 1; pixels 2, 3: pool pixels of area 0.
+        // Grounds 1.0 and 3.0. The pool rises to 5.0 and drains to 0.5.
+        let pool = [0.5_f32, 2.0, 4.0, 5.0, 4.5, 3.5, 2.5, 1.5, 0.5];
+        let times: Vec<f64> = (0..pool.len()).map(|k| k as f64 * 0.5).collect();
+        let storage = crate::storage_area::StorageAreaPixels {
+            pixels: vec![2, 3],
+            labels: vec![0, 0],
+            ground: vec![1.0, 3.0],
+            count: 1,
+        };
+        let mut a = Accumulator {
+            threshold: 0.0,
+            gate: vec![f32::NEG_INFINITY; 2],
+            extrema: Some(vec![Extrema::default(); 2]),
+            storage_extrema: vec![Extrema::default(); 1],
+            extrema_budget: u64::MAX,
+            ..Default::default()
+        };
+        a.prepare(&[1, 2, 0, 0], &[1.0, 3.0, 0.0, 0.0], Some(&storage))
+            .unwrap();
+        for (k, &v) in pool.iter().enumerate() {
+            a.profile(k, &[v, v], Some(&[v])).unwrap();
+        }
+        let r = finish_all(&mut a, 4, &times);
+        for (cell, pixel) in [(0, 2), (1, 3)] {
+            assert_eq!(r.arrival[pixel].to_bits(), r.arrival[cell].to_bits());
+            assert_eq!(r.duration[pixel].to_bits(), r.duration[cell].to_bits());
+            assert_eq!(r.percent[pixel].to_bits(), r.percent[cell].to_bits());
+        }
+        // Ground 1.0: wet 0.5 h to 3.5 h, which is the step before the falling
+        // window's end, so the recession is that last wet time (3.0 h).
+        assert_eq!((r.arrival[2], r.duration[2]), (0.5, 3.0));
+        // Ground 3.0: wet 1.0 h to 2.5 h inside the falling window: the
+        // bisection finds the first dry time, 3.0 h.
+        assert_eq!((r.arrival[3], r.duration[3]), (1.0, 2.0));
+        // The pool series has its own extrema: start, the peak and the end.
+        assert_eq!(
+            a.storage_extrema[0].points,
+            vec![(0, 0.5), (3, 5.0), (8, 0.5)]
+        );
     }
 
     #[test]
@@ -798,13 +1233,12 @@ mod tests {
     #[test]
     fn times_are_float32_hours() {
         let times: Vec<f64> = (0..865).map(|k| k as f64 / 12.0).collect();
-        let mut acc = vec![Acc {
-            first: 244,
-            last: 488,
-            count: 245,
-            wet: false,
-            periods: 1,
-        }];
+        let mut acc = SoaAcc {
+            first: vec![244],
+            last: vec![488],
+            count: vec![245],
+            state: vec![1_u32 << crate::simd::STATE_PERIOD_SHIFT],
+        };
         // One cell rising to t[400] and falling to the end: recession at 489.
         let falling = [Extrema {
             points: vec![(0, 0.0), (400, 1.0), (864, 0.0)],
@@ -816,13 +1250,15 @@ mod tests {
             ground: &[0.0],
             gate: &[f32::NEG_INFINITY],
             threshold: 0.5,
+            storage_extrema: &[],
+            storage_start: 1,
         };
         let r = finish(&acc, &[0], 1, &times, Some(&input(&falling))).unwrap();
         assert_eq!(
             r.duration[0].to_bits(),
             ((489.0_f64 / 12.0) as f32 - (244.0_f64 / 12.0) as f32).to_bits()
         );
-        acc[0].last = 864;
+        acc.last[0] = 864;
         let rising = [Extrema {
             points: vec![(0, 0.0), (400, 1.0), (864, 1.0)],
             ..Default::default()

@@ -18,6 +18,14 @@ fn main() {
     println!("cargo:rerun-if-changed=.cargo_vcs_info.json");
     println!("cargo:rerun-if-changed=.git/HEAD");
     println!("cargo:rerun-if-changed=.git/refs/heads");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("PROFILE").as_deref() == Ok("debug")
+    {
+        // Unoptimized effective-terrain exports need more than the MSVC main
+        // stack default. The reserve is committed on demand.
+        println!("cargo:rustc-link-arg-bin=ras2fim-batch=/STACK:8388608");
+    }
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let revision = std::env::var("FAST_MAP_BUILD_COMMIT")
         .ok()

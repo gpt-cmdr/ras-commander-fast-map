@@ -481,7 +481,7 @@ fn swap_poly_indexes(edges: &mut [TEdge], edge1: usize, edge2: usize) {
 // Compatibility overlay: legacy .NET 4.0 depth-limited quicksort, as used
 // when BinaryCompatibility.TargetsAtLeast_Desktop_V4_5 is false. Algorithm
 // described by Microsoft referencesource ArraySortHelper (MIT); no vendor code.
-fn legacy_sort<T: Copy>(keys: &mut [T], compare: &mut impl FnMut(&T, &T) -> Ordering) {
+pub(crate) fn legacy_sort<T: Copy>(keys: &mut [T], compare: &mut impl FnMut(&T, &T) -> Ordering) {
     legacy_sort_depth(keys, compare, 32);
 }
 fn legacy_sort_depth<T: Copy>(

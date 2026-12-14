@@ -1,6 +1,7 @@
 //! Independent-pixel nodata conversion and product counts, with no arithmetic reassociation.
 use rayon::prelude::*;
 
+#[cfg(test)]
 fn scalar(depth: &mut [f32], wse: &mut [f32]) -> (usize, usize) {
     let (mut finite, mut flooded) = (0, 0);
     for (d, w) in depth.iter_mut().zip(wse) {
@@ -14,36 +15,6 @@ fn scalar(depth: &mut [f32], wse: &mut [f32]) -> (usize, usize) {
     (finite, flooded)
 }
 
-#[cfg(test)]
-fn vector(depth: &mut [f32], wse: &mut [f32]) -> (usize, usize) {
-    use wide::f32x8;
-    let (mut finite, mut flooded) = (0, 0);
-    let length = depth.len() / 8 * 8;
-    for (d, w) in depth[..length]
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .zip(wse[..length].as_chunks_mut::<8>().0.iter_mut())
-    {
-        let x = f32x8::from(*d);
-        let y = f32x8::from(*w);
-        let mask = x.simd_eq(f32x8::splat(crate::sloping::NODATA));
-        let x = mask.bitselect(f32x8::splat(f32::NAN), x);
-        d.copy_from_slice(&x.to_array());
-        w.copy_from_slice(&mask.bitselect(f32x8::splat(f32::NAN), y).to_array());
-        finite += x
-            .abs()
-            .simd_lt(f32x8::splat(f32::INFINITY))
-            .to_bitmask()
-            .count_ones() as usize;
-        flooded += (x.simd_gt(f32x8::ZERO) & x.simd_le(f32x8::splat(10000.0)))
-            .to_bitmask()
-            .count_ones() as usize;
-    }
-    let tail = scalar(&mut depth[length..], &mut wse[length..]);
-    (finite + tail.0, flooded + tail.1)
-}
-
 pub(crate) fn apply(
     depth: &mut [f32],
     wse: &mut [f32],
@@ -52,9 +23,9 @@ pub(crate) fn apply(
     assert_eq!(depth.len(), wse.len());
     pool.install(|| {
         depth
-            .par_chunks_mut(8192)
-            .zip(wse.par_chunks_mut(8192))
-            .map(|(d, w)| scalar(d, w))
+            .par_chunks_mut(32768)
+            .zip(wse.par_chunks_mut(32768))
+            .map(|(d, w)| crate::simd::finalize_nodata_and_count(d, w))
             .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     })
 }
@@ -66,7 +37,7 @@ fn apply_candidate(
     pool: &rayon::ThreadPool,
     simd: bool,
 ) -> (usize, usize) {
-    if !simd {
+    if simd {
         return apply(depth, wse, pool);
     }
     assert_eq!(depth.len(), wse.len());
@@ -74,7 +45,7 @@ fn apply_candidate(
         depth
             .par_chunks_mut(8192)
             .zip(wse.par_chunks_mut(8192))
-            .map(|(d, w)| vector(d, w))
+            .map(|(d, w)| scalar(d, w))
             .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     })
 }
