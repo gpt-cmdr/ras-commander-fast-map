@@ -26,9 +26,7 @@ gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
 [dependencies]
 # Native terrain and polygon rasterization; GDAL remains disabled. Pinned to the CLB fork
 # revision in docs/terrio-pin.md (a git dependency: crates.io publishing is blocked).
-terrio = { git = "https://github.com/CLB-Engineering-Corporation/terrio", rev = "47580aa1255e86529fa234ac5d890d1ce8dc0f25", package = "terrio", default-features = false, features = ["geotiff"] }
-wbvector = "=0.1.6"
-wbraster = "=0.2.1"
+terrio = { git = "https://github.com/CLB-Engineering-Corporation/terrio", rev = "08530e0eb5c9a53204a60459299810c099e9f03f", package = "terrio", default-features = false, features = ["geotiff"] }
 clipper2-rust = "=1.2.0"
 # Tile DEFLATE for the final delivery writer; the pure-Rust zlib-rs backend.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }

@@ -5,7 +5,7 @@
 //! native candidate insertion order is qualified. Storage uses plain membership.
 
 use crate::MapError;
-use wbvector::{Coord, Ring};
+use terrio::vector::{Coord, Ring};
 
 pub(crate) const FUZZY_TOLERANCE: f64 = 1e-5;
 

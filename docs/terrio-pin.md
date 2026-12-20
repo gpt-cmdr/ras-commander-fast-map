@@ -1,6 +1,6 @@
 # Terrio pin
 
-Decided: 2026-12-08. Scope: the `ras-commander-fast-map` library, `ras2fim-batch`, and `prepare/` (`fast-map-prepare`).
+Decided: 2026-12-08; revision moved to the fork's terrio 0.15 sync 2026-12-20. Scope: the `ras-commander-fast-map` library, `ras2fim-batch`, and `prepare/` (`fast-map-prepare`).
 
 ## Decision
 
@@ -8,17 +8,24 @@ Decided: 2026-12-08. Scope: the `ras-commander-fast-map` library, `ras2fim-batch
 |---|---|
 | Crate | `terrio`, from the CLB Engineering fork (git dependency, `package = "terrio"`) |
 | Repository | https://github.com/CLB-Engineering-Corporation/terrio |
-| Revision | `47580aa1255e86529fa234ac5d890d1ce8dc0f25` (fork `main`; package version 0.10.0) |
+| Revision | `08530e0eb5c9a53204a60459299810c099e9f03f` (fork `main`, the merge of fork PR #87: upstream terrio 0.15 plus the fork's PRs; package version 0.15.0; `terrio-crs` 0.5.0 from the same revision) |
 | Features | `default-features = false`, `features = ["geotiff"]` |
 | Previous pin | crates.io `=0.8.0`, same features |
 | C dependencies | none |
-| License (crate manifest) | `MIT AND MPL-2.0 AND Apache-2.0`; `licenses/terrio-LICENSE.txt`, `licenses/dependencies/terrio-0.10.0/` |
+| License (crate manifest) | `MIT AND MPL-2.0 AND Apache-2.0`; `licenses/terrio-LICENSE.txt`, `licenses/dependencies/terrio-0.15.0/` |
 
 A git revision is used, not a crates.io release, because the APIs below exist only in the fork.
 crates.io publishing of this crate is blocked until they are released upstream, and `cargo package`
 refuses a git dependency without a version (`all dependencies must have a version requirement
 specified when packaging`). CI skips the publish dry run, with a warning, while `Cargo.toml` holds a
 git dependency. See "Release blockers" below.
+
+### Revision history
+
+| Date | Revision | Change |
+|---|---|---|
+| 2026-12-08 | `47580aa1255e86529fa234ac5d890d1ce8dc0f25` | First pin of the fork, package 0.10.0 (from crates.io `=0.8.0`) |
+| 2026-12-20 | `08530e0eb5c9a53204a60459299810c099e9f03f` | Fork `main` after the upstream terrio 0.15 sync (fork PR #87); its tree is identical to the verified sync head `4affdb1ff83deabeed2954f6fe4acdd4430fb819`. terrio 0.15 removed the `wbvector` and `wbraster` crates: their types are now `terrio::vector::{Geometry, Ring, Coord, Layer, Feature, FieldDef, FieldType, FieldValue}` and `terrio::raster::{DataType, Raster, RasterData, CrsInfo}`, and the direct `wbvector = "=0.1.6"` / `wbraster = "=0.2.1"` dependencies are gone. The port changes import paths only (library, tests and `prepare/`), with no logic or signature change; features are unchanged (`vector-ops` is not needed). `Cargo.lock` changes `terrio` 0.10.0 → 0.15.0, `terrio-crs` 0.3.0 → 0.5.0 and adds `windows-sys`/`windows-link` 0.101.0; every other change is a removal, and shared crates keep their locked versions. All 53 parity digests are unchanged (see "Output parity"). |
 
 ## APIs used
 
@@ -41,6 +48,12 @@ pins 53 digests. They were recorded by the same module compiled against terrio `
 before this pin, in its own commit) over deterministic synthetic fixtures, and are identical across
 two runs and across freshly written fixtures. The migrated tree reproduces all 53, also when it
 reads fixtures that terrio 0.8.0 wrote and when terrio 0.10 writes the fixtures:
+
+At the terrio 0.15 revision (2026-12-20) all 53 golden digests pass on freshly written fixtures,
+and the 53 digests recorded over fixtures written by the previous pin (`47580aa`) equal that pin's
+own digests over the same files (`FAST_MAP_PARITY_FIXTURES`/`FAST_MAP_PARITY_RECORD`). The one
+change in reported metadata is the CRS name of user-defined projected terrains (table below).
+
 
 - decoded terrain of six layouts and codecs (LZW/DEFLATE with floating-point predictor/none;
   tiles of 128 to 512, strips of 1 and 16 rows; NoData -9999, NaN and the inexact -9999.9), serial
@@ -71,6 +84,7 @@ Differences found and how they are handled:
 | `epsg: 0` effective-terrain output: terrio 0.10 refuses `CrsInfo::from_epsg(0)` ("the CRS has no WKT definition"), which earlier made `write_geotiff_crs` fail | The raster is written without a CRS and the code-0 GeoKeys that 0.8.0 wrote are added after the file closes (`geotiff::finish_crs`); the label digests match. A product written with code 0 (unreachable through the API, which refuses `epsg: 0` upstream) has the same keys and pixels, but its tag layout is not 0.8.0's, so the harness pins labels and pixels, not whole-file bytes, for that one case |
 | `ops::warp::suggested_grid` can move in the 12th significant digit | CRS engine changes | Not used in production (the caller supplies `dest_grid`); the harness pins the snapped grid |
 | step05 report `lookup.passes` is 1 and the lookup cache key names the u32 index and terrio's version | the u32 lookup is one pass | Report metadata only; products are unchanged |
+| terrio 0.15: the WKT of a user-defined projected CRS (ProjectedCSTypeGeoKey 32767, as HEC-RAS writes some terrains) takes its name from the GeoKeys citation, e.g. `PROJCS["NAD83 / Texas South Central (ftUS)",...` instead of `PROJCS["unknown",...`, so `crs_wkt_fnv1a64` for such a terrain changes (`f2d2ea289ee9b151` → `e2e3ba3f5d37c5ca` for the South Belt keys in `tests/terrain_crs.rs`); definition, parameters, units and the absent EPSG code are unchanged | upstream terrio-crs reads GeoKeys as GDAL 3.12.2 does (upstream #1308), and GDAL names the CRS from its citation | Parameter matching (`crs_identity: epsg`) is unaffected. A `CallerVerifiedWkt` pin (`fnv1a64`) recorded with terrio 0.10 for such a terrain no longer matches and the terrain is refused; re-read the hash with `ras2fim-batch terrain-info`. The test pins the new hash and name |
 
 ## Fork gaps (reported, not worked around in terrio)
 
@@ -96,7 +110,17 @@ Crates.io publishing remains blocked until either upstream `terrio` releases the
 
 ## Performance
 
-Not re-measured for this pin: the build host was shared. The migrated paths avoid per-read table
+terrio 0.15 sync (2026-12-20), Windows x64 workstation, release builds, BaldEagleCrkMulti2D `p05`
+(24.2 Mpx window, 22 saved times, 4 engine threads), 18 interleaved rounds against the fork's
+pre-sync `main` with the same sources: end-to-end time ratios (0.15 / pre-sync) of 1.000
+(`depth-groups`), 1.009 (`sloping`, LZW) and 0.997 (`sloping`, `final_format`), within the
+±3–5% run-to-run spread; all 90 output GeoTIFFs decoded and byte-identical. In
+`bench_migration`, the single-thread terrain decode is 20% faster and the step05 lookup 26%
+faster with an identical digest; the 8-thread ownership burn is 4.7% slower (about 3 ms), a
+configuration the engine does not run (terrio's pool is one thread). Linux and CPUs without
+AVX2 were not measured.
+
+For the 0.10 pin, performance was not re-measured because the build host was shared. The migrated paths avoid per-read table
 copies, a reader pool, a raster dataset and WKB per burn, and a multi-pass lookup; measure with
 `cargo test --release --lib bench_migration -- --ignored --nocapture --test-threads=1` before
 quoting numbers.

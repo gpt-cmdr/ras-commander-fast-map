@@ -842,11 +842,7 @@ pub fn run_with_session(
                             // without its pool (as in `geotiff::RowWriter::write_rows`).
                             if let Some(writer) = writer.as_mut() {
                                 writer
-                                    .write_rows(
-                                        &wbraster::raster::RasterData::F32(data),
-                                        rows,
-                                        None,
-                                    )
+                                    .write_rows(&terrio::raster::RasterData::F32(data), rows, None)
                                     .map_err(|e| {
                                         MapError::Io(format!("group GeoTIFF write: {e}"))
                                     })?;

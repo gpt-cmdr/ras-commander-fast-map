@@ -16,7 +16,7 @@ use std::{
     path::Path,
     time::Instant,
 };
-use wbvector::{Geometry, Layer};
+use terrio::vector::{Geometry, Layer};
 const TILE: usize = 256;
 const SIDE: usize = 257;
 const SAMPLES: usize = SIDE * SIDE;
@@ -394,7 +394,7 @@ impl Owners {
         Ok(owner)
     }
 }
-fn inside(r: &[wbvector::Coord], p: [f64; 2]) -> bool {
+fn inside(r: &[terrio::vector::Coord], p: [f64; 2]) -> bool {
     let mut hit = false;
     for (a, b) in r.iter().zip(r.iter().cycle().skip(1)).take(r.len()) {
         if (a.y > p[1]) != (b.y > p[1]) && p[0] < (b.x - a.x) * (p[1] - a.y) / (b.y - a.y) + a.x {
@@ -553,8 +553,8 @@ fn aoi(base: &Path, filename: &Option<String>) -> Result<Option<contour::MultiPo
         return Ok(None);
     };
     let l = crate::ownership::load(&model::resolve(base, name), 1, true)?;
-    let ring = |r: &wbvector::Ring| r.0.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>();
-    let polygon = |e: &wbvector::Ring, h: &[wbvector::Ring]| {
+    let ring = |r: &terrio::vector::Ring| r.0.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>();
+    let polygon = |e: &terrio::vector::Ring, h: &[terrio::vector::Ring]| {
         std::iter::once(ring(e))
             .chain(h.iter().map(ring))
             .collect::<Vec<_>>()

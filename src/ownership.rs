@@ -14,7 +14,7 @@ use std::{
     path::Path,
 };
 use terrio::ops::rasterize::{Grid, PolygonRing, burn_polygons_u32};
-use wbvector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
+use terrio::vector::{Feature, FieldDef, FieldType, FieldValue, Geometry, Layer};
 
 fn invalid(message: &str) -> MapError {
     MapError::Invalid(message.into())
@@ -110,7 +110,7 @@ type Part = (Vec<[f64; 2]>, Vec<Vec<[f64; 2]>>);
 
 /// The parts (exterior, holes) of one polygonal geometry, in part order.
 fn parts(geometry: &Geometry, out: &mut Vec<Part>) -> Result<(), MapError> {
-    let ring = |r: &wbvector::Ring| r.0.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>();
+    let ring = |r: &terrio::vector::Ring| r.0.iter().map(|c| [c.x, c.y]).collect::<Vec<_>>();
     match geometry {
         Geometry::Polygon {
             exterior,
@@ -182,7 +182,7 @@ pub(crate) fn burn_stored(
     window: [usize; 4],
     squares: &[Option<[f64; 4]>],
 ) -> Result<Vec<u32>, MapError> {
-    use wbvector::Ring;
+    use terrio::vector::Ring;
     layout.validate_window(window)?;
     if layer.features.len() != squares.len() {
         return Err(invalid(
@@ -294,7 +294,7 @@ pub(crate) fn burn_stored(
 // Endpoint perturbation is part of the selected physical-cell scan conversion,
 // distinct from the unchanged half-open delivery AOI rule.
 fn stored_intersections(
-    ring: &wbvector::Ring,
+    ring: &terrio::vector::Ring,
     tile: &crate::stored_grid::Tile,
     row: usize,
     out: &mut Vec<f64>,

@@ -15,17 +15,17 @@ distributed under the BSD 3-Clause license; its notice is retained in
 - [SciPy Delaunay source, v1.18.1](https://github.com/scipy/scipy/blob/v1.18.1/scipy/spatial/_qhull.pyx)
 
 Raster I/O, approximate reprojection and horizontal polygon rasterization use the statically linked
-[`terrio` 0.10.0](https://github.com/opengeos/terrio) dependency, built from the CLB Engineering
+[`terrio` 0.15.0](https://github.com/opengeos/terrio) dependency, built from the CLB Engineering
 fork (<https://github.com/CLB-Engineering-Corporation/terrio>, revision
-`47580aa1255e86529fa234ac5d890d1ce8dc0f25`; see `docs/terrio-pin.md`) with
+`08530e0eb5c9a53204a60459299810c099e9f03f`; see `docs/terrio-pin.md`) with
 `default-features = false` and only its `geotiff` feature, under its MIT
 license, retained in `licenses/terrio-LICENSE.txt`; its NOTICE is retained in
-`licenses/dependencies/terrio-0.10.0/`. The crate's declared
+`licenses/dependencies/terrio-0.15.0/`. The crate's declared
 `MIT AND MPL-2.0 AND Apache-2.0` expression covers files outside this build's
 features (the MPL-2.0 file is a point-cloud filter that is not compiled here). Terrio ports GDAL scanline
 rasterization rules; its ownership fill preserves feature order and pixel-centre
-inclusion. `wbvector` 0.1.6 and `wbraster` 0.2.1 provide geometry and typed raster
-data; their MIT/Apache notices are retained in `licenses/`.
+inclusion. Its `terrio::vector` and `terrio::raster` modules provide geometry and
+typed raster data (terrio 0.15 absorbed the former `wbvector` and `wbraster` crates).
 The engine does not link GDAL. The surrounding Python workflow
 continues to use rasterio and its raster stack for preparation and file output.
 
@@ -34,7 +34,8 @@ ring normalization and scanline edge-walk algorithm from `terrio::ops::rasterize
 (CLB fork 0.10.0, derived from GDAL v3.13.3 `alg/llrasterize.cpp`), retaining
 the MIT license and copyright notices of Frank Warmerdam (2000, 2005), Even
 Rouault (2008-2015), and Qiusheng Wu and Terrio contributors (2026) in
-`src/storage_area.rs` and `licenses/dependencies/terrio-0.10.0/`.
+`src/storage_area.rs` and `licenses/dependencies/terrio-0.15.0/` (whose NOTICE still lists
+`crates/terrio/src/ops/rasterize.rs` among the files derived from GDAL).
 
 The opt-in final delivery GeoTIFF writer is this project's own code. Its tile
 compression uses `flate2` with the pure-Rust `zlib-rs` backend. Its overview

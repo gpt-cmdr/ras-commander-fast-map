@@ -81,11 +81,11 @@ fn start_pool() {
             rows: 1,
             crs: Default::default(),
         }),
-        data_type: Some(wbraster::DataType::U8),
+        data_type: Some(terrio::raster::DataType::U8),
         ..Default::default()
     };
     // Any outcome is fine: only the pool start (`par::threads`) matters.
-    let _ = rasterize(&[wbvector::Layer::new("start")], &options);
+    let _ = rasterize(&[terrio::vector::Layer::new("start")], &options);
 }
 
 /// Stack of the helper thread: terrio's encoders and warper need more than a

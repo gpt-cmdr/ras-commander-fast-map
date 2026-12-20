@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **terrio moved to the CLB fork's 0.15 sync.** `terrio` is pinned to fork
+  revision `08530e0e` (fork PR #87: upstream terrio 0.15.0 plus the fork's
+  PRs; `terrio-crs` 0.5.0), from `47580aa1` (0.10.0), in the library and in
+  `prepare/`. terrio 0.15 removed the `wbvector` and `wbraster` crates, so their
+  types are imported from `terrio::vector` and `terrio::raster` and the direct
+  `wbvector`/`wbraster` dependencies are gone. Import paths only; features are
+  unchanged. All 53 `parity_harness` digests are unchanged, and real-model
+  outputs (BaldEagleCrkMulti2D `p05`: depth groups, sloping LZW and
+  `final_format`) are byte-identical, with no measurable slowdown. One
+  reported value changes: terrio 0.15 names a user-defined projected terrain
+  CRS from its GeoKeys citation, as GDAL does, so its `crs_wkt_fnv1a64`
+  differs. EPSG parameter matching is unaffected, but a `caller_verified_wkt`
+  pin recorded with terrio 0.10 for such a terrain must be re-read with
+  `terrain-info`. Dependency notices drop 67 crate versions no longer
+  resolved (terrio 0.10.0 and terrio-crs 0.3.0 among them) and add terrio
+  0.15.0, terrio-crs 0.5.0 and windows-sys/windows-link 0.101.0. See
+  `docs/terrio-pin.md`.
 - **Terrain CRS without an EPSG code, identified by its parameters.** HEC-RAS
   writes some terrains (HCFCD's South Belt and Brays Bayou among them) with a
   user-defined projected CRS: ProjectedCSTypeGeoKey 32767 with the projection,

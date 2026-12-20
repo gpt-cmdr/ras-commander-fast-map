@@ -147,7 +147,7 @@ fn terrain_values(f: &TerrainFixture) -> Vec<f32> {
 }
 
 fn write_terrain(path: &Path, f: &TerrainFixture) {
-    use wbraster::{DataType, Raster, crs_info::CrsInfo, raster::RasterData};
+    use terrio::raster::{CrsInfo, DataType, Raster, RasterData};
     let raster = Raster {
         cols: f.width,
         rows: f.height,
