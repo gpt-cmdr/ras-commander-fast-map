@@ -63,7 +63,7 @@ fn effective(grid: Grid, values: Vec<f32>) -> Effective {
 /// A terrain TIFF with no CRS at all, as RAS Mapper writes the sources of a
 /// terrain whose CRS has no EPSG code.
 fn write_untagged(path: &Path, grid: Grid, values: Vec<f32>) {
-    use wbraster::{DataType, Raster, crs_info::CrsInfo, raster::RasterData};
+    use terrio::raster::{CrsInfo, DataType, Raster, RasterData};
     let t = grid.transform();
     let raster = Raster {
         cols: grid.width,
@@ -112,7 +112,7 @@ fn pixels(path: &Path) -> (Vec<u32>, [f64; 6], Option<u64>) {
             },
         )
         .unwrap();
-    let wbraster::raster::RasterData::F32(v) = ds.raster.data else {
+    let terrio::raster::RasterData::F32(v) = ds.raster.data else {
         panic!("not Float32")
     };
     (

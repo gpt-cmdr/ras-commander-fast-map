@@ -2,7 +2,7 @@
 use crate::{MapError, ownership};
 use rayon::prelude::*;
 use std::path::Path;
-use wbvector::{Geometry, Ring};
+use terrio::vector::{Geometry, Ring};
 
 pub const METHOD: &str = "global-terrain-lattice/1";
 type Edge = ([f64; 2], [f64; 2]);
@@ -138,7 +138,7 @@ pub fn mask(path: &Path, gt: [f64; 6], window: [usize; 4]) -> Result<Vec<u32>, M
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wbvector::Coord;
+    use terrio::vector::Coord;
 
     fn polygon(points: &[(f64, f64)]) -> Geometry {
         Geometry::polygon(
@@ -214,7 +214,7 @@ mod tests {
     fn mask_kernel_timing() {
         use std::time::Instant;
         use terrio::ops::rasterize::Grid;
-        use wbvector::{Feature, FieldDef, FieldType, FieldValue, Layer};
+        use terrio::vector::{Feature, FieldDef, FieldType, FieldValue, Layer};
         let gt = [
             6628329.947181307,
             28.8452448838947,

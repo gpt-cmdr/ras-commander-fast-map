@@ -208,8 +208,18 @@ fn hec_ras_user_defined_projection_is_identified_as_the_session_epsg() {
     let info = terrain::inspect(tif.to_str().unwrap()).unwrap();
     assert_eq!(info.epsg, None);
     assert!(info.crs.wkt.as_deref().unwrap().starts_with("PROJCS["));
-    // The same WKT terrio reads from the HEC-RAS-written South Belt terrain (FNV-1a 64).
-    assert_eq!(info.crs_wkt_fnv1a64.as_deref(), Some("f2d2ea289ee9b151"));
+    // terrio 0.15 names the user-defined PCS from its citation, as GDAL does
+    // (`PROJCS["NAD83 / Texas South Central (ftUS)",...`; 0.10 wrote `PROJCS["unknown",...`, FNV-1a 64
+    // `f2d2ea289ee9b151`, the hash read from the HEC-RAS-written South Belt terrain). The
+    // definition is unchanged; only the name, and so this hash, differ.
+    assert_eq!(info.crs_wkt_fnv1a64.as_deref(), Some("e2e3ba3f5d37c5ca"));
+    assert!(
+        info.crs
+            .wkt
+            .as_deref()
+            .unwrap()
+            .starts_with("PROJCS[\"NAD83 / Texas South Central (ftUS)\",")
+    );
 
     let t = open(&tif, 2278).unwrap();
     assert_eq!(t.crs_identity, "parameter_matched_epsg");

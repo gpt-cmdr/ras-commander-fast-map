@@ -3,7 +3,7 @@ use crate::MapError;
 use crate::crs::{GeoKeys, OutputCrs};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use wbraster::{DataType, Raster, crs_info::CrsInfo, raster::RasterData};
+use terrio::raster::{CrsInfo, DataType, Raster, RasterData};
 
 /// Bounded row writer (no pixel allocation in the header), any CRS. With
 /// GeoKeys the caller must call [`finish_crs`] after terrio closes the file;

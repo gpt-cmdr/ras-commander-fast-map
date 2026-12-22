@@ -2857,7 +2857,7 @@ pub fn write_geotiff_crs(
     effective: Effective,
     crs: &crate::crs::OutputCrs,
 ) -> Result<(), MapError> {
-    use wbraster::{DataType, Raster, raster::RasterData};
+    use terrio::raster::{DataType, Raster, RasterData};
     let g = effective.grid;
     let transform = g.transform();
     let raster = Raster {

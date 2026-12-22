@@ -26,7 +26,7 @@ use crate::{MapError, terrain::NativeTerrain};
 use rayon::prelude::*;
 use std::path::Path;
 use terrio::ops::rasterize::Grid;
-use wbvector::{Coord, Geometry};
+use terrio::vector::{Coord, Geometry};
 
 /// Method identifier of the storage-area surface. Change it when semantics change.
 pub const METHOD_ID: &str = "storage-area-level-pool/1";
@@ -114,7 +114,7 @@ fn collect_shapes(
     ny: i32,
     out: &mut Vec<ScanShape>,
 ) {
-    let mut build_part = |exterior: &wbvector::Ring, interiors: &[wbvector::Ring]| {
+    let mut build_part = |exterior: &terrio::vector::Ring, interiors: &[terrio::vector::Ring]| {
         let mut x = Vec::new();
         let mut y = Vec::new();
         let mut sizes = Vec::new();

@@ -1462,7 +1462,7 @@ mod tests {
         path::PathBuf,
         time::{SystemTime, UNIX_EPOCH},
     };
-    use wbraster::raster::RasterData;
+    use terrio::raster::RasterData;
 
     const NODATA: f32 = -9999.0;
 
