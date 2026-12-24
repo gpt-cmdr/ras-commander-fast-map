@@ -2,9 +2,9 @@
   "schema": "ras-commander-fast-map-source/1",
   "files": {
     "build.rs": "52497b564d489ae50283145d29431f167d6008c8c37e3d2c214b9967cebe6043",
-    "Cargo.lock": "bbf1b77d4b3f7551feaafe3be47f78c3717dc3bfe4acb791f1a28360eaa2073c",
-    "Cargo.toml": "548852b7b5fcc4d4521f778b61e37fd6da3a3bfa4ce3dc217118de7703b95852",
-    "CHANGELOG.md": "ca636addc8cc362fd112673f08fd1c4073a1866e61946b96b0eeb844f6c76f8c",
+    "Cargo.lock": "4a663afa803a5349273a3cf3b5eee8c986bb06b8da3a53c149988226981bbedf",
+    "Cargo.toml": "c4e2522ab7c89c2b3a4812d71e95f4aafdebb9d78fae0bbbbb9a5c5dadbf787c",
+    "CHANGELOG.md": "d6f0ee05a0c6caeefa47ee29af916abfb540cdd22e31cd72725710522e92feb6",
     "examples/accel_benchmark.rs": "a2bec68a901b63ce25f1c030e2f29e8b6f7be3b7e46be7f78bbd932778996fbb",
     "examples/boundary_primitive_probe.rs": "1ce35af17172935eb7e9da63e146532584473f0ce97de386a11281d0b0948efd",
     "examples/final_geotiff.rs": "2f3eb0f6b6efcd72d90110ab542b332bfed3e0695b4d08473764e4b3e982ea13",
@@ -254,7 +254,7 @@
     "licenses/dependencies/tempfile-3.27.0/LICENSE-APACHE": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2",
     "licenses/dependencies/tempfile-3.27.0/LICENSE-MIT": "8b427f5bc501764575e52ba4f9d95673cf8f6d80a86d0d06599852e1a9a20a36",
     "licenses/dependencies/terrio-0.15.0/LICENSE": "8db77fb539206f27b25c64d54125f6563bd2d69378e91cd3c7b12a715abf3c2e",
-    "licenses/dependencies/terrio-0.15.0/NOTICE": "690e62d62f1499921d765611fd78356adefca29a6872c472bb531b23bca00ab3",
+    "licenses/dependencies/terrio-0.15.0/NOTICE": "18e79be08349c00e9be4e48f11202f1b3d4b1f2fb1ee6a539aa8fff3ea790018",
     "licenses/dependencies/terrio-crs-0.5.0/LICENSE": "8db77fb539206f27b25c64d54125f6563bd2d69378e91cd3c7b12a715abf3c2e",
     "licenses/dependencies/terrio-crs-0.5.0/NOTICE": "701e55e0716842e502bbee064ef12997ca5059f61ec6f0313b9fb78dc58872ab",
     "licenses/dependencies/thiserror-2.0.21/LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
@@ -507,6 +507,6 @@
     "tests/whole_simulation.rs": "fd927148c538d6bdf6dcd3adba5af9b38e9fe2115ea60d5c5ef9aed653d8116d",
     "tests/whole_simulation_native.rs": "6da12c9faa47786264a5ab9605faf72eff17f8c011829a5174499857888216ab",
     "tests/whole_simulation_storage.rs": "224fffa92b4840b0a054b7d14db47707e136abb89bc648dff9254c5a9f6872ce",
-    "THIRD_PARTY_NOTICES.md": "1d6484f9728cd94e1a3374ff9c88d654e9ebe44eb49c4ecf09c27c1b9d260ec7"
+    "THIRD_PARTY_NOTICES.md": "a8c50355ea29040c0d7918f66e242c9dacc0424c97081f2fd5e987f2561e4428"
   }
 }

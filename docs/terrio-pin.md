@@ -1,6 +1,6 @@
 # Terrio pin
 
-Decided: 2026-12-08; revision moved to the fork's terrio 0.15 sync 2026-12-20. Scope: the `ras-commander-fast-map` library, `ras2fim-batch`, and `prepare/` (`fast-map-prepare`).
+Decided: 2026-12-08; revision moved to the fork's terrio 0.15 sync 2026-12-20 and to the fork's sync of upstream `main` 2026-12-24. Scope: the `ras-commander-fast-map` library, `ras2fim-batch`, and `prepare/` (`fast-map-prepare`).
 
 ## Decision
 
@@ -8,7 +8,7 @@ Decided: 2026-12-08; revision moved to the fork's terrio 0.15 sync 2026-12-20. S
 |---|---|
 | Crate | `terrio`, from the CLB Engineering fork (git dependency, `package = "terrio"`) |
 | Repository | https://github.com/CLB-Engineering-Corporation/terrio |
-| Revision | `08530e0eb5c9a53204a60459299810c099e9f03f` (fork `main`, the merge of fork PR #87: upstream terrio 0.15 plus the fork's PRs; package version 0.15.0; `terrio-crs` 0.5.0 from the same revision) |
+| Revision | `2e4bfa30f760b11e8a0f8d0cf6d13a4b442c429c` (fork `main`, the merge of fork PR #89: upstream terrio `main` at `24ced228` plus the fork's PRs; package version 0.15.0; `terrio-crs` 0.5.0 from the same revision) |
 | Features | `default-features = false`, `features = ["geotiff"]` |
 | Previous pin | crates.io `=0.8.0`, same features |
 | C dependencies | none |
@@ -26,6 +26,7 @@ git dependency. See "Release blockers" below.
 |---|---|---|
 | 2026-12-08 | `47580aa1255e86529fa234ac5d890d1ce8dc0f25` | First pin of the fork, package 0.10.0 (from crates.io `=0.8.0`) |
 | 2026-12-20 | `08530e0eb5c9a53204a60459299810c099e9f03f` | Fork `main` after the upstream terrio 0.15 sync (fork PR #87); its tree is identical to the verified sync head `4affdb1ff83deabeed2954f6fe4acdd4430fb819`. terrio 0.15 removed the `wbvector` and `wbraster` crates: their types are now `terrio::vector::{Geometry, Ring, Coord, Layer, Feature, FieldDef, FieldType, FieldValue}` and `terrio::raster::{DataType, Raster, RasterData, CrsInfo}`, and the direct `wbvector = "=0.1.6"` / `wbraster = "=0.2.1"` dependencies are gone. The port changes import paths only (library, tests and `prepare/`), with no logic or signature change; features are unchanged (`vector-ops` is not needed). `Cargo.lock` changes `terrio` 0.10.0 → 0.15.0, `terrio-crs` 0.3.0 → 0.5.0 and adds `windows-sys`/`windows-link` 0.101.0; every other change is a removal, and shared crates keep their locked versions. All 53 parity digests are unchanged (see "Output parity"). |
+| 2026-12-24 | `2e4bfa30f760b11e8a0f8d0cf6d13a4b442c429c` | Fork `main` after the fork's sync of upstream terrio `main` `24ced228` (fork PR #89); between the two revisions the fork also merged PR #88 (CI only). The package versions stay terrio 0.15.0 and `terrio-crs` 0.5.0. Most of upstream's work in this range is in code this build does not call (sieve, polygonize, median, the DEFLATE encoder, Zarr, the R and Python bindings). In code it does call: `GeoTiffWriter` now stages a write over an existing file and removes that file's stale `.msk`/`.ovr`/`.aux.xml` sidecars, as GDAL does, which matters only when a file is overwritten; warp's default kernel version is now GDAL 3.13 instead of 3.12 (upstream #2150), which changes bilinear/cubic/Lanczos kernel scales, while step05 warps with nearest resampling and its digests are unchanged; a large read of an uncompressed GeoTIFF may copy its chunks on several threads (upstream #2115), and the terrain decode digests, which include uncompressed layouts read serially and by 8 workers, are unchanged; and the fork fixes polygon validation that tripped a `geo` 0.34 debug assertion on `-0.0` vertices (validation only). No source change: fast-map compiles unchanged against the new revision. `Cargo.lock` and `prepare/Cargo.lock` change only the `terrio` and `terrio-crs` sources; no crate is added, removed or moved. The retained terrio `NOTICE` adds a SciPy section for upstream's `ops/interpolate_na.rs`. All 53 parity digests are unchanged, also over fixtures written by the previous pin. |
 
 ## APIs used
 
@@ -53,6 +54,10 @@ At the terrio 0.15 revision (2026-12-20) all 53 golden digests pass on freshly w
 and the 53 digests recorded over fixtures written by the previous pin (`47580aa`) equal that pin's
 own digests over the same files (`FAST_MAP_PARITY_FIXTURES`/`FAST_MAP_PARITY_RECORD`). The one
 change in reported metadata is the CRS name of user-defined projected terrains (table below).
+
+At the 2026-12-24 revision (`2e4bfa3`) all 53 golden digests pass on freshly written fixtures, and
+the 53 digests recorded over fixtures written by the previous pin (`08530e0`) equal that pin's own
+digests over the same files. No reported value changes.
 
 
 - decoded terrain of six layouts and codecs (LZW/DEFLATE with floating-point predictor/none;
@@ -109,6 +114,12 @@ Differences found and how they are handled:
 Crates.io publishing remains blocked until either upstream `terrio` releases these APIs or the fork is published under a distinct crate name (#70).
 
 ## Performance
+
+Fork sync of upstream `main` (`2e4bfa3`, 2026-12-24): not measured on an idle host. Six
+interleaved rounds of the three BaldEagle `p05` workloads ran on a workstation shared with other
+builds, with single runs up to 5x the median; the median ratios (`2e4bfa3` / `08530e0`) of 0.92 to
+0.99 are within that noise and are not a performance result. The 90 output GeoTIFFs of the first
+round decoded identically and were byte-identical.
 
 terrio 0.15 sync (2026-12-20), Windows x64 workstation, release builds, BaldEagleCrkMulti2D `p05`
 (24.2 Mpx window, 22 saved times, 4 engine threads), 18 interleaved rounds against the fork's

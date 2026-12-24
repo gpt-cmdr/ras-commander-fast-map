@@ -17,7 +17,7 @@ distributed under the BSD 3-Clause license; its notice is retained in
 Raster I/O, approximate reprojection and horizontal polygon rasterization use the statically linked
 [`terrio` 0.15.0](https://github.com/opengeos/terrio) dependency, built from the CLB Engineering
 fork (<https://github.com/CLB-Engineering-Corporation/terrio>, revision
-`08530e0eb5c9a53204a60459299810c099e9f03f`; see `docs/terrio-pin.md`) with
+`2e4bfa30f760b11e8a0f8d0cf6d13a4b442c429c`; see `docs/terrio-pin.md`) with
 `default-features = false` and only its `geotiff` feature, under its MIT
 license, retained in `licenses/terrio-LICENSE.txt`; its NOTICE is retained in
 `licenses/dependencies/terrio-0.15.0/`. The crate's declared

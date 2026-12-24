@@ -925,7 +925,7 @@ dependencies = [
 [[package]]
 name = "terrio"
 version = "0.15.0"
-source = "git+https://github.com/CLB-Engineering-Corporation/terrio?rev=08530e0eb5c9a53204a60459299810c099e9f03f#08530e0eb5c9a53204a60459299810c099e9f03f"
+source = "git+https://github.com/CLB-Engineering-Corporation/terrio?rev=2e4bfa30f760b11e8a0f8d0cf6d13a4b442c429c#2e4bfa30f760b11e8a0f8d0cf6d13a4b442c429c"
 dependencies = [
  "bytemuck",
  "encoding_rs",
@@ -959,7 +959,7 @@ dependencies = [
 [[package]]
 name = "terrio-crs"
 version = "0.5.0"
-source = "git+https://github.com/CLB-Engineering-Corporation/terrio?rev=08530e0eb5c9a53204a60459299810c099e9f03f#08530e0eb5c9a53204a60459299810c099e9f03f"
+source = "git+https://github.com/CLB-Engineering-Corporation/terrio?rev=2e4bfa30f760b11e8a0f8d0cf6d13a4b442c429c#2e4bfa30f760b11e8a0f8d0cf6d13a4b442c429c"
 dependencies = [
  "geographiclib-rs",
  "libc",
