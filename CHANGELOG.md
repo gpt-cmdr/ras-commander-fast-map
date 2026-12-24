@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **terrio moved to the CLB fork's sync of upstream `main` (`2e4bfa3`).**
+  `terrio` is pinned to fork revision `2e4bfa30` (fork PR #89: upstream terrio
+  `main` `24ced228` plus the fork's PRs), from `08530e0e`, in the library and
+  in `prepare/`. Package versions are unchanged (terrio 0.15.0, `terrio-crs`
+  0.5.0), no source changes, and the lock files change only the terrio
+  sources. Upstream's work in this range is mostly in code fast-map does not
+  call (sieve, polygonize, median, DEFLATE encoder); the fork also fixes a
+  `geo` debug assertion on `-0.0` vertices in polygon validation. All 53
+  `parity_harness` digests are unchanged, also over fixtures written by the
+  previous pin, and real-model outputs (BaldEagleCrkMulti2D `p05`: depth
+  groups, sloping LZW and `final_format`) decode identically. The retained
+  terrio NOTICE gains a SciPy section. See `docs/terrio-pin.md`.
 - **terrio moved to the CLB fork's 0.15 sync.** `terrio` is pinned to fork
   revision `08530e0e` (fork PR #87: upstream terrio 0.15.0 plus the fork's
   PRs; `terrio-crs` 0.5.0), from `47580aa1` (0.10.0), in the library and in
