@@ -38,6 +38,9 @@ jobs:
       GEOS_SPEC: "geos=3.13.1=h97f6797_0"
       # The C++ runtime shipped beside the binary, pinned to the builds of the parity run.
       RUNTIME_SPECS: "libstdcxx=16.2.0=h934c35e_7 libgcc=16.2.0=ha9f2e26_7 libgomp=16.2.0=he0feb66_7 _openmp_mutex=4.5=20_gnu"
+      # micromamba is fetched as one exact conda-forge build (2.10.0 build 0): the
+      # micro.mamba.pm API serves the newest build of a version, and build 1 (2026-12-21)
+      # broke this checksum.
       MICROMAMBA_SHA256: "9a97976244929bbae28fb1fae504e74a3e7e6d1932870e3a03321f01b7fbd07b"
       CARGO_TERM_COLOR: never
       FAST_MAP_BUILD_COMMIT: ${{ github.sha }}
@@ -50,7 +53,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$GEOS_ROOT"
-          curl -fsSL -o "$GEOS_ROOT/micromamba.tar.bz2" https://micro.mamba.pm/api/micromamba/linux-64/2.10.0
+          curl -fsSL -o "$GEOS_ROOT/micromamba.tar.bz2" https://conda.anaconda.org/conda-forge/linux-64/micromamba-2.10.0-0.tar.bz2
           echo "$MICROMAMBA_SHA256  $GEOS_ROOT/micromamba.tar.bz2" | sha256sum -c -
           tar -xjf "$GEOS_ROOT/micromamba.tar.bz2" -C "$GEOS_ROOT" bin/micromamba
           MAMBA_ROOT_PREFIX="$GEOS_ROOT/root" "$GEOS_ROOT/bin/micromamba" create -y \
