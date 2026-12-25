@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.25.1 - 2026-12-25
+
+Patch release: terrio moves to the CLB fork's upstream-main sync (`2e4bfa3`),
+and terrains with a user-defined projected CRS are accepted when they are the
+request's EPSG CRS by strict parameter match. Mapping outputs are unchanged
+(all 53 `parity_harness` digests).
+
 - **terrio moved to the CLB fork's sync of upstream `main` (`2e4bfa3`).**
   `terrio` is pinned to fork revision `2e4bfa30` (fork PR #89: upstream terrio
   `main` `24ced228` plus the fork's PRs), from `08530e0e`, in the library and
