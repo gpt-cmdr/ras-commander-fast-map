@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.25.2 - 2026-12-25
+
+Patch release: native inundation boundaries are about 2.3-2.6x faster at 4-8
+threads, with byte-identical products. No API, request or output change.
+
 - **Faster native inundation boundaries, identical products.** The boundary
   session contoured each profile's terrain tiles in batches of
   `tile_workers_per_profile` with a barrier after each batch, so one slow tile

@@ -658,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "ras-commander-fast-map"
-version = "0.25.1"
+version = "0.25.2"
 dependencies = [
  "clipper2-rust",
  "flate2",
