@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Faster native inundation boundaries, identical products.** The boundary
+  session contoured each profile's terrain tiles in batches of
+  `tile_workers_per_profile` with a barrier after each batch, so one slow tile
+  (a tile's own contour union can take a second) held the other workers idle,
+  and it wrote the GeoJSON product unbuffered, one small write per serializer
+  token. Tiles now run on a dynamic schedule: each of at most
+  `tile_workers_per_profile` workers takes the next unstarted tile when it
+  finishes one, and the units are reassembled in source/tile order before the
+  unchanged serial stitch TIN and final union. Every tile is computed
+  independently as before, so the products and diagnostic units are
+  byte-identical for every worker count; the retained-unit admission charges
+  the same sum as tiles complete and stops starting tiles once it or a tile
+  fails (a tile error is the lowest failing tile's). Products are written
+  through a 1 MiB buffer, with the same bytes. On Cutten Detention
+  (P500-02-00-E013, 1D/storage, 70 terrain tiles, native method, `Max`
+  profile; 8-logical-CPU workstation under other load, median of 3) the boundary
+  session takes 5.4 s instead of 12.9 s with 4 threads and 3.8 s instead of
+  9.5 s with 8 (Pre 20PCT A14, 284,814 vertices), and 6.1 s instead of 13.8 s
+  and 5.3 s instead of 13.7 s (Pre 10PCT A14, 333,704 vertices); the GeoJSON
+  write alone went from about 4 s to well under one. Product SHA-256 is
+  unchanged in every run. A synthetic 3 x 3-tile storage field (242 polygons,
+  holes and islands in holes across tile edges) pins the product digest
+  recorded before this change for 1, 2, 4 and 8 workers.
+
 ## 0.25.1 - 2026-12-25
 
 Patch release: terrio moves to the CLB fork's upstream-main sync (`2e4bfa3`),

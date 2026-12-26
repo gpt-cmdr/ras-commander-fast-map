@@ -309,3 +309,147 @@ fn real_model_deterministic_across_worker_and_profile_concurrency() {
     }
     fs::remove_dir_all(folder).unwrap();
 }
+
+/// FNV-1a 64 of a product, to pin it against the serial-batch implementation.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// A 700 x 600 terrain in 3 x 3 native 256-cell tiles, flooded by one storage area
+/// whose polygon has an interior ring. The wet field has hundreds of wet islands,
+/// dry holes inside wet regions and wet islands inside those holes, many of them
+/// crossing tile edges and the storage polygon's edges.
+fn multi_tile_storage_fixture(folder: &std::path::Path) -> Value {
+    use ras_commander_fast_map::effective_terrain::{self, Effective, Grid};
+    let (width, height) = (700usize, 600usize);
+    let mut values = Vec::with_capacity(width * height);
+    for row in 0..height {
+        for col in 0..width {
+            // Concentric rings in 90-cell cells (not a divisor of the 256-cell
+            // tiles): wet dots, dry rings, wet annuli, ..., under a broad wave.
+            let (x, y) = (col as f64, row as f64);
+            let r = ((x % 90.0) - 45.0).hypot((y % 90.0) - 45.0);
+            let tau = std::f64::consts::TAU;
+            let z = 1.0 - (tau * r / 16.0).cos()
+                + 0.6 * (tau * x / 170.0).cos() * (tau * y / 130.0).sin();
+            values.push(z as f32);
+        }
+    }
+    effective_terrain::write_geotiff(
+        &folder.join("terrain.tif"),
+        Effective {
+            grid: Grid {
+                origin_x: 0.,
+                origin_y: height as f64,
+                cell_size: 1.,
+                width,
+                height,
+            },
+            values,
+            report: Value::Null,
+        },
+        2227,
+    )
+    .unwrap();
+    let tiles = 9;
+    fs::write(folder.join("mask"), vec![1u8; tiles * 65536]).unwrap();
+    fs::write(
+        folder.join("perimeter"),
+        (-9999f32).to_le_bytes().repeat(tiles * 513),
+    )
+    .unwrap();
+    fs::write(folder.join("levels"), 1f32.to_le_bytes()).unwrap();
+    let rings: [&[[f64; 2]]; 2] = [
+        &[
+            [5.5, 7.25],
+            [690.0, 20.0],
+            [650.0, 590.0],
+            [12.0, 560.0],
+            [5.5, 7.25],
+        ],
+        &[
+            [200.0, 180.0],
+            [230.0, 420.0],
+            [470.0, 400.0],
+            [450.0, 150.0],
+            [200.0, 180.0],
+        ],
+    ];
+    let mut polygon = vec![1u8];
+    polygon.extend(3u32.to_le_bytes());
+    polygon.extend((rings.len() as u32).to_le_bytes());
+    for ring in rings {
+        polygon.extend((ring.len() as u32).to_le_bytes());
+        for [x, y] in ring {
+            polygon.extend(x.to_le_bytes());
+            polygon.extend(y.to_le_bytes());
+        }
+    }
+    let mut geometry = (polygon.len() as u32).to_le_bytes().to_vec();
+    geometry.extend(polygon);
+    fs::write(folder.join("storage.wkb"), geometry).unwrap();
+    let transform = json!([0, 1, 0, height, 0, -1]);
+    json!({"schema":"ras-commander-boundary-request/2", "interpolation":"sloping",
+        "contour_method":"rasmapper-serial-zero-depth-contours/1", "diagnostic_units":true,
+        "model":{"schema":"ras-commander-sloping-request/1", "terrain":"terrain.tif", "epsg":2227,
+            "crs_identity":{"kind":"epsg"}, "terrain_transform":transform, "window":[0,0,width,height],
+            "geometry_file":"unused", "mesh_files":[], "owner_cells":[], "storage_areas_file":"storage.wkb",
+            "storage_area_count":1, "profiles":[{"id":"max", "values_files":[], "storage_area_values_file":"levels"}],
+            "threads":1, "max_inflight_profiles":1, "max_working_bytes":1073741824u64},
+        "terrain_metadata":{"shape":[height,width], "transform":transform, "tile_shape":[256,256],
+            "tile_grid":[3,3], "selected_tiles":[0,1,2,3,4,5,6,7,8],
+            "mask":{"path":"mask", "dtype":"|u1", "shape":[tiles,65536]},
+            "perimeter":{"path":"perimeter", "dtype":"<f4", "shape":[tiles,513]}}})
+}
+
+/// Tiles are contoured on a dynamic schedule (no batch barrier); the product and the
+/// ordered units must not depend on the worker count, and must equal the serial
+/// batch implementation's product (pinned digest, recorded before the change).
+#[test]
+fn native_multi_tile_products_are_identical_for_every_worker_count() {
+    let folder = scratch();
+    let base = multi_tile_storage_fixture(&folder);
+    let mut expected: Option<(Vec<u8>, Vec<u8>)> = None;
+    for threads in [1, 2, 4, 8] {
+        let mut value = base.clone();
+        value["model"]["threads"] = threads.into();
+        let request: Request = serde_json::from_value(value).unwrap();
+        let out = folder.join(format!("t{threads}"));
+        let report = boundary_session::run(&request, &folder, &out).unwrap();
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["selected_tiles"], 9);
+        let profile = &report["profiles"][0];
+        let product = fs::read(out.join("max.geojson")).unwrap();
+        let units = fs::read(out.join("max.units.json")).unwrap();
+        if threads == 1 {
+            eprintln!(
+                "multi-tile product: {} bytes, fnv1a64 {:016x}; {} polygons, {} holes, {} vertices",
+                product.len(),
+                fnv1a64(&product),
+                profile["polygon_count"],
+                profile["hole_count"],
+                profile["vertex_count"]
+            );
+            // Non-trivial topology: many polygons, holes, and islands in holes.
+            assert!(profile["polygon_count"].as_u64().unwrap() > 100);
+            assert!(profile["hole_count"].as_u64().unwrap() > 50);
+        }
+        match &expected {
+            Some((p, u)) => {
+                assert!(p == &product, "product differs with {threads} workers");
+                assert!(u == &units, "units differ with {threads} workers");
+            }
+            None => expected = Some((product, units)),
+        }
+    }
+    let (product, _) = expected.unwrap();
+    assert_eq!(
+        (product.len(), fnv1a64(&product)),
+        PINNED_MULTI_TILE_PRODUCT
+    );
+    fs::remove_dir_all(folder).unwrap();
+}
+/// Recorded with the batch-barrier implementation (main 6327646).
+const PINNED_MULTI_TILE_PRODUCT: (usize, u64) = (2285871, 0x25e980b5019a3354);
