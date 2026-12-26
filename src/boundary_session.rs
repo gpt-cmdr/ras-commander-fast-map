@@ -589,12 +589,137 @@ fn values(path: &Path, n: usize) -> Result<Vec<f32>, MapError> {
 }
 fn atomic_json(path: &Path, value: &Value) -> Result<(), MapError> {
     let partial = path.with_extension("partial");
-    let mut file = fs::File::create(&partial)?;
+    // Buffered: the products are large coordinate arrays, written as many small
+    // serializer writes. The bytes are the same as an unbuffered write.
+    let mut file = std::io::BufWriter::with_capacity(1 << 20, fs::File::create(&partial)?);
     serde_json::to_writer(&mut file, value).map_err(|e| invalid(&e.to_string()))?;
     file.flush()?;
     drop(file);
     fs::rename(partial, path)?;
     Ok(())
+}
+/// Planned retained bytes of one completed contour unit (256 per vertex, 128 per
+/// ring, plus the unit container for the native method).
+fn retained_unit_bytes(unit: &contour::Unit, native: bool) -> Option<usize> {
+    unit.vertex_count()
+        .checked_mul(256)
+        .and_then(|vertices| {
+            unit.ring_count()
+                .checked_mul(128)
+                .and_then(|rings| vertices.checked_add(rings))
+        })
+        .and_then(|current| {
+            current.checked_add(if native {
+                std::mem::size_of::<contour::Unit>()
+            } else {
+                0
+            })
+        })
+}
+
+/// Runs `compute` for every selected tile on at most `workers` concurrent workers
+/// of the current Rayon pool and returns the results in tile order. Each worker
+/// takes the next unstarted tile as soon as it finishes one, so a slow tile no
+/// longer holds the other workers at a batch barrier. Every tile is computed
+/// independently, so results (and therefore products) are identical for any
+/// worker count. The retained-unit admission is the same sum as before, charged as
+/// tiles complete; no new tile starts once a tile or the admission has failed. A
+/// tile error is reported for the lowest failing tile.
+fn ordered_tiles<T, C, S>(
+    tiles: &[usize],
+    workers: usize,
+    retained: &mut usize,
+    size: S,
+    retained_limit: usize,
+    compute: C,
+) -> Result<Vec<T>, MapError>
+where
+    T: Send,
+    C: Fn((usize, &usize)) -> Result<T, MapError> + Sync,
+    S: Fn(&T) -> Option<usize> + Sync,
+{
+    struct State<T> {
+        next: usize,
+        retained: usize,
+        results: Vec<Option<T>>,
+        failed: Option<(usize, MapError)>,
+        budget: Option<MapError>,
+    }
+    let mut results = Vec::new();
+    results
+        .try_reserve_exact(tiles.len())
+        .map_err(|e| MapError::Budget(format!("boundary tile result slots: {e}")))?;
+    results.resize_with(tiles.len(), || None);
+    let state = std::sync::Mutex::new(State {
+        next: 0,
+        retained: *retained,
+        results,
+        failed: None,
+        budget: None,
+    });
+    let worker = || {
+        loop {
+            let row = {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.failed.is_some() || state.budget.is_some() || state.next >= tiles.len() {
+                    return;
+                }
+                state.next += 1;
+                state.next - 1
+            };
+            let result = compute((row, &tiles[row]));
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            match result {
+                Ok(value) => {
+                    match size(&value).and_then(|bytes| bytes.checked_add(state.retained)) {
+                        Some(total) => {
+                            state.retained = total;
+                            if total > retained_limit && state.budget.is_none() {
+                                state.budget = Some(MapError::Budget(
+                                    "boundary retained contour units exceed profile allowance"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        None => {
+                            state.budget.get_or_insert_with(|| {
+                                invalid("boundary retained units size overflow")
+                            });
+                        }
+                    }
+                    state.results[row] = Some(value);
+                }
+                Err(error) => {
+                    if state.failed.as_ref().is_none_or(|(first, _)| row < *first) {
+                        state.failed = Some((row, error));
+                    }
+                }
+            }
+        }
+    };
+    let workers = workers.clamp(1, tiles.len().max(1));
+    if workers == 1 {
+        worker();
+    } else {
+        rayon::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|_| worker());
+            }
+        });
+    }
+    let state = state.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, error)) = state.failed {
+        return Err(error);
+    }
+    if let Some(error) = state.budget {
+        return Err(error);
+    }
+    *retained = state.retained;
+    state
+        .results
+        .into_iter()
+        .map(|result| result.ok_or_else(|| invalid("boundary tile result missing")))
+        .collect()
 }
 fn horizontal_surface(water: f32, minimum: f32) -> Option<f32> {
     (water != sloping::NODATA && water > minimum + 0.001_f32).then_some(water)
@@ -1243,13 +1368,8 @@ fn execute(req: &Request, base: &Path, out: &Path, report: &mut Value) -> Result
             let mut surface_worker_seconds = 0.;
             let mut contour_worker_seconds = 0.;
             for source in &sources {
-                for (batch, tile_batch) in source
-                    .metadata
-                    .selected_tiles
-                    .chunks(tile_workers)
-                    .enumerate()
                 {
-                    let compute_tile = |(offset, &id): (usize, &usize)| -> Result<_, MapError> {
+                    let compute_tile = |(row, &id): (usize, &usize)| -> Result<_, MapError> {
                         let tick = Instant::now();
                         let sequence = (source.sequence_offset + id) as u64;
                         if native {
@@ -1286,7 +1406,7 @@ fn execute(req: &Request, base: &Path, out: &Path, report: &mut Value) -> Result
                                 ));
                             }
                         }
-                        let frame = source.data.frame(batch * tile_workers + offset)?;
+                        let frame = source.data.frame(row)?;
                         if native && frame.mask().iter().all(|&value| value == 0) {
                             return Ok((
                                 contour::Unit {
@@ -1388,36 +1508,17 @@ fn execute(req: &Request, base: &Path, out: &Path, report: &mut Value) -> Result
                         )?;
                         Ok((unit, surface_seconds, tick.elapsed().as_secs_f64()))
                     };
-                    let computed = tile_batch
-                        .par_iter()
-                        .enumerate()
-                        .map(compute_tile)
-                        .collect::<Result<Vec<_>, MapError>>()?;
+                    let computed = ordered_tiles(
+                        &source.metadata.selected_tiles,
+                        tile_workers,
+                        &mut retained_estimate,
+                        |(unit, _, _)| retained_unit_bytes(unit, native),
+                        allowance / 2,
+                        compute_tile,
+                    )?;
                     for (unit, surface_seconds, contour_seconds) in computed {
                         surface_worker_seconds += surface_seconds;
                         contour_worker_seconds += contour_seconds;
-                        retained_estimate = unit
-                            .vertex_count()
-                            .checked_mul(256)
-                            .and_then(|vertices| {
-                                unit.ring_count()
-                                    .checked_mul(128)
-                                    .and_then(|rings| vertices.checked_add(rings))
-                            })
-                            .and_then(|current| current.checked_add(retained_estimate))
-                            .and_then(|current| {
-                                current.checked_add(if native {
-                                    std::mem::size_of::<contour::Unit>()
-                                } else {
-                                    0
-                                })
-                            })
-                            .ok_or_else(|| invalid("boundary retained units size overflow"))?;
-                        if retained_estimate > allowance / 2 {
-                            return Err(MapError::Budget(
-                                "boundary retained contour units exceed profile allowance".into(),
-                            ));
-                        }
                         units.push(unit);
                     }
                 }
