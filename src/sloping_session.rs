@@ -72,6 +72,13 @@ pub struct PreparedSession {
 }
 
 impl PreparedSession {
+    /// Cell counts of the retained geometry's meshes, once loaded.
+    pub(crate) fn geometry_cell_counts(&self) -> Option<Vec<usize>> {
+        self.geometry
+            .as_ref()
+            .map(|(_, g)| g.0.iter().map(|m| m.cells.len()).collect())
+    }
+
     pub(crate) fn preparation_counts(&self) -> (u64, u64) {
         (self.terrain_preparations, self.geometry_preparations)
     }
@@ -407,20 +414,27 @@ fn render(
     products: &DerivedPlan<'_>,
     shear: Option<&ShearPlan>,
     source_shape: [usize; 2],
+    memory: Option<&[&[f32]]>,
     geometry_key: &str,
 ) -> Result<RenderedProfile, MapError> {
     let tick = Instant::now();
     let needs_cells = normals.is_some() || shear.is_some();
-    let cache_key = if (hydraulic_cache.is_some() || pinned.is_some()) && !needs_cells {
-        Some(hydraulic_key(
-            geometry_key,
-            options,
-            base,
-            &profile.values_files,
-        )?)
-    } else {
-        None
-    };
+    if memory.is_some() && needs_cells {
+        return Err(MapError::Unsupported(
+            "in-memory profile values are qualified for Depth/WSE only: velocity and shear stress read staged files".into(),
+        ));
+    }
+    let cache_key =
+        if memory.is_none() && (hydraulic_cache.is_some() || pinned.is_some()) && !needs_cells {
+            Some(hydraulic_key(
+                geometry_key,
+                options,
+                base,
+                &profile.values_files,
+            )?)
+        } else {
+            None
+        };
     let pinned_value = pinned.and_then(|p| {
         let guard = p.lock().unwrap();
         guard
@@ -438,7 +452,16 @@ fn render(
     let mut cell_values = Vec::new();
     if !hydraulic_reused {
         for ((mesh, stencil), filename) in meshes.iter().zip(stencils).zip(&profile.values_files) {
-            let wse = values(&model::resolve(base, filename), mesh.cells.len())?;
+            let mut wse: Vec<f32> = Vec::new();
+            // In-memory values are borrowed (zero copy); `new_prepared`
+            // gains one entry per mesh below, so its length is the index.
+            let wse_ref: &[f32] = match memory {
+                Some(all) => checked_memory(all[new_prepared.len()], mesh.cells.len())?,
+                None => {
+                    wse = values(&model::resolve(base, filename), mesh.cells.len())?;
+                    &wse
+                }
+            };
             // Only a staged mesh without owner cells has no faces; nothing reads it.
             if mesh.faces.is_empty() {
                 new_prepared.push(sloping::PreparedProfile::unread(options));
@@ -446,13 +469,14 @@ fn render(
                     face_waters.push(Vec::new());
                 }
             } else if normals.is_some() && options.corner_fit_bound.is_none() {
-                let (prep, fw) =
-                    sloping::prepare_profile_with_faces(mesh, stencil, &wse, 0.001, pool, options)?;
+                let (prep, fw) = sloping::prepare_profile_with_faces(
+                    mesh, stencil, wse_ref, 0.001, pool, options,
+                )?;
                 new_prepared.push(prep);
                 face_waters.push(fw);
             } else {
                 new_prepared.push(sloping::prepare_profile_with_options(
-                    mesh, stencil, &wse, 0.001, pool, options,
+                    mesh, stencil, wse_ref, 0.001, pool, options,
                 )?);
             }
             if needs_cells {
@@ -1141,6 +1165,20 @@ fn commit_report(out: &Path, report: &Value, exported_owners: bool) -> Result<()
     result
 }
 
+/// Caller-held profile values (`mesh_mapper`): the same length and finite
+/// checks as [`values`], without a copy.
+fn checked_memory(values: &[f32], count: usize) -> Result<&[f32], MapError> {
+    if values.len() != count {
+        return Err(MapError::Invalid("sloping profile length mismatch".into()));
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(MapError::Invalid(
+            "sloping profiles require finite cell WSE including virtual cells".into(),
+        ));
+    }
+    Ok(values)
+}
+
 fn values(path: &Path, count: usize) -> Result<Vec<f32>, MapError> {
     let expected = count
         .checked_mul(4)
@@ -1187,10 +1225,11 @@ pub fn run_with_output_options(
     session: Option<&mut PreparedSession>,
     output: Option<&crate::native_output::OutputOptions>,
 ) -> Result<Value, MapError> {
-    run_internal(req, base, out, session, output, None, false)
+    run_internal(req, base, out, session, output, None, None, false)
 }
 
-pub(crate) type FrameSink<'a> = dyn FnMut(&Profile, Vec<f32>, Value) -> Result<(), MapError> + 'a;
+pub(crate) type FrameSink<'a> =
+    dyn FnMut(&Profile, Vec<f32>, Vec<f32>, Value) -> Result<(), MapError> + 'a;
 
 pub(crate) fn run_to_sink(
     req: &Request,
@@ -1199,7 +1238,41 @@ pub(crate) fn run_to_sink(
     session: &mut PreparedSession,
     consumer: &mut FrameSink<'_>,
 ) -> Result<Value, MapError> {
-    run_internal(req, base, out, Some(session), None, Some(consumer), false)
+    run_internal(
+        req,
+        base,
+        out,
+        Some(session),
+        None,
+        Some(consumer),
+        None,
+        false,
+    )
+}
+
+/// Resident in-memory run (`mesh_mapper`): profile values come from
+/// caller-held slices (one per profile, one per mesh, in request order)
+/// instead of the profiles' `values_files`, and rendered Depth/WSE frames
+/// go to `consumer`. Nothing is written under `out`; it only anchors the
+/// aborted-session unit records, as with [`run_to_sink`].
+pub(crate) fn run_resident(
+    req: &Request,
+    base: &Path,
+    out: &Path,
+    session: &mut PreparedSession,
+    memory: &[&[&[f32]]],
+    consumer: &mut FrameSink<'_>,
+) -> Result<Value, MapError> {
+    run_internal(
+        req,
+        base,
+        out,
+        Some(session),
+        None,
+        Some(consumer),
+        Some(memory),
+        false,
+    )
 }
 
 pub(crate) fn plan_with_session(
@@ -1207,13 +1280,21 @@ pub(crate) fn plan_with_session(
     base: &Path,
     session: &mut PreparedSession,
 ) -> Result<u64, MapError> {
-    Ok(
-        run_internal(req, base, Path::new(""), Some(session), None, None, true)?["planned_bytes"]
-            .as_u64()
-            .unwrap(),
-    )
+    Ok(run_internal(
+        req,
+        base,
+        Path::new(""),
+        Some(session),
+        None,
+        None,
+        None,
+        true,
+    )?["planned_bytes"]
+        .as_u64()
+        .unwrap())
 }
 
+#[allow(clippy::too_many_arguments)] // File, sink and in-memory deliveries share one render.
 fn run_internal(
     req: &Request,
     base: &Path,
@@ -1221,6 +1302,7 @@ fn run_internal(
     mut session: Option<&mut PreparedSession>,
     output: Option<&crate::native_output::OutputOptions>,
     mut consumer: Option<&mut FrameSink<'_>>,
+    memory: Option<&[&[&[f32]]]>,
     plan_only: bool,
 ) -> Result<Value, MapError> {
     let native_grid = match (req.schema.as_str(), req.grid_contract.as_ref()) {
@@ -1402,6 +1484,24 @@ fn run_internal(
         return Err(MapError::Unsupported(
             "velocity is not qualified with storage-area surfaces".into(),
         ));
+    }
+    if let Some(all) = memory {
+        // Caller-held values (mesh_mapper) ride the plain Depth/WSE consumer
+        // path only: every other values consumer reads staged files.
+        if consumer.is_none()
+            || all.len() != req.profiles.len()
+            || all.iter().any(|m| m.len() != req.mesh_files.len())
+            || req.velocity_normals_files.is_some()
+            || req.shear_stress.is_some()
+            || storage
+            || req.geotiff_outputs
+            || req.stream_outputs
+            || !matches!(req.accelerator, crate::gpu::Accelerator::Cpu)
+        {
+            return Err(MapError::Unsupported(
+                "in-memory profile values require plain Depth/WSE delivery to a consumer on the CPU backend".into(),
+            ));
+        }
     }
     let mut ids = HashSet::new();
     for profile in &req.profiles {
@@ -2865,6 +2965,13 @@ fn run_internal(
                             &plan,
                             shear_plan.as_ref(),
                             [terrain.width, terrain.height],
+                            memory.map(|all| {
+                                all[req
+                                    .profiles
+                                    .iter()
+                                    .position(|p| std::ptr::eq(p, profile))
+                                    .expect("batch profile belongs to the request")]
+                            }),
                             &key,
                         )
                     })?;
@@ -2900,8 +3007,8 @@ fn run_internal(
                             if let Some(record) = &corner_bound {
                                 unit["corner_fit_bound"] = record.clone();
                             }
-                            drop(wse);
-                            consumer(profile, depth, unit.clone())?;
+
+                            consumer(profile, depth, wse, unit.clone())?;
                             report["profiles"].as_array_mut().unwrap().push(unit);
                             continue;
                         }

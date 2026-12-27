@@ -66,6 +66,7 @@ mod geotiff;
 pub mod gpu;
 pub mod horizontal;
 pub mod interp;
+pub mod mesh_mapper;
 pub mod model;
 pub mod native_output;
 pub mod one_d;

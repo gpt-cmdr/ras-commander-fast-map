@@ -771,10 +771,41 @@ fn select_area_matched(
     Ok((keep, kept + remaining as u64))
 }
 
+/// Where a [`Writer`] encodes: a file, or memory for in-process delivery.
+/// Both seek back to patch the first-IFD offset at finish.
+enum Sink {
+    File(BufWriter<File>),
+    Memory(std::io::Cursor<Vec<u8>>),
+}
+
+impl Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Sink::File(f) => f.write(buf),
+            Sink::Memory(c) => c.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Sink::File(f) => f.flush(),
+            Sink::Memory(c) => c.flush(),
+        }
+    }
+}
+
+impl Seek for Sink {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match self {
+            Sink::File(f) => f.seek(pos),
+            Sink::Memory(c) => c.seek(pos),
+        }
+    }
+}
+
 /// Incremental final-format writer. Product rows arrive from the top, complete and
 /// consecutive; the file is valid only after [`Writer::finish`].
 pub struct Writer {
-    file: BufWriter<File>,
+    file: Sink,
     pos: u64,
     big: bool,
     layout: Layout,
@@ -827,6 +858,27 @@ impl Writer {
     /// [`Self::create`] with an EPSG code or verbatim GeoKeys.
     pub fn create_crs(
         path: &Path,
+        layout: &Layout,
+        crs: &crate::crs::OutputCrs,
+    ) -> Result<Self, MapError> {
+        let file = BufWriter::with_capacity(
+            1 << 20,
+            File::create(path).map_err(|e| MapError::Io(format!("{}: {e}", path.display())))?,
+        );
+        Self::start(Sink::File(file), layout, crs)
+    }
+
+    /// A writer that encodes into memory; retrieve the bytes with
+    /// [`Self::finish_to_bytes`]. Byte-identical to the file writer.
+    pub fn create_crs_in_memory(
+        layout: &Layout,
+        crs: &crate::crs::OutputCrs,
+    ) -> Result<Self, MapError> {
+        Self::start(Sink::Memory(std::io::Cursor::new(Vec::new())), layout, crs)
+    }
+
+    fn start(
+        mut file: Sink,
         layout: &Layout,
         crs: &crate::crs::OutputCrs,
     ) -> Result<Self, MapError> {
@@ -908,10 +960,6 @@ impl Writer {
                 None
             };
         let big = worst > CLASSIC_LIMIT;
-        let mut file = BufWriter::with_capacity(
-            1 << 20,
-            File::create(path).map_err(|e| MapError::Io(format!("{}: {e}", path.display())))?,
-        );
         let head: Vec<u8> = if big {
             [
                 b"II".as_slice(),
@@ -1292,7 +1340,23 @@ impl Writer {
     }
 
     /// Write the directories and close the file.
-    pub fn finish(mut self) -> Result<Summary, MapError> {
+    pub fn finish(self) -> Result<Summary, MapError> {
+        Ok(self.finish_parts()?.0)
+    }
+
+    /// [`Self::finish`] for an in-memory writer: also return the encoded
+    /// TIFF bytes. A file writer here is an internal error.
+    pub fn finish_to_bytes(self) -> Result<(Summary, Vec<u8>), MapError> {
+        let (summary, sink) = self.finish_parts()?;
+        match sink {
+            Sink::Memory(cursor) => Ok((summary, cursor.into_inner())),
+            Sink::File(_) => Err(MapError::Internal(
+                "finish_to_bytes on a file writer".into(),
+            )),
+        }
+    }
+
+    fn finish_parts(mut self) -> Result<(Summary, Sink), MapError> {
         if self.rows_in != self.layout.window_height
             || self.levels.iter().any(|l| l.received != l.height)
         {
@@ -1390,24 +1454,24 @@ impl Writer {
                 "final_format classic TIFF size bound exceeded".into(),
             ));
         }
-        let mut file = self
-            .file
-            .into_inner()
-            .map_err(|e| MapError::Io(format!("final_format flush: {}", e.error())))?;
+        self.file
+            .flush()
+            .map_err(|e| MapError::Io(format!("final_format flush: {e}")))?;
         if self.big {
-            file.seek(SeekFrom::Start(8))?;
-            file.write_all(&first.to_le_bytes())?;
+            self.file.seek(SeekFrom::Start(8))?;
+            self.file.write_all(&first.to_le_bytes())?;
         } else {
-            file.seek(SeekFrom::Start(4))?;
-            file.write_all(&(first as u32).to_le_bytes())?;
+            self.file.seek(SeekFrom::Start(4))?;
+            self.file.write_all(&(first as u32).to_le_bytes())?;
         }
-        file.flush()?;
-        Ok(Summary {
+        self.file.flush()?;
+        let summary = Summary {
             valid_pixels: self.valid,
             tiles,
             shared_nodata_tiles: self.shared_tiles,
             file_bytes: self.pos,
-        })
+        };
+        Ok((summary, self.file))
     }
 }
 
@@ -1451,6 +1515,30 @@ pub fn write_crs(
         writer.write_rows(chunk, pool)?;
     }
     writer.finish()
+}
+
+/// [`write_crs`] into memory: the same bytes the file writer produces,
+/// returned instead of written.
+pub fn write_crs_to_bytes(
+    values: &[f32],
+    layout: &Layout,
+    crs: &crate::crs::OutputCrs,
+    pool: &rayon::ThreadPool,
+) -> Result<(Summary, Vec<u8>), MapError> {
+    if layout
+        .window_width
+        .checked_mul(layout.window_height)
+        .is_none_or(|n| n != values.len())
+    {
+        return Err(MapError::Invalid(
+            "final_format buffer dimensions mismatch".into(),
+        ));
+    }
+    let mut writer = Writer::create_crs_in_memory(layout, crs)?;
+    for chunk in values.chunks(layout.window_width * layout.block) {
+        writer.write_rows(chunk, pool)?;
+    }
+    writer.finish_to_bytes()
 }
 
 #[cfg(test)]
