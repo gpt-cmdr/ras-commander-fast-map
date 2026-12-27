@@ -470,3 +470,114 @@ fn resident_mapper_refuses_bad_values_and_unsupported_requests() {
         "unsupported"
     );
 }
+
+fn mapper_with(m: &Model, changes: &[(&str, Value)]) -> Result<MeshMapper, String> {
+    let mut request = m.request.clone();
+    for (key, value) in changes {
+        request[*key] = value.clone();
+    }
+    let req: Request = serde_json::from_value(request).unwrap();
+    MeshMapper::prepare(req, &m.fixture.0).map_err(|e| e.kind().to_string())
+}
+
+#[test]
+fn thread_count_is_checked_before_a_pool_starts() {
+    let m = model();
+    for threads in [0, 65, 1_000_000] {
+        let refused = mapper_with(&m, &[("threads", json!(threads))]);
+        assert_eq!(refused.unwrap_err(), "invalid", "{threads}");
+    }
+    assert!(mapper_with(&m, &[("threads", json!(64))]).is_ok());
+}
+
+#[test]
+fn last_report_belongs_to_the_latest_call() {
+    let m = model();
+    let mut mapper = mapper_with(&m, &[]).unwrap();
+    let good = m.profiles[0].as_slice();
+    mapper.map_wse(&[good]).unwrap();
+    assert_eq!(mapper.last_report().unwrap()["status"], "complete");
+
+    let mut nan = m.profiles[0].clone();
+    nan[0] = f32::NAN;
+    assert!(mapper.map_wse(&[nan.as_slice()]).is_err());
+    let aborted = mapper.last_report().expect("the aborted report is kept");
+    assert_ne!(aborted["status"], "complete");
+    assert!(!aborted["error"].is_null());
+
+    mapper.map_wse(&[good]).unwrap();
+    assert!(mapper.map_wse(&[&good[1..]]).is_err());
+    assert!(mapper.last_report().is_none(), "refused before a report");
+}
+
+#[test]
+fn retained_batch_rasters_count_towards_the_budget() {
+    let m = model();
+    let good = m.profiles[0].as_slice();
+    let mut mapper = mapper_with(&m, &[]).unwrap();
+    mapper.map_wse(&[good]).unwrap();
+    let planned = mapper.last_report().unwrap()["planned_bytes"]
+        .as_u64()
+        .unwrap();
+    let pair = (NX * NY * (SIZE * SIZE) as usize * 8) as u64;
+
+    // Room for the work and one raster pair, but not for a batch of them.
+    let budget = ("max_working_bytes", json!(planned + pair));
+    let mut mapper = mapper_with(&m, &[budget]).unwrap();
+    mapper.map_wse(&[good]).unwrap();
+    let storm: &[&[f32]] = &[good];
+    let refused = mapper.map_wse_batch(&[storm; 3]).unwrap_err();
+    assert_eq!(refused.kind(), "budget");
+    // More rasters than the whole budget are refused without rendering.
+    let storms = vec![storm; ((planned + pair) / pair) as usize + 1];
+    assert_eq!(mapper.map_wse_batch(&storms).unwrap_err().kind(), "budget");
+    assert!(mapper.last_report().is_none());
+}
+
+#[test]
+fn geotiff_writers_are_admitted_before_they_allocate() {
+    let m = model();
+    let good = m.profiles[0].as_slice();
+    // A small window inside a grid whose overview state alone takes gigabytes.
+    let huge: FinalFormat = serde_json::from_value(json!({
+        "nodata": -9999.0, "block_size": 256, "zlevel": 6,
+        "overview_factors": [2], "overview_resampling": "area_matched",
+        "full_grid": {"width": 100_000, "height": 100_000, "row_offset": 0,
+            "col_offset": 0, "transform": [0., 1., 0., NY as f64 * SIZE, 0., -1.]}}))
+    .unwrap();
+    let mut mapper = mapper_with(&m, &[]).unwrap();
+    let refused = mapper.geotiff_bytes(&[good], Product::Depth, &huge);
+    assert_eq!(refused.unwrap_err().kind(), "budget");
+    assert_eq!(
+        mapper.preparation_counts(),
+        (0, 0),
+        "refused before mapping"
+    );
+
+    let rasters = mapper.map_wse(&[good]).unwrap();
+    let path = m.fixture.0.join("huge.tif");
+    let refused = mapper.write_geotiff(&rasters, Product::Depth, &huge, &path);
+    assert_eq!(refused.unwrap_err().kind(), "budget");
+    assert!(!path.exists());
+}
+
+#[test]
+fn encoded_bytes_never_outgrow_their_limit() {
+    let format: FinalFormat =
+        serde_json::from_value(json!({"nodata":-9999.0,"block_size":16,"zlevel":6})).unwrap();
+    let values: Vec<f32> = (0..64 * 64).map(|i| (i as f32 * 0.37).sin()).collect();
+    let layout = final_tiff::Layout::new(&format, 64, 64, [0., 1., 0., 64., 0., -1.]).unwrap();
+    let crs = ras_commander_fast_map::crs::OutputCrs::Epsg(3857);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let encode = |limit| final_tiff::write_crs_to_bytes(&values, &layout, &crs, &pool, limit);
+    let (_, bytes) = encode(u64::MAX).unwrap();
+    let exact = bytes.len() as u64;
+    let (_, again) = encode(exact).unwrap();
+    assert_eq!(again, bytes);
+    assert!(again.capacity() <= bytes.len());
+    assert_eq!(encode(exact - 1).unwrap_err().kind(), "budget");
+    assert_eq!(encode(0).unwrap_err().kind(), "budget");
+}

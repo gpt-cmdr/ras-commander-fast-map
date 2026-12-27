@@ -53,6 +53,9 @@ struct WindowData {
     weights: Option<sloping::PixelWeights>,
 }
 
+/// Allowance of the resident terrain block cache in every session plan.
+const TERRAIN_CACHE_BYTES: u64 = 64 << 20;
+
 /// One explicitly owned, serialized native session. One complete geometry and
 /// terrain share bounded LRU window and hydraulic caches. Dropping releases all.
 #[derive(Default)]
@@ -77,6 +80,20 @@ impl PreparedSession {
         self.geometry
             .as_ref()
             .map(|(_, g)| g.0.iter().map(|m| m.cells.len()).collect())
+    }
+
+    /// Bytes the session holds between runs: the terrain block cache allowance,
+    /// the admitted geometry, and the window and hydraulic caches.
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        let terrain = if self.terrain.is_some() {
+            TERRAIN_CACHE_BYTES
+        } else {
+            0
+        };
+        terrain
+            .saturating_add(self.geometry_resident)
+            .saturating_add(self.windows.bytes())
+            .saturating_add(self.hydraulics.lock().unwrap().bytes())
     }
 
     pub(crate) fn preparation_counts(&self) -> (u64, u64) {
@@ -1524,7 +1541,7 @@ fn run_internal(
             sum.checked_add(fs::metadata(model::resolve(base, p))?.len())
                 .ok_or_else(|| MapError::Budget("sloping geometry size overflow".into()))
         })?;
-    let cache = 64_u64 << 20;
+    let cache = TERRAIN_CACHE_BYTES;
     let persistent_bytes = if session.is_some() {
         req.window_cache_bytes
     } else {

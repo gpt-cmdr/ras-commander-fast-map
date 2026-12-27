@@ -143,7 +143,10 @@ impl std::error::Error for MapError {}
 
 impl From<std::io::Error> for MapError {
     fn from(e: std::io::Error) -> Self {
-        MapError::Io(e.to_string())
+        match e.kind() {
+            std::io::ErrorKind::OutOfMemory => MapError::Budget(e.to_string()),
+            _ => MapError::Io(e.to_string()),
+        }
     }
 }
 

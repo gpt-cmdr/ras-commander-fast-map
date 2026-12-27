@@ -138,9 +138,16 @@ impl MeshMapper {
         {
             return Err(unsupported("profile side files are not read in memory"));
         }
+        // The range every mapping call accepts, checked before threads start.
+        if !(1..=64).contains(&request.threads) {
+            return Err(MapError::Invalid(format!(
+                "resident mesh mapper: threads must be 1 to 64, not {}",
+                request.threads
+            )));
+        }
         let crs = crate::crs::OutputCrs::resolve(request.epsg, request.crs_geokeys.as_ref())?;
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(request.threads.max(1))
+            .num_threads(request.threads)
             .build()
             .map_err(|e| MapError::Internal(format!("resident mapper pool: {e}")))?;
         let scratch = std::env::temp_dir().join(format!(
@@ -197,7 +204,8 @@ impl MeshMapper {
         self.session.preparation_counts()
     }
 
-    /// The full session report of the last mapping call.
+    /// The full session report of the last mapping call, complete or
+    /// aborted. `None` if that call was refused before it had a report.
     pub fn last_report(&self) -> Option<&Value> {
         self.last_report.as_ref()
     }
@@ -242,13 +250,36 @@ impl MeshMapper {
         Ok(())
     }
 
+    /// Bytes of `layers` 4-byte rasters over the window.
+    fn raster_bytes(&self, layers: usize) -> Result<u64, MapError> {
+        let [_, _, width, height] = self.template.window;
+        [width, height, layers]
+            .iter()
+            .try_fold(4_u64, |n, &v| n.checked_mul(v as u64))
+            .ok_or_else(|| MapError::Budget("resident output size overflow".into()))
+    }
+
+    /// `max_working_bytes` less `held` bytes that stay allocated beside the work.
+    fn budget_beside(&self, held: u64, what: &str) -> Result<u64, MapError> {
+        let budget = self.template.max_working_bytes;
+        budget.checked_sub(held).ok_or_else(|| {
+            MapError::Budget(format!(
+                "resident mesh mapper: {what} need {held} bytes of the {budget}-byte budget"
+            ))
+        })
+    }
+
+    /// Map `storms` while `retained` bytes of output stay allocated.
     fn run(
         &mut self,
         storms: &[&[&[f32]]],
+        retained: u64,
         consumer: &mut sloping_session::FrameSink<'_>,
     ) -> Result<(), MapError> {
+        self.last_report = None;
         self.check_shape(storms)?;
-        let req = self.request_for(storms.len());
+        let mut req = self.request_for(storms.len());
+        req.max_working_bytes = self.budget_beside(retained, "the outputs")?;
         let report = sloping_session::run_resident(
             &req,
             &self.base,
@@ -257,15 +288,17 @@ impl MeshMapper {
             storms,
             consumer,
         )?;
-        if report["status"] != "complete" {
-            return Err(MapError::Invalid(format!(
+        let outcome = if report["status"] == "complete" {
+            self.cell_counts = self.session.geometry_cell_counts();
+            Ok(())
+        } else {
+            Err(MapError::Invalid(format!(
                 "resident mesh mapper: incomplete mapped batch: {}",
                 report["error"]
-            )));
-        }
-        self.cell_counts = self.session.geometry_cell_counts();
+            )))
+        };
         self.last_report = Some(report);
-        Ok(())
+        outcome
     }
 
     /// Map one storm's per-mesh cell WSE slices to Depth/WSE rasters.
@@ -281,12 +314,15 @@ impl MeshMapper {
     /// Map a storm batch (`[storm][mesh][cell]`) in one resident run, in
     /// input order. This is the campaign shape: geometry, terrain and
     /// window weights are prepared once for the whole batch (and reused
-    /// across batches), instead of once per storm file.
+    /// across batches), instead of once per storm file. Every raster of the
+    /// batch is held until it returns, so all of them count towards
+    /// `max_working_bytes`; split a batch that is refused.
     pub fn map_wse_batch(&mut self, storms: &[&[&[f32]]]) -> Result<Vec<MappedRasters>, MapError> {
         let [_, _, width, height] = self.template.window;
         let geo_transform = self.geo_transform();
+        let retained = self.raster_bytes(storms.len().saturating_mul(2))?;
         let mut out: Vec<MappedRasters> = Vec::with_capacity(storms.len());
-        self.run(storms, &mut |_, depth, wse, _| {
+        self.run(storms, retained, &mut |_, depth, wse, _| {
             out.push(MappedRasters {
                 depth,
                 wse,
@@ -323,7 +359,9 @@ impl MeshMapper {
         let mut count: Vec<u32> = Vec::new();
         let mut max_depth: Vec<f32> = Vec::new();
         let mut max_wse: Vec<f32> = Vec::new();
-        self.run(storms, &mut |_, depth, wse, _| {
+        // Count, probability and the two maxima.
+        let retained = self.raster_bytes(4)?;
+        self.run(storms, retained, &mut |_, depth, wse, _| {
             if count.is_empty() {
                 count = vec![0; depth.len()];
                 max_depth = vec![f32::NAN; depth.len()];
@@ -360,25 +398,43 @@ impl MeshMapper {
         })
     }
 
+    /// What is left of `max_working_bytes` for encoded bytes while one raster
+    /// pair, the writer's scratch and the resident session are held.
+    fn encoding_budget(&self, layout: &final_tiff::Layout) -> Result<u64, MapError> {
+        let held = layout
+            .planned_bytes(self.template.threads)
+            .and_then(|n| n.checked_add(self.raster_bytes(2).ok()?))
+            .and_then(|n| n.checked_add(self.session.resident_bytes()))
+            .ok_or_else(|| MapError::Budget("GeoTIFF plan overflow".into()))?;
+        self.budget_beside(held, "the rasters, GeoTIFF writer and session")
+    }
+
     /// Map one storm and encode one product as final-format GeoTIFF
-    /// bytes in memory (the file writer's exact bytes).
+    /// bytes in memory (the file writer's exact bytes). The writer is
+    /// admitted against `max_working_bytes` before mapping, and the encoded
+    /// file may not outgrow what is left of it.
     pub fn geotiff_bytes(
         &mut self,
         values: &[&[f32]],
         product: Product,
         format: &crate::native_output::FinalFormat,
     ) -> Result<(final_tiff::Summary, Vec<u8>), MapError> {
+        let [_, _, width, height] = self.template.window;
+        let layout = final_tiff::Layout::new(format, width, height, self.geo_transform())?;
+        self.encoding_budget(&layout)?;
         let mapped = self.map_wse(values)?;
-        let layout =
-            final_tiff::Layout::new(format, mapped.width, mapped.height, mapped.geo_transform)?;
+        // The first call loads the session, which now also counts.
+        let max_encoded_bytes = self.encoding_budget(&layout)?;
         let raster = match product {
             Product::Depth => &mapped.depth,
             Product::Wse => &mapped.wse,
         };
-        final_tiff::write_crs_to_bytes(raster, &layout, &self.crs, &self.pool)
+        final_tiff::write_crs_to_bytes(raster, &layout, &self.crs, &self.pool, max_encoded_bytes)
     }
 
-    /// Write one already-mapped product as a final-format GeoTIFF file.
+    /// Write one already-mapped product as a final-format GeoTIFF file. The
+    /// writer is admitted against `max_working_bytes` before the file is
+    /// created.
     pub fn write_geotiff(
         &self,
         rasters: &MappedRasters,
@@ -388,6 +444,7 @@ impl MeshMapper {
     ) -> Result<final_tiff::Summary, MapError> {
         let layout =
             final_tiff::Layout::new(format, rasters.width, rasters.height, rasters.geo_transform)?;
+        self.encoding_budget(&layout)?;
         let raster = match product {
             Product::Depth => &rasters.depth,
             Product::Wse => &rasters.wse,
