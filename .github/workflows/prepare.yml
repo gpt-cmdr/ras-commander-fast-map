@@ -1,7 +1,7 @@
 name: Native preparation (fast-map-prepare)
 
 # fmt, clippy, tests and a locked release build of prepare/ against GEOS 3.13.1
-# (the release shapely 2.1.2 carries), on the CLB self-hosted Linux runner only.
+# (the release shapely 2.1.2 carries), on a GitHub-hosted Linux runner (see ci.yml).
 # GEOS comes from conda-forge through micromamba, as fim-commander's
 # fim-conflation CI does. The artifact is the Linux binary with the GEOS 3.13.1
 # shared libraries it was tested against (the binary finds them next to itself).
@@ -27,9 +27,9 @@ defaults:
 
 jobs:
   prepare:
-    # Pull requests from forks do not run here (no hosted fallback).
+    # Pull requests from forks do not run here.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, clb-ci-linux]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-map' && 'ubuntu-24.04' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     timeout-minutes: 45
     env:
       GEOS_ROOT: ${{ github.workspace }}/.geos
@@ -49,6 +49,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-bin: "false"
+          workspaces: prepare
       - name: GEOS 3.13.1 from conda-forge
         run: |
           set -euo pipefail

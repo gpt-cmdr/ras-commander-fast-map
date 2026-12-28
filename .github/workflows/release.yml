@@ -12,11 +12,10 @@ permissions:
   contents: read
 jobs:
   # Tag pushes and dispatches only (no pull_request), so no fork guard is needed. Every job,
-  # including ci.yml's rust and wheels, runs on CLB's self-hosted runners; there is no
-  # GitHub-hosted job. The CLB Linux runner has no gh CLI or Docker, so publication uses
-  # scripts/github_release.py for the GitHub Release and twine for PyPI.
+  # including ci.yml's rust and wheels, runs on a GitHub-hosted runner (see ci.yml).
+  # Publication uses scripts/github_release.py for the GitHub Release and twine for PyPI.
   version:
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-map' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     outputs:
       crates_publishable: ${{ steps.crates-gate.outputs.crates_publishable }}
     steps:
@@ -47,7 +46,7 @@ jobs:
   sdist:
     if: ${{ !inputs.publish_existing }}
     needs: version
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-map' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.99.1
@@ -73,7 +72,7 @@ jobs:
   github-release:
     if: ${{ !inputs.publish_existing }}
     needs: [version, qualified, sdist]
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-map' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     permissions:
       contents: write
     steps:
@@ -100,7 +99,7 @@ jobs:
   pypi:
     if: ${{ always() && vars.PUBLISH_PYPI == 'true' && needs.version.result == 'success' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_existing)) }}
     needs: [version, github-release]
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-map' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     environment: pypi
     permissions:
       contents: read
@@ -126,7 +125,7 @@ jobs:
   crates:
     if: ${{ always() && vars.PUBLISH_CRATES == 'true' && needs.version.result == 'success' && needs.version.outputs.crates_publishable == 'true' && (needs.github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_existing)) }}
     needs: [version, github-release]
-    runs-on: ["self-hosted", "Linux", "X64", "clb-ci-linux"]
+    runs-on: ${{ github.repository == 'gpt-cmdr/ras-commander-fast-map' && 'ubuntu-latest' || fromJSON('["self-hosted", "Linux", "X64", "clb-ci-linux"]') }}
     environment: crates-io
     steps:
       - uses: actions/checkout@v5

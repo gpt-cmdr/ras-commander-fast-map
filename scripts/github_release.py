@@ -1,7 +1,6 @@
 """Create or verify a GitHub Release through the REST API, without the gh CLI.
 
-Release publication runs on CLB's self-hosted Linux runner, which has no gh
-CLI. ``create`` requires the tag to exist and the release not to, uploads every
+Uses the REST API, so the runner needs no gh CLI. ``create`` requires the tag to exist and the release not to, uploads every
 asset to a draft, and publishes it only after all uploads succeed. ``download``
 fetches a published release's assets and checks them against its SHA256SUMS.
 Both read GITHUB_TOKEN and GITHUB_REPOSITORY from the Actions environment.
