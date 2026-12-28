@@ -13,11 +13,9 @@ builds report the source revision through `ras2fim-batch method`.
 5. Tag that clean qualified main commit vX.Y.Z and push the tag. Release CI
    builds wheels and source distribution, verifies provenance, then attaches
    artifacts and SHA256SUMS to a GitHub Release. Every release job runs on
-   CLB's self-hosted runners; none uses GitHub-hosted compute. Publication uses
-   scripts/github_release.py and twine because the CLB Linux runner has no gh
-   CLI or Docker.
+   a GitHub-hosted runner. Publication uses scripts/github_release.py and twine.
 6. Set PUBLISH_PYPI=true only after the pypi environment has a PYPI_API_TOKEN
-   scoped to this project. The self-hosted job uploads with twine and that
+   scoped to this project. The job uploads with twine and that
    token; it does not use trusted publishing. No token should appear in files,
    command output or repository history.
 7. Publish the crate from the qualified tag with cargo publish --locked, using

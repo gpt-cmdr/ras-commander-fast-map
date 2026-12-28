@@ -409,8 +409,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 struct Counting;
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+// SAFETY: every call forwards directly to `System` with the caller's layout; atomic counters are
+// side effects only.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: forwarded directly to the system allocator with the caller's layout.
         let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             let now = CURRENT.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
@@ -419,10 +422,12 @@ unsafe impl GlobalAlloc for Counting {
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+        // SAFETY: caller guarantees `p` was allocated with `layout` via this allocator.
         unsafe { System.dealloc(p, layout) };
         CURRENT.fetch_sub(layout.size(), Ordering::Relaxed);
     }
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: caller guarantees `p` was allocated with `layout` via this allocator and `size` is valid.
         let q = unsafe { System.realloc(p, layout, size) };
         if !q.is_null() {
             if size > layout.size() {
