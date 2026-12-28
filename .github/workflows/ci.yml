@@ -52,6 +52,7 @@ jobs:
             cargo publish --locked --dry-run
           fi
   wheels:
+    name: wheels (${{ matrix.platform }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
