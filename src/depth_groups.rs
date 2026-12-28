@@ -628,6 +628,7 @@ pub fn run_with_session(
                     let mut seen = false;
                     let mut consume = |_: &sloping_session::Profile,
                                        depth: Vec<f32>,
+                                       _wse: Vec<f32>,
                                        timing: Value|
                      -> Result<(), MapError> {
                         if seen || depth.len() != pixels(job)? {

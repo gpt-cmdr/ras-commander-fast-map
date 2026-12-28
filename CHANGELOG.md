@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Resident in-memory sloping mapper (`mesh_mapper::MeshMapper`).** Callers that already hold cell water-surface values in memory (for example a solver linking this crate, or campaign matrices read as arrays) can now map them without staging per-storm values files or reading rasters back. A mapper is prepared from an ordinary sloping request; terrain, geometry, ownership and window weights load on the first call through the same admission as a file run and are reused for every later call (`preparation_counts` stays at 1). `map_wse`/`map_wse_batch` borrow one `&[f32]` per mesh per storm — no copy before the render kernel — and go through the same session render, so the Depth/WSE rasters are bit-identical to the file-staged run's `depth.bin`/`wse.bin`. `exceedance` accumulates per-pixel counts, probability and finite maxima over a batch without retaining its rasters. `geotiff_bytes`/`write_geotiff` encode through the final-format writer, with bytes identical to the file writer's. Scope is the plain Depth/WSE products: velocity, derived products, shear stress, storage areas, the stored tile grid, GPU backends and file/stream delivery are refused at `prepare`. Rasters a call returns, the GeoTIFF writer and its encoded bytes count towards `max_working_bytes`, so a batch or grid that does not fit is a budget error before it is allocated. `last_report` describes the latest call, including an aborted one. No request, schema or existing API change. `examples/campaign_bridge_benchmark.rs` times cold per-storm file runs, a session file batch and the resident batch over one synthetic mesh/DEM, asserting bit identity before reporting.
+
 ## 0.25.2 - 2026-12-25
 
 Patch release: native inundation boundaries are about 2.3-2.6x faster at 4-8
