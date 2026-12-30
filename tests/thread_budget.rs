@@ -7,8 +7,11 @@
 //! - the threads named `terrio-par-*` (terrio's process-wide pool): at most one;
 //! - CPU time per thread (Linux `/proc/<pid>/task/*/schedstat`, nanoseconds;
 //!   Windows `QueryThreadCycleTime`, cycles calibrated against the wall clock),
-//!   each thread's share capped at the wall time between samples, from which
-//!   the CPU the child used over every `WINDOW` of wall time gives its
+//!   each advance of a thread's counter placed in the wall time just before it
+//!   was seen and never more than the time since the previous advance (Linux
+//!   brings a running thread's counter up to date only at scheduler ticks, several
+//!   samples apart), from which the CPU the child used over every `WINDOW` of
+//!   wall time gives its
 //!   busy threads: never more than the request's `threads` (plus `TOLERANCE`
 //!   for sampling skew);
 //! - for the record, OS threads and threads running or ready (Linux `R`; Windows
@@ -327,9 +330,12 @@ fn trace(child: &mut Child) -> Trace {
     // Thread id -> (latest name, seconds when the thread was first seen).
     let mut names: HashMap<u64, (String, f64)> = HashMap::new();
     let mut last: HashMap<u64, f64> = HashMap::new();
-    // (seconds, cumulative CPU nanoseconds of threads seen in consecutive samples).
+    // Seconds of each sample; the CPU seconds used before it are filled in below.
     let mut history: Vec<(f64, f64)> = Vec::new();
-    let mut cumulative = 0.0;
+    // Thread id -> seconds when its counter was last seen to advance.
+    let mut advanced: HashMap<u64, f64> = HashMap::new();
+    // Wall time in which one thread used one CPU, as (seconds, +1 or -1) at its ends.
+    let mut edges: Vec<(f64, f64)> = Vec::new();
     // Thread id -> CPU nanoseconds over consecutive samples.
     let mut per_thread: HashMap<u64, f64> = HashMap::new();
     let mut snapshots: Vec<HashMap<u64, f64>> = Vec::new();
@@ -342,10 +348,6 @@ fn trace(child: &mut Child) -> Trace {
         }
         if let Some(threads) = sampler.sample(pid) {
             let now = started.elapsed().as_secs_f64();
-            // One thread uses at most the wall time between two samples: this
-            // bounds a clock conversion that overstates (Windows cycle counts
-            // on a host whose cycle rate varies).
-            let interval_ns = history.last().map_or(0.0, |h| (now - h.0) * 1e9);
             let mut running = 0;
             let mut terrio_running = 0;
             let mut next = HashMap::new();
@@ -359,9 +361,19 @@ fn trace(child: &mut Child) -> Trace {
                 running += th.running as usize;
                 terrio_running += (th.running && name.starts_with("terrio-par")) as usize;
                 if let Some(before) = last.get(&th.tid) {
-                    let used = (th.cpu_ns - before).clamp(0.0, interval_ns);
-                    cumulative += used;
+                    // One thread uses at most the wall time since its counter last
+                    // advanced: this bounds a clock conversion that overstates
+                    // (Windows cycle counts on a host whose cycle rate varies), and
+                    // keeps the whole tick a Linux counter advances by at once.
+                    let since = advanced.entry(th.tid).or_insert(now);
+                    let used = (th.cpu_ns - before).clamp(0.0, (now - *since) * 1e9);
+                    if th.cpu_ns > *before {
+                        edges.extend([(now - used / 1e9, 1.0), (now, -1.0)]);
+                        *since = now;
+                    }
                     *per_thread.entry(th.tid).or_default() += used;
+                } else {
+                    advanced.insert(th.tid, now);
                 }
                 next.insert(th.tid, th.cpu_ns);
             }
@@ -369,7 +381,7 @@ fn trace(child: &mut Child) -> Trace {
                 snapshots.push(next.clone());
             }
             last = next;
-            history.push((now, cumulative));
+            history.push((now, 0.0));
             t.samples += 1;
             t.max_os_threads = t.max_os_threads.max(threads.len());
             t.max_running = t.max_running.max(running);
@@ -377,6 +389,20 @@ fn trace(child: &mut Child) -> Trace {
             *t.histogram.entry(running).or_default() += 1;
         }
         std::thread::sleep(Duration::from_micros(300));
+    }
+    // CPU used before each sample: the running total of threads on a CPU.
+    edges.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut at, mut on_cpu, mut cumulative) = (0.0, 0.0, 0.0);
+    let mut edges = edges.into_iter().peekable();
+    for (seconds, used) in &mut history {
+        while let Some((time, change)) = edges.next_if(|edge| edge.0 <= *seconds) {
+            cumulative += on_cpu * (time - at);
+            on_cpu += change;
+            at = time;
+        }
+        cumulative += on_cpu * (*seconds - at);
+        at = *seconds;
+        *used = cumulative;
     }
     // Busy threads over every span of at least `WINDOW` ending at a sample.
     let window = WINDOW.as_secs_f64();
@@ -387,7 +413,7 @@ fn trace(child: &mut Child) -> Trace {
         }
         let span = history[i].0 - history[j].0;
         if span >= window {
-            let busy = (history[i].1 - history[j].1) / (span * 1e9);
+            let busy = (history[i].1 - history[j].1) / span;
             if busy > t.max_busy && !snapshots.is_empty() {
                 let mut per: Vec<(String, f64)> = snapshots[i]
                     .iter()
@@ -412,7 +438,7 @@ fn trace(child: &mut Child) -> Trace {
     if let (Some(first), Some(end)) = (history.first(), history.last())
         && end.0 > first.0
     {
-        t.mean_busy = (end.1 - first.1) / ((end.0 - first.0) * 1e9);
+        t.mean_busy = (end.1 - first.1) / (end.0 - first.0);
     }
     t.terrio_threads = names
         .values()

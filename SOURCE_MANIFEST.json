@@ -504,7 +504,7 @@
     "tests/stored_grid_golden.rs": "081d68387c6acc813ffe480e45c4594144b20da65dd3e0cfced45b8f9908de46",
     "tests/terrain_crs.rs": "7e27161d9c9e6b6815b81949b238be90559d11f8a5dd3d2dc878ad41dc6bde61",
     "tests/terrain_scope.rs": "449da22ff0dcf231f62a4cbd7275c6450d2325e085aef6d49d78bc6f5b1ed0c0",
-    "tests/thread_budget.rs": "71bab0958a66b322624ca8fbbdf11d9cc1ddc84adc05a0d0be50464967da3b2a",
+    "tests/thread_budget.rs": "3c7ebfbb5c2dd9f9b0d06b10ec1d043ecbd1afd4cb5832bfcb3afb07ab970cf1",
     "tests/velocity.rs": "f2b94315082128f9a4f880f302988c41cce2bdb1d2eba74ac0213fd8bceb7ed6",
     "tests/velocity_native.rs": "b7403134c84832ee4b7c0821d470bcb5b7db7eb782ed65af0843b8e5db4512bb",
     "tests/whole_simulation.rs": "fd927148c538d6bdf6dcd3adba5af9b38e9fe2115ea60d5c5ef9aed653d8116d",
