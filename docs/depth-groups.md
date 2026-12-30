@@ -160,8 +160,8 @@ reconstruction between these reaches. Windows and terrain use the existing
 bounded caches. The terrain file's identity (path, size and modification time) is
 read before the first frame and compared once more before any raster is delivered;
 a file that changed in between aborts the request with `terrain changed during
-grouped mapping`. It is not looked up for every frame, because on network storage
-each lookup can take tens of milliseconds. A session accepts successive grouped requests and retains
+grouped mapping`. It is not looked up for every frame, so the number of lookups
+does not grow with the number of frames. A session accepts successive grouped requests and retains
 compatible parent preparation; source staging/waves are the caller's job.
 
 The plan includes mapping state, cache ceilings, resident accumulators, output
