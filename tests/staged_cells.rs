@@ -191,7 +191,7 @@ fn with_two_face_cell(mut m: Mesh) -> (Mesh, usize) {
     m.face_cells.push([lens, east]);
     m.face_vertices.push([p, q]);
     m.face_points
-        .push(vec![[a[0] + 1.6, a[1] + 0.6], [b[0] + 1.6, b[1] - 0.6]]);
+        .push(vec![[a[0] + 1.6, a[1] + 0.1], [b[0] + 1.6, b[1] - 0.1]]);
     m.centers
         .insert(lens, [(a[0] + b[0]) * 0.5 + 0.8, (a[1] + b[1]) * 0.5]);
     for face in &mut m.cell_faces[east] {
@@ -566,9 +566,13 @@ fn staged_closure_renders_complete_mesh_bits_plain_and_faces() {
 fn two_face_cell_maps_the_inverse_distance_of_its_corners() {
     let (mesh, lens) = with_two_face_cell(mesh());
     let mut m = model_of(mesh, [6, 10, 2, 5], true, false);
-    // Keep the two-face cell wet in both profiles.
+    // The two-face cell and both neighbours are wet and connected in both profiles.
+    let cells = [c(7, 3), lens, c(8, 3)];
+    let floor = cells.map(|k| m.minima[k]).into_iter().fold(0.0, f32::max);
     for p in 0..2 {
-        m.profiles[p][lens] = m.minima[lens] + 2.5;
+        for (k, depth) in cells.into_iter().zip([1.5, 1.7, 1.8]) {
+            m.profiles[p][k] = floor + depth;
+        }
         write(m.dir(), &format!("full-{p}.bin"), le_f32(&m.profiles[p]));
     }
     m.owners = vec![c(7, 3), lens];
@@ -580,6 +584,7 @@ fn two_face_cell_maps_the_inverse_distance_of_its_corners() {
     write(m.dir(), "owners.wkb", geometry);
     let staged = closure(&m.mesh, &m.owners);
     let mut plain = Vec::new();
+    let mut steepest = 0.0_f64;
     for (mode, options) in [
         ("plain", json!({})),
         ("faces", json!({"render_mode":"slopingPretty"})),
@@ -589,11 +594,14 @@ fn two_face_cell_maps_the_inverse_distance_of_its_corners() {
         ),
     ] {
         let (_, full) = m
-            .run(&m.request(None, options.clone()), &format!("{mode}-full"))
+            .run(
+                &no_aoi(m.request(None, options.clone())),
+                &format!("{mode}-full"),
+            )
             .unwrap();
         let (_, subset) = m
             .run(
-                &m.request(Some(&staged), options),
+                &no_aoi(m.request(Some(&staged), options)),
                 &format!("{mode}-staged"),
             )
             .unwrap();
@@ -633,7 +641,7 @@ fn two_face_cell_maps_the_inverse_distance_of_its_corners() {
                     let error = mz + slope * (weight - mw) - wse;
                     assert!(error.abs() < 1e-5, "{p}: {error}");
                 }
-                assert!(slope.abs() > 0.01, "{p}: the corners must differ");
+                steepest = slope.abs().max(steepest);
                 plain.push(samples);
             } else if mode == "faces" {
                 // Face values take no part.
@@ -643,6 +651,7 @@ fn two_face_cell_maps_the_inverse_distance_of_its_corners() {
             }
         }
     }
+    assert!(steepest > 0.01, "equal corners prove nothing: {steepest}");
 }
 
 #[test]

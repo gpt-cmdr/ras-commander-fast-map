@@ -497,7 +497,7 @@
     "tests/plan_bundle.rs": "b81c5e087f0c26e5d2c903b67d294e6eadb84903d27e15fa66a298e0ae146378",
     "tests/shear.rs": "78fecbe3c83a5fb7f203d2954431ee50b2a166eb320c324dd3f2d6e6b08428db",
     "tests/smoke_engine_wheel.py": "2c8b37e5c5c8af0f5f2cdb88ebd21ac5448b804944fa1b8c1edc8d191bd847cc",
-    "tests/staged_cells.rs": "957bb370fce9f9734bbd11f5cbe851aaeb9b5c24defff523650d72ad8c588f62",
+    "tests/staged_cells.rs": "8d778a40f072f50dad0dee4c792eedcca4280609179e18b83fe602973c4745ca",
     "tests/staged_cells_budget.rs": "23f9f618c1b8a65b5cf88b461775a66fbdadbe31ee949e531fb4444de3373861",
     "tests/storage_area.rs": "d19a962a3f6aa0e2cf3970f1fecab9a3b49e7159ce3d75817f9daea5e7df2e88",
     "tests/storage_session.rs": "e82d53384580c033cf09c4c23fb041bb5144aaaa2a3046b8c071c05e21eda273",
