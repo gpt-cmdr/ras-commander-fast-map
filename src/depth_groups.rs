@@ -5,6 +5,7 @@ use crate::{
     native_output::Compression,
     sloping_session::{self, PreparedSession},
 };
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -250,14 +251,52 @@ fn accumulate(acc: &mut [f32], depth: &[f32], threshold: f32) {
     }
 }
 
+/// Wet pixels (finite, above zero) and pixels a group retains, of one frame.
+fn frame_counts(depth: &[f32], threshold: f32, pool: &rayon::ThreadPool) -> (usize, usize) {
+    pool.install(|| {
+        depth
+            .par_chunks(CHUNK)
+            .map(|part| {
+                part.iter().fold((0, 0), |(wet, retained), &d| {
+                    let kept = d.is_finite() && d != crate::sloping::NODATA && d >= threshold;
+                    (
+                        wet + usize::from(d.is_finite() && d > 0.0),
+                        retained + usize::from(kept),
+                    )
+                })
+            })
+            .reduce(|| (0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    })
+}
+
+/// Refuse delivery when the terrain file is not the one the frames were mapped on.
+fn terrain_unchanged(path: &Path, before: &str) -> Result<(), MapError> {
+    if sloping_session::identity(path)? == before {
+        return Ok(());
+    }
+    Err(MapError::Invalid(
+        "terrain changed during grouped mapping".into(),
+    ))
+}
+
 enum Accumulator {
     Resident(Vec<f32>),
     Spill(PathBuf),
 }
 impl Accumulator {
-    fn update(&mut self, depth: &[f32], threshold: f32) -> Result<(), MapError> {
+    fn update(
+        &mut self,
+        depth: &[f32],
+        threshold: f32,
+        pool: &rayon::ThreadPool,
+    ) -> Result<(), MapError> {
         match self {
-            Self::Resident(acc) => accumulate(acc, depth, threshold),
+            // Each pixel depends only on itself, so the chunks are independent.
+            Self::Resident(acc) => pool.install(|| {
+                acc.par_chunks_mut(CHUNK)
+                    .zip(depth.par_chunks(CHUNK))
+                    .for_each(|(acc, depth)| accumulate(acc, depth, threshold));
+            }),
             Self::Spill(path) => {
                 let mut file = OpenOptions::new().read(true).write(true).open(path)?;
                 let mut bytes = vec![0; CHUNK * 4];
@@ -554,8 +593,8 @@ pub fn run_with_session(
     let execution = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
         || -> Result<(), MapError> {
             let setup = Instant::now();
-            let terrain_identity =
-                sloping_session::identity(&model::resolve(base, &req.model.terrain))?;
+            let terrain_path = model::resolve(base, &req.model.terrain);
+            let terrain_identity = session.begin_grouped_terrain(&terrain_path)?;
             let parent_key = sloping_session::geometry_key(&req.model, base)?;
             let parent_identity = format!(
                 "fnv1a64:{:016x}",
@@ -576,6 +615,7 @@ pub fn run_with_session(
                 // A CRS without an EPSG code: the caller's WKT, verbatim.
                 crate::crs::OutputCrs::GeoKeys(_) => req.crs_wkt.clone().unwrap_or_default(),
             };
+            let pool = session.pool()?;
             let mut accumulators = Vec::new();
             let mut slot = 0;
             for job in &req.jobs {
@@ -637,14 +677,7 @@ pub fn run_with_session(
                             ));
                         }
                         seen = true;
-                        let native_wet =
-                            depth.iter().filter(|d| d.is_finite() && **d > 0.0).count();
-                        let retained = depth
-                            .iter()
-                            .filter(|d| {
-                                d.is_finite() && **d != crate::sloping::NODATA && **d >= threshold
-                            })
-                            .count();
+                        let (native_wet, retained) = frame_counts(&depth, threshold, &pool);
                         let tick = Instant::now();
                         for (g, group) in job
                             .groups
@@ -654,7 +687,7 @@ pub fn run_with_session(
                         {
                             let _ = group;
                             let tick = Instant::now();
-                            accumulators[offset + g].update(&depth, threshold)?;
+                            accumulators[offset + g].update(&depth, threshold, &pool)?;
                             group_reduce_seconds[offset + g] += tick.elapsed().as_secs_f64();
                             if !layout[offset + g] {
                                 for key in ["scratch_read_bytes", "scratch_write_bytes"] {
@@ -758,6 +791,8 @@ pub fn run_with_session(
                 }
                 session.end_grouped_profile();
             }
+            // Every frame used the identity read before the first one.
+            terrain_unchanged(&terrain_path, &terrain_identity)?;
             let mut slot = 0;
             for (j, job) in req.jobs.iter().enumerate() {
                 let [col, row, width, height] = job.window;
@@ -892,6 +927,7 @@ pub fn run_with_session(
         },
     ));
     session.end_grouped_profile();
+    session.end_grouped_terrain();
     match execution {
         Ok(Ok(())) => report["status"] = "complete".into(),
         failure => {
@@ -962,5 +998,67 @@ mod tests {
         assert_eq!(a[6], 10001.0);
         accumulate(&mut a, &[0.5; 8], 0.5);
         assert_eq!(a[7], 2.0);
+    }
+
+    #[test]
+    fn parallel_counts_and_maxima_equal_the_serial_pass() {
+        let special = [
+            f32::NAN,
+            f32::INFINITY,
+            crate::sloping::NODATA,
+            0.0,
+            -0.0,
+            0.5,
+            f32::from_bits(0.5f32.to_bits() - 1),
+            10001.0,
+        ];
+        let frame = |seed: usize| -> Vec<f32> {
+            (0..3 * CHUNK + 7)
+                .map(|i| match (i * 31 + seed * 7) % 23 {
+                    k if k < special.len() => special[k],
+                    k => ((i * 2654435761 + seed) % 1000) as f32 / 300.0 - k as f32 / 20.0,
+                })
+                .collect()
+        };
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut serial = vec![f32::NAN; 3 * CHUNK + 7];
+            let mut parallel = Accumulator::Resident(serial.clone());
+            for seed in 0..3 {
+                let depth = frame(seed);
+                let wet = depth.iter().filter(|d| d.is_finite() && **d > 0.0).count();
+                let kept = |d: &f32| d.is_finite() && *d != crate::sloping::NODATA && *d >= 0.5;
+                let retained = depth.iter().filter(|d| kept(d)).count();
+                assert_eq!(frame_counts(&depth, 0.5, &pool), (wet, retained));
+                accumulate(&mut serial, &depth, 0.5);
+                parallel.update(&depth, 0.5, &pool).unwrap();
+            }
+            let Accumulator::Resident(parallel) = parallel else {
+                unreachable!()
+            };
+            assert!(
+                serial
+                    .iter()
+                    .zip(&parallel)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
+    }
+
+    #[test]
+    fn a_replaced_terrain_is_refused_and_read_once_until_then() {
+        let path = std::env::temp_dir().join(format!("fast-map-terrain-{}", std::process::id()));
+        fs::write(&path, b"one").unwrap();
+        let mut session = PreparedSession::default();
+        let before = session.begin_grouped_terrain(&path).unwrap();
+        terrain_unchanged(&path, &before).unwrap();
+        fs::write(&path, b"another").unwrap();
+        let refused = terrain_unchanged(&path, &before).unwrap_err();
+        fs::remove_file(&path).unwrap();
+        assert!(refused.to_string().contains("terrain changed"));
+        assert!(terrain_unchanged(&path, &before).is_err());
     }
 }
