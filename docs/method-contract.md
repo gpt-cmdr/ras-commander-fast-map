@@ -52,9 +52,10 @@ corners are not affected. A cell with one corner, or with two corners at the
 same point, is refused.
 
 The rule was measured on HEC-RAS 7.0.2 stored maps of three such cells in one
-model, with the terrain lowered so that every pixel was wet: 1,504 pixels agree
-within 0.00002 ft. It is a fit to RAS Mapper's output, not a documented HEC-RAS
-equation.
+model, with the terrain lowered so that every pixel was wet. All 1,504 pixels
+agree with RAS Mapper within 0.00004 ft in water surface and depth, and within
+1e-7 ft/s in velocity. It is a fit to RAS Mapper's output, not a documented
+HEC-RAS equation.
 
 ## Stored tile grid opt-in
 
