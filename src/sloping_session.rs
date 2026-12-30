@@ -118,8 +118,8 @@ impl PreparedSession {
         self.pool()?.install(work)
     }
     /// Read the terrain's file identity once for every frame until
-    /// [`Self::end_grouped_terrain`]: on network storage each lookup can take
-    /// tens of milliseconds. The caller compares it again before delivery.
+    /// [`Self::end_grouped_terrain`], so the lookups do not grow with the frames.
+    /// The caller compares it again before delivery.
     pub(crate) fn begin_grouped_terrain(&mut self, path: &Path) -> Result<String, MapError> {
         let found = identity(path)?;
         self.grouped_terrain = Some((path.to_path_buf(), found.clone()));
