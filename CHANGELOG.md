@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.26.1 - 2026-12-30
+
+Patch release: sloping maps of models that contain two-face cells.
+
 - **Cells with two faces are mapped.** A cell enclosed by one straight and one
   bent face has only two corners, and sloping requests that included one stopped
   with "sloping polygon requires at least three finite endpoints". The two
