@@ -15,7 +15,7 @@ use std::{
     collections::HashSet,
     fs,
     io::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -62,6 +62,8 @@ const TERRAIN_CACHE_BYTES: u64 = 64 << 20;
 pub struct PreparedSession {
     pinned_hydraulics: PinnedHydraulics,
     grouped_profile: bool,
+    /// Terrain path and identity a grouped request read once for all its frames.
+    grouped_terrain: Option<(PathBuf, String)>,
     terrain_preparations: u64,
     geometry_preparations: u64,
     terrain: Option<(String, Arc<NativeTerrain>)>,
@@ -113,11 +115,24 @@ impl PreparedSession {
         &self,
         work: impl FnOnce() -> Result<R, MapError> + Send,
     ) -> Result<R, MapError> {
+        self.pool()?.install(work)
+    }
+    /// Read the terrain's file identity once for every frame until
+    /// [`Self::end_grouped_terrain`]: on network storage each lookup can take
+    /// tens of milliseconds. The caller compares it again before delivery.
+    pub(crate) fn begin_grouped_terrain(&mut self, path: &Path) -> Result<String, MapError> {
+        let found = identity(path)?;
+        self.grouped_terrain = Some((path.to_path_buf(), found.clone()));
+        Ok(found)
+    }
+    pub(crate) fn end_grouped_terrain(&mut self) {
+        self.grouped_terrain = None;
+    }
+    pub(crate) fn pool(&self) -> Result<Arc<rayon::ThreadPool>, MapError> {
         self.pool
             .as_ref()
-            .ok_or_else(|| MapError::Internal("session has no pool".into()))?
-            .1
-            .install(work)
+            .map(|(_, pool)| pool.clone())
+            .ok_or_else(|| MapError::Internal("session has no pool".into()))
     }
     pub(crate) fn begin_grouped_profile(&mut self) {
         self.grouped_profile = true;
@@ -539,7 +554,7 @@ fn render(
     // The 2D render only, before any storage-area pool is composed.
     if let (Some(record), Some(excess)) = (
         corner_bound.as_mut(),
-        sloping::input_excess(&prepared, window, &wse, 0),
+        sloping::input_excess_in_pool(&prepared, window, &wse, 0, pool),
     ) {
         record["same_profile_out_of_range"] = excess.to_json();
     }
@@ -1552,6 +1567,7 @@ fn run_internal(
     } else {
         0
     };
+    let mut staged_key = None;
     let staged = match &req.staged_cells_files {
         Some(files) => {
             if files.len() != req.mesh_files.len() {
@@ -1593,15 +1609,10 @@ fn run_internal(
                 .and_then(|v| v.checked_add(pinned))
                 .and_then(|v| v.checked_add(old))
                 .ok_or_else(|| MapError::Budget("staged geometry plan overflow".into()))?;
-            Some(staged_geometry(
-                req,
-                files,
-                base,
-                session.as_deref(),
-                &key,
-                owners,
-                resident,
-            )?)
+            let loaded =
+                staged_geometry(req, files, base, session.as_deref(), &key, owners, resident)?;
+            staged_key = Some(key);
+            Some(loaded)
         }
         None => None,
     };
@@ -1704,21 +1715,22 @@ fn run_internal(
         return Err(MapError::Budget("sloping array plan exceeds budget".into()));
     }
     let key = if session.is_some() {
-        match &staged {
-            // Computed above with the owner sets, which the geometry now holds.
-            Some((geometry, _)) => {
-                geometry_key_with(req, base, geometry.2.as_ref().map(|g| g.owners.as_slice()))?
-            }
+        match staged_key {
+            // The identity the staged geometry was loaded or reused under.
+            Some(key) => key,
             None => geometry_key(req, base)?,
         }
     } else {
         String::new()
     };
     let terrain_path = model::resolve(base, &req.terrain);
-    let terrain_key = if session.is_some() {
+    let terrain_key = if let Some(s) = session.as_ref() {
         format!(
             "{}:{}:{}",
-            identity(&terrain_path)?,
+            match &s.grouped_terrain {
+                Some((path, found)) if path == &terrain_path => found.clone(),
+                _ => identity(&terrain_path)?,
+            },
             match &crs {
                 crate::crs::OutputCrs::Epsg(code) => code.to_string(),
                 crate::crs::OutputCrs::GeoKeys(keys) => format!("geokeys-{}", keys.fnv1a64()),
@@ -3601,7 +3613,9 @@ fn render_native_rows(
         finite_pixels += finite;
         flooded_pixels += flooded;
         finalize_seconds += tick.elapsed().as_secs_f64();
-        if let Some(part) = sloping::input_excess(&prepared, window, &wse, row * window.width) {
+        if let Some(part) =
+            sloping::input_excess_in_pool(&prepared, window, &wse, row * window.width, pool)
+        {
             let total = excess.get_or_insert(sloping::InputExcess {
                 wet_pixels: 0,
                 out_of_range_pixels: 0,

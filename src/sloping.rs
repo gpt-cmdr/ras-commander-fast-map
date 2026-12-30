@@ -1610,6 +1610,35 @@ pub fn input_excess(
     Some(result)
 }
 
+/// [`input_excess`] of a whole window, in parallel on `pool`. Counts add and the
+/// maximum is selected in pixel order, so the result does not depend on threads.
+pub(crate) fn input_excess_in_pool(
+    profiles: &[PreparedProfile],
+    window: &RasterWindow<'_>,
+    wse: &[f32],
+    start: usize,
+    pool: &rayon::ThreadPool,
+) -> Option<InputExcess> {
+    const PIXELS: usize = 32768;
+    let empty = input_excess(profiles, window, &[], start)?;
+    pool.install(|| {
+        wse.par_chunks(PIXELS)
+            .enumerate()
+            .map(|(i, part)| input_excess(profiles, window, part, start + i * PIXELS))
+            .reduce(
+                || Some(empty),
+                |a, b| {
+                    let (a, b) = (a?, b?);
+                    Some(InputExcess {
+                        wet_pixels: a.wet_pixels + b.wet_pixels,
+                        out_of_range_pixels: a.out_of_range_pixels + b.out_of_range_pixels,
+                        max_excess: a.max_excess.max(b.max_excess),
+                    })
+                },
+            )
+    })
+}
+
 fn depth_weight(wse: f32, elevation: f32) -> f32 {
     if wse == NODATA || elevation == NODATA || wse <= elevation {
         0.01_f32
@@ -3718,5 +3747,39 @@ mod bounded_corner_tests {
         let rows =
             input_excess(&[profile(Some(bounded(0.0)), 2.0)], &window, &wse[2..], 2).unwrap();
         assert_eq!((rows.wet_pixels, rows.out_of_range_pixels), (1, 0));
+
+        // The parallel test of a whole window equals the serial one.
+        let (width, height) = (32768, 3);
+        let count = width * height;
+        let owner: Vec<u32> = (0..count).map(|i| u32::from(i % 5 != 0)).collect();
+        let terrain = vec![0.0_f32; count];
+        let window = RasterWindow {
+            width,
+            height,
+            owner: &owner,
+            terrain: &terrain,
+            ..window
+        };
+        let wse: Vec<f32> = (0..count)
+            .map(|i| match i % 7 {
+                0 => f32::NAN,
+                k => 1.5 + k as f32 * 0.25 + i as f32 / count as f32,
+            })
+            .collect();
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let bounded = [profile(Some(bounded(0.0)), 2.0)];
+            for start in [0, 100] {
+                assert_eq!(
+                    input_excess_in_pool(&bounded, &window, &wse[start..], start, &pool),
+                    input_excess(&bounded, &window, &wse[start..], start)
+                );
+            }
+            let native = [profile(None, 0.0)];
+            assert!(input_excess_in_pool(&native, &window, &wse, 0, &pool).is_none());
+        }
     }
 }
