@@ -33,6 +33,29 @@ is supported or that outputs are identical to RAS Mapper. Numerical changes
 require deliberate method/schema versioning; existing schemas are not silently
 redirected to a different algorithm.
 
+## Two-face cells
+
+A cell can have only two faces: one straight face and one bent face that share
+both endpoints. Such a cell has two corners, so polygon weights do not exist.
+The mapper weights the two corners by inverse distance, as RAS Mapper does:
+
+```text
+wA = (1/dA) / (1/dA + 1/dB)      wB = 1 - wA
+```
+
+`dA` and `dB` are the distances from the pixel centre to the two corners. No
+weight goes to the faces, so `slopingPretty` without its two options gives the
+same surface as `sloping`. With depth weighting, each corner weight is
+multiplied by that corner's depth (at least 0.01). With shallow water reduced to
+horizontal, the existing rule applies unchanged. Cells with three or more
+corners are not affected. A cell with one corner, or with two corners at the
+same point, is refused.
+
+The rule was measured on HEC-RAS 7.0.2 stored maps of three such cells in one
+model, with the terrain lowered so that every pixel was wet: 1,504 pixels agree
+within 0.00002 ft. It is a fit to RAS Mapper's output, not a documented HEC-RAS
+equation.
+
 ## Stored tile grid opt-in
 
 The `sloping_native_grid`, `one_d_clipped_native_grid_diagnostic`, and

@@ -991,11 +991,16 @@ impl PolygonStencil {
         &scratch.weights
     }
 
+    /// Two endpoints describe a cell that one straight and one bent face enclose;
+    /// see [`Self::two_point_weights`].
     pub fn new(points: Vec<[f64; 2]>) -> Result<Self, MapError> {
         let n = points.len();
-        if n < 3 || points.iter().flatten().any(|v| !v.is_finite()) {
+        if n < 2
+            || points.iter().flatten().any(|v| !v.is_finite())
+            || (n == 2 && points[0] == points[1])
+        {
             return Err(MapError::Invalid(
-                "sloping polygon requires at least three finite endpoints".into(),
+                "sloping polygon requires at least two distinct finite endpoints".into(),
             ));
         }
         let corner_products = (0..n)
@@ -1005,6 +1010,19 @@ impl PolygonStencil {
             points,
             corner_products,
         })
+    }
+
+    /// RAS Mapper weights the two corners of a two-face cell by inverse distance.
+    /// Measured on HEC-RAS 7.0.2 stored maps; see "Two-face cells"
+    /// in `docs/method-contract.md`.
+    fn two_point_weights(&self, point: [f64; 2]) -> [f32; 2] {
+        let [a, b] = [0, 1].map(|i| {
+            let [dx, dy] = relative(self.points[i], point);
+            dx.hypot(dy)
+        });
+        // The endpoints are distinct, so the sum is positive.
+        let total = a + b;
+        [(b / total) as f32, (a / total) as f32]
     }
 
     pub fn weights<'a>(
@@ -1018,6 +1036,12 @@ impl PolygonStencil {
             return Err(MapError::Invalid(
                 "sloping weight scratch dimension or query is invalid".into(),
             ));
+        }
+        if n == 2 {
+            scratch
+                .weights
+                .copy_from_slice(&self.two_point_weights(point));
+            return Ok(&scratch.weights);
         }
         for i in 0..n {
             let value = cross(point, self.points[i], self.points[(i + 1) % n]) as f32;
@@ -1260,6 +1284,10 @@ impl CellStencil {
             self.polygon.square_weights(bounds, point, scratch);
         } else {
             self.polygon.weights(point, scratch)?;
+        }
+        if n == 2 {
+            scratch.keep_corner_weights();
+            return Ok(&scratch.donated);
         }
         for i in 0..n {
             let previous = (i + n - 1) % n;
@@ -1661,6 +1689,10 @@ impl WeightScratch {
         retain: bool,
     ) -> f32 {
         let n = corners.len();
+        if n == 2 {
+            self.keep_corner_weights();
+            return self.blend_donated(corners, faces, depths);
+        }
         for i in 0..n {
             let previous = (i + n - 1) % n;
             let next = (i + 1) % n;
@@ -1685,6 +1717,17 @@ impl WeightScratch {
             self.donated[next] -= donation;
             self.donated[n + i] = donation * 2.0;
         }
+        self.blend_donated(corners, faces, depths)
+    }
+
+    /// Corner weights of a two-face cell: RAS Mapper donates none to its faces.
+    fn keep_corner_weights(&mut self) {
+        self.donated[..2].copy_from_slice(&self.weights);
+        self.donated[2..].fill(0.0);
+    }
+
+    fn blend_donated(&mut self, corners: &[f32], faces: &[f32], depths: Option<&[f32]>) -> f32 {
+        let n = corners.len();
         let mut total = 0.0_f64;
         if let Some(depths) = depths {
             for (weight, &depth) in self.donated.iter_mut().zip(depths) {
@@ -2650,6 +2693,79 @@ mod tests {
             value.to_bits(),
             fresh.paint_with_faces(&corners, &faces, None).to_bits()
         );
+    }
+
+    #[test]
+    fn two_face_cell_blends_its_corners_by_inverse_distance() {
+        // One straight face from A to B; the bent face is only in the ring.
+        let (a, b) = ([0., 0.], [0., -300.]);
+        let polygon = PolygonStencil::new(vec![a, b]).unwrap();
+        let stencil = CellStencil {
+            square_center: None,
+            square: polygon.square_bounds(),
+            polygon,
+            physical_ring: vec![a, b, [100., -200.], [80., -40.]],
+            corners: vec![[0, 0], [1, 0]],
+            faces: vec![[0, 0], [1, 0]],
+            elevations: None,
+        };
+        assert!(stencil.square.is_none());
+        let (corners, faces) = ([321.0_f32, 320.0], [500.0_f32, -500.0]);
+        // Reused scratch from a larger cell must not leak into this one.
+        let mut scratch = WeightScratch::new(6);
+        scratch.clipped = true;
+        for (point, near) in [
+            ([0., -150.], 0.5_f32),
+            ([0., -75.], 0.75),
+            ([90., 120.], 0.0), // 150 from A, hypot(90, 420) from B; checked below
+            (a, 1.0),
+            (b, 0.0),
+        ] {
+            let near = if point == [90., 120.] {
+                let far = 90_f64.hypot(420.);
+                (far / (far + 150.)) as f32
+            } else {
+                near
+            };
+            let weights = stencil.plain_weights(point, &mut scratch).unwrap().to_vec();
+            assert_eq!(weights.len(), 2);
+            assert_eq!(weights[0], near);
+            assert!((weights[0] + weights[1] - 1.0).abs() <= f32::EPSILON);
+            assert!(!stencil.history_sensitive(&scratch));
+            let plain = paint_corner_values(&weights, &corners).unwrap();
+            // Faces take no part, with or without retained donation history.
+            for retain in [false, true] {
+                let donated = stencil
+                    .donated_weights_with_history(point, &mut scratch, retain)
+                    .unwrap();
+                assert_eq!(donated, [weights[0], weights[1], 0.0, 0.0]);
+                stencil.plain_weights(point, &mut scratch).unwrap();
+                let painted = scratch.paint_with_face_history(&corners, &faces, None, retain);
+                assert!((painted - plain).abs() <= 1e-4, "{painted} {plain}");
+            }
+            // Depth weighting scales the same two weights.
+            stencil.plain_weights(point, &mut scratch).unwrap();
+            let depths = [2.0_f32, 0.5, 9.0, 9.0];
+            let painted = scratch.paint_with_faces(&corners, &faces, Some(&depths));
+            let (wa, wb) = (f64::from(weights[0]) * 2.0, f64::from(weights[1]) * 0.5);
+            let expected = (321.0 * wa + 320.0 * wb) / (wa + wb);
+            assert!(
+                (f64::from(painted) - expected).abs() <= 1e-3,
+                "{painted} {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn degenerate_polygons_are_refused() {
+        for points in [
+            vec![],
+            vec![[1., 1.]],
+            vec![[1., 1.], [1., 1.]],
+            vec![[1., 1.], [f64::NAN, 2.]],
+        ] {
+            assert!(PolygonStencil::new(points).is_err());
+        }
     }
 
     #[test]

@@ -166,6 +166,48 @@ fn mesh() -> Mesh {
     }
 }
 
+/// Vertical face column and row that `with_two_face_cell` splits.
+const LENS: [usize; 2] = [8, 3];
+
+/// Splits one interior face into a two-face cell: its straight west face and a
+/// face bent into the eastern neighbour share both endpoints. Physical cells
+/// stay first, so the new cell takes the first ghost's index.
+fn with_two_face_cell(mut m: Mesh) -> (Mesh, usize) {
+    let [i, j] = LENS;
+    let (west, east, lens) = (c(i - 1, j), c(i, j), NX * NY);
+    for cell in m.face_cells.iter_mut().flatten() {
+        *cell += usize::from(*cell >= lens);
+    }
+    let old = m
+        .face_cells
+        .iter()
+        .position(|&f| f == [west, east])
+        .unwrap();
+    let new = m.face_cells.len();
+    let [p, q] = m.face_vertices[old];
+    let (a, b) = (m.vertices[p], m.vertices[q]);
+    assert!(m.face_points[old].is_empty());
+    m.face_cells[old] = [west, lens];
+    m.face_cells.push([lens, east]);
+    m.face_vertices.push([p, q]);
+    m.face_points
+        .push(vec![[a[0] + 1.6, a[1] + 0.6], [b[0] + 1.6, b[1] - 0.6]]);
+    m.centers
+        .insert(lens, [(a[0] + b[0]) * 0.5 + 0.8, (a[1] + b[1]) * 0.5]);
+    for face in &mut m.cell_faces[east] {
+        if *face == old {
+            *face = new;
+        }
+    }
+    m.cell_faces.insert(lens, vec![new, old]);
+    // Counter-clockwise face order: the bent face lies east of the straight one.
+    let slot = m.vertex_faces[p].iter().position(|&f| f == old).unwrap();
+    m.vertex_faces[p].insert(slot, new);
+    let slot = m.vertex_faces[q].iter().position(|&f| f == old).unwrap();
+    m.vertex_faces[q].insert(slot + 1, new);
+    (m, lens)
+}
+
 fn terrain_at(x: f64, y: f64) -> f32 {
     (0.1 * x + 0.05 * y + 0.4 * (x * 0.31).sin() * (y * 0.23).cos()) as f32
 }
@@ -231,6 +273,10 @@ fn model(owner_box: [usize; 4]) -> Model {
 /// `elevations`: stored corner elevations (depth weighting); `full_minima`: a
 /// cell-minimum row for every cell including ghosts (the other admitted layout).
 fn model_with(owner_box: [usize; 4], elevations: bool, full_minima: bool) -> Model {
+    model_of(mesh(), owner_box, elevations, full_minima)
+}
+
+fn model_of(m: Mesh, owner_box: [usize; 4], elevations: bool, full_minima: bool) -> Model {
     let dir = std::env::temp_dir().join(format!(
         "fast-map-staged-{}-{}",
         std::process::id(),
@@ -258,8 +304,8 @@ fn model_with(owner_box: [usize; 4], elevations: bool, full_minima: bool) -> Mod
         3857,
     )
     .unwrap();
-    let m = mesh();
-    let physical = NX * NY;
+    // Every ghost has one face; every physical cell has at least two.
+    let physical = m.cell_faces.iter().filter(|f| f.len() > 1).count();
     let minima: Vec<f32> = (0..physical)
         .map(|k| terrain_at(m.centers[k][0], m.centers[k][1]) - 0.6)
         .collect();
@@ -514,6 +560,89 @@ fn staged_closure_renders_complete_mesh_bits_plain_and_faces() {
         .run(&m.request(Some(&superset), json!({})), "superset-staged")
         .unwrap();
     assert_eq!(full, subset);
+}
+
+#[test]
+fn two_face_cell_maps_the_inverse_distance_of_its_corners() {
+    let (mesh, lens) = with_two_face_cell(mesh());
+    let mut m = model_of(mesh, [6, 10, 2, 5], true, false);
+    // Keep the two-face cell wet in both profiles.
+    for p in 0..2 {
+        m.profiles[p][lens] = m.minima[lens] + 2.5;
+        write(m.dir(), &format!("full-{p}.bin"), le_f32(&m.profiles[p]));
+    }
+    m.owners = vec![c(7, 3), lens];
+    let [a, b] = m.mesh.face_vertices[m.mesh.cell_faces[lens][0]].map(|k| m.mesh.vertices[k]);
+    let bend = &m.mesh.face_points[m.mesh.cell_faces[lens][0]];
+    let west = [v(7, 3), v(8, 3), v(8, 4), v(7, 4)].map(|k| m.mesh.vertices[k]);
+    let mut geometry = framed_polygon(&west);
+    geometry.extend(framed_polygon(&[a, bend[0], bend[1], b]));
+    write(m.dir(), "owners.wkb", geometry);
+    let staged = closure(&m.mesh, &m.owners);
+    let mut plain = Vec::new();
+    for (mode, options) in [
+        ("plain", json!({})),
+        ("faces", json!({"render_mode":"slopingPretty"})),
+        (
+            "depth-weighted",
+            json!({"render_mode":"slopingPretty","use_depth_weighted_faces":true}),
+        ),
+    ] {
+        let (_, full) = m
+            .run(&m.request(None, options.clone()), &format!("{mode}-full"))
+            .unwrap();
+        let (_, subset) = m
+            .run(
+                &m.request(Some(&staged), options),
+                &format!("{mode}-staged"),
+            )
+            .unwrap();
+        assert_eq!(full, subset, "{mode}: staged bits differ");
+        for p in 0..2 {
+            // (weight of corner a, water surface) of each wet pixel of the cell.
+            let samples: Vec<[f64; 2]> = full[2 * p + 1]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .enumerate()
+                .filter_map(|(k, bytes)| {
+                    let width = NX * SIZE as usize;
+                    let x = (k % width) as f64 + 0.5;
+                    let y = NY as f64 * SIZE - (k / width) as f64 - 0.5;
+                    let wse = f64::from(f32::from_le_bytes(*bytes));
+                    let inside = x > a[0].max(b[0])
+                        && x < bend[0][0].min(bend[1][0])
+                        && y > bend[0][1]
+                        && y < bend[1][1];
+                    let (da, db) = ((x - a[0]).hypot(y - a[1]), (x - b[0]).hypot(y - b[1]));
+                    (inside && wse > -9999.0).then_some([db / (da + db), wse])
+                })
+                .collect();
+            assert!(samples.len() >= 3, "{mode} {p}: {samples:?}");
+            if mode == "plain" {
+                // One pair of corner levels explains every pixel.
+                let n = samples.len() as f64;
+                let mean = |k: usize| samples.iter().map(|s| s[k]).sum::<f64>() / n;
+                let (mw, mz) = (mean(0), mean(1));
+                let slope = samples
+                    .iter()
+                    .map(|s| (s[0] - mw) * (s[1] - mz))
+                    .sum::<f64>()
+                    / samples.iter().map(|s| (s[0] - mw).powi(2)).sum::<f64>();
+                for [weight, wse] in &samples {
+                    let error = mz + slope * (weight - mw) - wse;
+                    assert!(error.abs() < 1e-5, "{p}: {error}");
+                }
+                assert!(slope.abs() > 0.01, "{p}: the corners must differ");
+                plain.push(samples);
+            } else if mode == "faces" {
+                // Face values take no part.
+                for (s, q) in samples.iter().zip(&plain[p]) {
+                    assert!((s[1] - q[1]).abs() < 1e-5, "{p}: {s:?} {q:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]

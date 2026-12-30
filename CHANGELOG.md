@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Cells with two faces are mapped.** A cell enclosed by one straight and one
+  bent face has only two corners, and sloping requests that included one stopped
+  with "sloping polygon requires at least three finite endpoints". The two
+  corners are now weighted by inverse distance, as measured on HEC-RAS 7.0.2
+  stored maps (see "Two-face cells" in `docs/method-contract.md`). Cells with
+  three or more corners, and every existing schema, are unchanged.
+
 ## 0.26.0 - 2026-12-30
 
 Minor release: a resident in-memory sloping mapper (`mesh_mapper::MeshMapper`,
