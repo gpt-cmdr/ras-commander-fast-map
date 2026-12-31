@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `ras2fim-batch.exe` in the Windows wheel is signed by CLB Engineering Corporation.
+
 ## 0.26.1 - 2026-12-30
 
 Patch release: sloping maps of models that contain two-face cells.
