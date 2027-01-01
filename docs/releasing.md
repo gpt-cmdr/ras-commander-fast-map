@@ -45,6 +45,10 @@ validate every reference and regenerate `RECORD`; executable, license and other
 payload bytes must remain identical. Unrecognized local paths or inconsistent
 graphs fail the build. Keep unsanitized local wheels outside publication folders.
 
+On a `v*` tag, `ci.yml` signs `ras2fim-batch.exe` as CLB Engineering Corporation (Azure Artifact
+Signing, environment `signing`) before that check. To test the signing without a release, run `ci.yml`
+by hand on `main`.
+
 The native boundary request exposes `additional_terrains`, `contour_method`,
 `diagnostic_units` and `one_d` fields on `boundary_session::Request`. Rust
 struct-literal callers must supply these fields. Treat that source compatibility

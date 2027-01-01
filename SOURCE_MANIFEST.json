@@ -4,7 +4,7 @@
     "build.rs": "52497b564d489ae50283145d29431f167d6008c8c37e3d2c214b9967cebe6043",
     "Cargo.lock": "d21f4423700b96c8dbecd3d785f371d0788aa8bbf11fead3544b7dcc7a225a29",
     "Cargo.toml": "c6ae0e778745a5e73f95d49a4530f0b69c51208a06b6462156c1ab61a3d78160",
-    "CHANGELOG.md": "9d553d490bc0ceef88416621f86643a183ef96746ea223264dcbda8fde9cb2cf",
+    "CHANGELOG.md": "cf011d586c38751163d3b9f14988631934b02ab22201e506b3642a6542260dd4",
     "examples/accel_benchmark.rs": "a2bec68a901b63ce25f1c030e2f29e8b6f7be3b7e46be7f78bbd932778996fbb",
     "examples/boundary_primitive_probe.rs": "1ce35af17172935eb7e9da63e146532584473f0ce97de386a11281d0b0948efd",
     "examples/campaign_bridge_benchmark.rs": "ea8f4e8613d0d944b42518439d11871835057bf40e2bdd9351930357fc1cd219",

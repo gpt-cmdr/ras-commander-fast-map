@@ -42,7 +42,11 @@ jobs:
   qualified:
     if: ${{ !inputs.publish_existing }}
     needs: version
+    permissions:
+      contents: read
+      id-token: write # ci.yml signs the Windows program
     uses: ./.github/workflows/ci.yml
+    secrets: inherit # a called workflow gets no secrets of its `signing` environment without this
   sdist:
     if: ${{ !inputs.publish_existing }}
     needs: version
